@@ -13,33 +13,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.9", "3.11", "3.13"]
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.9"
+          - os: macos-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.13"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run unittest suite
+      - name: Run unit & multi-device integration tests
         run: python3 -m unittest discover -s tests -v
-      - name: Validate plugin JSON manifests
+      - name: Validate manifests, SVGs, scripts, and permissions
         run: |
+          sh -n install.sh
+          for f in bin/bridge-daemon bin/bridge-mcp bin/hook-agy bin/hook-codex bin/codex-agy-bridge install.sh; do
+            test -x "$f" || (echo "Not executable: $f" && exit 1)
+          done
           python3 -c '
-          import json
+          import glob, json, xml.etree.ElementTree as ET
           for p in ["plugin.json", "mcp_config.json", "hooks.json", "sidecars/bridge-daemon/sidecar.json"]:
               with open(p, encoding="utf-8") as f:
                   json.load(f)
-              print("OK:", p)
+              print("JSON OK:", p)
+          for svg in sorted(glob.glob("assets/*.svg") + glob.glob("docs/images/*.svg")):
+              ET.parse(svg)
+              print("SVG OK:", svg)
           '
 
   ui-build:
     name: UI TypeCheck & Single-File Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: ui-src/package-lock.json
       - name: Install UI dependencies

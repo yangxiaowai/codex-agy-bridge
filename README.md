@@ -67,6 +67,14 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 
 ### 1. Install on Your Mac (Single Machine)
 
+**One-line install** ([inspect `install.sh`](./install.sh) first):
+```bash
+curl -fsSL https://raw.githubusercontent.com/yangxiaowai/codex-agy-bridge/main/install.sh | sh
+```
+
+<details>
+<summary><b>Or clone manually & preview with <code>--dry-run</code></b></summary>
+
 ```bash
 git clone https://github.com/yangxiaowai/codex-agy-bridge.git
 cd codex-agy-bridge
@@ -78,6 +86,7 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge install        # or `--dev` to symlink this checkout
 ./bin/codex-agy-bridge doctor
 ```
+</details>
 
 > [!NOTE]
 > **One-time activation steps:**

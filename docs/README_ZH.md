@@ -67,6 +67,14 @@
 
 ### 1. 单机安装
 
+**一行命令安装**（可先审查 [install.sh](../install.sh)）：
+```bash
+curl -fsSL https://raw.githubusercontent.com/yangxiaowai/codex-agy-bridge/main/install.sh | sh
+```
+
+<details>
+<summary><b>或手动克隆并通过 <code>--dry-run</code> 预览安装路径</b></summary>
+
 ```bash
 git clone https://github.com/yangxiaowai/codex-agy-bridge.git
 cd codex-agy-bridge
@@ -78,6 +86,7 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge install        # 本地开发可加 --dev 软链安装
 ./bin/codex-agy-bridge doctor
 ```
+</details>
 
 > [!NOTE]
 > **首次启用提示：**
