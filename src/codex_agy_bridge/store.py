@@ -1,0 +1,1185 @@
+"""SQLite WAL state store (Schema v2) for multi-device federated sessions, events, leases, and queue."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from . import VALID_APPS
+from .config import BridgeConfig, detect_git_context, normalize_workspace_path
+from .security import redact_secrets, strip_nul_and_surrogates
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS peer_devices (
+    device_id TEXT PRIMARY KEY,
+    device_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'standalone',
+    endpoint_url TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    last_seen_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS shared_sessions (
+    shared_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    workspace_path TEXT NOT NULL DEFAULT '',
+    repo_fingerprint TEXT NOT NULL DEFAULT '',
+    git_branch TEXT NOT NULL DEFAULT '',
+    latest_seq INTEGER NOT NULL DEFAULT 0,
+    lamport_clock INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_shared_sessions_updated
+    ON shared_sessions(archived, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_shared_sessions_workspace
+    ON shared_sessions(workspace_path, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_shared_sessions_repo
+    ON shared_sessions(repo_fingerprint, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS session_bindings (
+    shared_id TEXT NOT NULL REFERENCES shared_sessions(shared_id) ON DELETE CASCADE,
+    app_kind TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    device_id TEXT NOT NULL DEFAULT '',
+    device_name TEXT NOT NULL DEFAULT '',
+    originator TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    synced_seq INTEGER NOT NULL DEFAULT 0,
+    harvested_cursor TEXT NOT NULL DEFAULT '',
+    sync_mode TEXT NOT NULL DEFAULT 'auto_delta',
+    bound_at_ms INTEGER NOT NULL,
+    last_active_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (app_kind, native_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bindings_shared
+    ON session_bindings(shared_id, app_kind);
+
+CREATE TABLE IF NOT EXISTS shared_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL DEFAULT '',
+    shared_id TEXT NOT NULL REFERENCES shared_sessions(shared_id) ON DELETE CASCADE,
+    dedup_key TEXT NOT NULL,
+    origin_app TEXT NOT NULL,
+    origin_native_id TEXT NOT NULL,
+    origin_client TEXT NOT NULL DEFAULT '',
+    origin_device_id TEXT NOT NULL DEFAULT '',
+    origin_device_name TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    turn_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    content_md TEXT NOT NULL DEFAULT '',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    raw_ref TEXT NOT NULL DEFAULT '',
+    git_branch TEXT NOT NULL DEFAULT '',
+    git_sha TEXT NOT NULL DEFAULT '',
+    lamport_ts INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(shared_id, dedup_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_shared_seq
+    ON shared_events(shared_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_events_lamport
+    ON shared_events(lamport_ts ASC, seq ASC);
+
+CREATE TABLE IF NOT EXISTS session_leases (
+    shared_id TEXT PRIMARY KEY REFERENCES shared_sessions(shared_id) ON DELETE CASCADE,
+    holder_app TEXT NOT NULL,
+    holder_native_id TEXT NOT NULL,
+    holder_client TEXT NOT NULL DEFAULT '',
+    holder_device_id TEXT NOT NULL DEFAULT '',
+    holder_device_name TEXT NOT NULL DEFAULT '',
+    holder_pid INTEGER NOT NULL DEFAULT 0,
+    lease_token TEXT NOT NULL,
+    acquired_at_ms INTEGER NOT NULL,
+    heartbeat_at_ms INTEGER NOT NULL,
+    ttl_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS message_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shared_id TEXT NOT NULL REFERENCES shared_sessions(shared_id) ON DELETE CASCADE,
+    target_app TEXT NOT NULL,
+    target_device_id TEXT NOT NULL DEFAULT '',
+    sender_app TEXT NOT NULL,
+    sender_native_id TEXT NOT NULL DEFAULT '',
+    sender_device_name TEXT NOT NULL DEFAULT '',
+    message_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_text TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_queue_shared_status
+    ON message_queue(shared_id, status, id ASC);
+
+CREATE TABLE IF NOT EXISTS sync_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shared_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor_app TEXT NOT NULL DEFAULT '',
+    actor_native_id TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_journal_shared
+    ON sync_journal(shared_id, id DESC);
+"""
+
+# Backwards-compatible column migrations from Schema v1 -> v2
+_MIGRATIONS = (
+    ("shared_sessions", "repo_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_sessions", "git_branch", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_sessions", "lamport_clock", "INTEGER NOT NULL DEFAULT 0"),
+    ("session_bindings", "device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("session_bindings", "device_name", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_events", "event_id", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_events", "origin_device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_events", "origin_device_name", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_events", "git_branch", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_events", "git_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("shared_events", "lamport_ts", "INTEGER NOT NULL DEFAULT 0"),
+    ("session_leases", "holder_device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("session_leases", "holder_device_name", "TEXT NOT NULL DEFAULT ''"),
+    ("message_queue", "target_device_id", "TEXT NOT NULL DEFAULT ''"),
+    ("message_queue", "sender_device_name", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+class BridgeStore:
+    """Thread- and multi-process-safe SQLite WAL persistence layer with CRDT-style multi-device merge."""
+
+    def __init__(self, config: BridgeConfig) -> None:
+        self.config = config
+        self.config.ensure_dirs()
+        self.db_path: Path = config.db_path
+        self.device = self.config.get_device_identity()
+        self._init_schema()
+        self.upsert_peer_device(
+            device_id=self.device["device_id"],
+            device_name=self.device["device_name"],
+            role=self.config.load_remote_config().mode,
+            platform_name=self.device.get("platform", ""),
+        )
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
+    @contextmanager
+    def _tx(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(SCHEMA_SQL)
+            for table, col, ddl in _MIGRATIONS:
+                existing_cols = {
+                    r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('lamport_clock', '0')"
+            )
+        finally:
+            conn.close()
+
+    def _next_lamport(self, conn: sqlite3.Connection, observed: int = 0) -> int:
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'lamport_clock'"
+        ).fetchone()
+        cur = int(row["value"]) if row else 0
+        nxt = max(cur, int(observed)) + 1
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('lamport_clock', ?)",
+            (str(nxt),),
+        )
+        return nxt
+
+    def current_lamport(self) -> int:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'lamport_clock'"
+            ).fetchone()
+            return int(row["value"]) if row else 0
+        finally:
+            conn.close()
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+        finally:
+            conn.close()
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                (key, str(value)),
+            )
+
+    # ------------------------------------------------------------------
+    # Peer Devices Registry
+    # ------------------------------------------------------------------
+
+    def upsert_peer_device(
+        self,
+        device_id: str,
+        device_name: str,
+        role: str = "standalone",
+        endpoint_url: str = "",
+        platform_name: str = "",
+        last_seen_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        ts = int(last_seen_ms or now_ms())
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO peer_devices(device_id, device_name, role, endpoint_url, platform, last_seen_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    device_name = CASE WHEN excluded.device_name != '' THEN excluded.device_name ELSE peer_devices.device_name END,
+                    role = CASE WHEN excluded.role != '' THEN excluded.role ELSE peer_devices.role END,
+                    endpoint_url = CASE WHEN excluded.endpoint_url != '' THEN excluded.endpoint_url ELSE peer_devices.endpoint_url END,
+                    platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE peer_devices.platform END,
+                    last_seen_ms = MAX(peer_devices.last_seen_ms, excluded.last_seen_ms)
+                """,
+                (device_id, device_name, role, endpoint_url, platform_name, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM peer_devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+        return dict(row)
+
+    def list_peer_devices(self) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM peer_devices ORDER BY last_seen_ms DESC"
+            ).fetchall()
+            ts = now_ms()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_local"] = d["device_id"] == self.device["device_id"]
+                d["online"] = d["is_local"] or (ts - int(d["last_seen_ms"]) < 60_000)
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Shared Sessions & Bindings
+    # ------------------------------------------------------------------
+
+    def create_shared_session(
+        self,
+        title: str = "",
+        workspace_path: str = "",
+        shared_id: Optional[str] = None,
+        repo_fingerprint: str = "",
+        git_branch: str = "",
+    ) -> Dict[str, Any]:
+        sid = shared_id or str(uuid.uuid4())
+        ts = now_ms()
+        norm_ws = normalize_workspace_path(workspace_path)
+        if norm_ws and not repo_fingerprint:
+            git_info = detect_git_context(norm_ws)
+            repo_fingerprint = git_info["repo_fingerprint"]
+            git_branch = git_branch or git_info["git_branch"]
+        clean_title = strip_nul_and_surrogates(title).strip() or f"Shared Session {sid[:8]}"
+        with self._tx(immediate=True) as conn:
+            lclk = self._next_lamport(conn)
+            conn.execute(
+                """
+                INSERT INTO shared_sessions(
+                    shared_id, title, workspace_path, repo_fingerprint, git_branch,
+                    latest_seq, lamport_clock, archived, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+                """,
+                (sid, clean_title, norm_ws, repo_fingerprint, git_branch, lclk, ts, ts),
+            )
+            self._append_journal(
+                conn,
+                sid,
+                "session_created",
+                details={"title": clean_title, "workspace": norm_ws, "repo_fingerprint": repo_fingerprint},
+            )
+            row = conn.execute(
+                "SELECT * FROM shared_sessions WHERE shared_id = ?", (sid,)
+            ).fetchone()
+        return self._row_to_session(row, [], None)
+
+    def get_shared_session(self, shared_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM shared_sessions WHERE shared_id = ?", (shared_id,)
+            ).fetchone()
+            if not row:
+                return None
+            bindings = conn.execute(
+                "SELECT * FROM session_bindings WHERE shared_id = ? ORDER BY bound_at_ms ASC",
+                (shared_id,),
+            ).fetchall()
+            lease = conn.execute(
+                "SELECT * FROM session_leases WHERE shared_id = ?", (shared_id,)
+            ).fetchone()
+            pending_q = conn.execute(
+                "SELECT COUNT(*) FROM message_queue WHERE shared_id = ? AND status = 'pending'",
+                (shared_id,),
+            ).fetchone()[0]
+            result = self._row_to_session(row, bindings, lease)
+            result["pending_queue_count"] = int(pending_q)
+            return result
+        finally:
+            conn.close()
+
+    def list_shared_sessions(
+        self,
+        workspace_path: Optional[str] = None,
+        repo_fingerprint: Optional[str] = None,
+        include_archived: bool = False,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            clauses = []
+            params: List[Any] = []
+            if not include_archived:
+                clauses.append("archived = 0")
+            if workspace_path:
+                norm = normalize_workspace_path(workspace_path)
+                fp = repo_fingerprint or detect_git_context(norm).get("repo_fingerprint", "")
+                if fp:
+                    clauses.append("(workspace_path = ? OR repo_fingerprint = ?)")
+                    params.extend([norm, fp])
+                else:
+                    clauses.append("workspace_path = ?")
+                    params.append(norm)
+            elif repo_fingerprint:
+                clauses.append("repo_fingerprint = ?")
+                params.append(repo_fingerprint)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            params.append(limit)
+            rows = conn.execute(
+                f"SELECT * FROM shared_sessions {where} ORDER BY updated_at_ms DESC LIMIT ?",
+                params,
+            ).fetchall()
+            results: List[Dict[str, Any]] = []
+            for row in rows:
+                sid = row["shared_id"]
+                bindings = conn.execute(
+                    "SELECT * FROM session_bindings WHERE shared_id = ? ORDER BY bound_at_ms ASC",
+                    (sid,),
+                ).fetchall()
+                lease = conn.execute(
+                    "SELECT * FROM session_leases WHERE shared_id = ?", (sid,)
+                ).fetchone()
+                pending_q = conn.execute(
+                    "SELECT COUNT(*) FROM message_queue WHERE shared_id = ? AND status = 'pending'",
+                    (sid,),
+                ).fetchone()[0]
+                item = self._row_to_session(row, bindings, lease)
+                item["pending_queue_count"] = int(pending_q)
+                results.append(item)
+            return results
+        finally:
+            conn.close()
+
+    def bind_native_session(
+        self,
+        shared_id: str,
+        app_kind: str,
+        native_id: str,
+        originator: str = "",
+        model: str = "",
+        synced_seq: int = 0,
+        harvested_cursor: str = "",
+        sync_mode: str = "auto_delta",
+        device_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if app_kind not in VALID_APPS:
+            raise ValueError(f"Unsupported app_kind: {app_kind}")
+        ts = now_ms()
+        did = device_id or self.device["device_id"]
+        dname = device_name or self.device["device_name"]
+        with self._tx(immediate=True) as conn:
+            exists = conn.execute(
+                "SELECT shared_id FROM shared_sessions WHERE shared_id = ?", (shared_id,)
+            ).fetchone()
+            if not exists:
+                raise KeyError(f"Shared session not found: {shared_id}")
+            lclk = self._next_lamport(conn)
+            conn.execute(
+                """
+                INSERT INTO session_bindings(
+                    shared_id, app_kind, native_id, device_id, device_name, originator, model,
+                    synced_seq, harvested_cursor, sync_mode, bound_at_ms, last_active_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(app_kind, native_id) DO UPDATE SET
+                    shared_id = excluded.shared_id,
+                    device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE session_bindings.device_id END,
+                    device_name = CASE WHEN excluded.device_name != '' THEN excluded.device_name ELSE session_bindings.device_name END,
+                    originator = CASE WHEN excluded.originator != '' THEN excluded.originator ELSE session_bindings.originator END,
+                    model = CASE WHEN excluded.model != '' THEN excluded.model ELSE session_bindings.model END,
+                    sync_mode = excluded.sync_mode,
+                    last_active_at_ms = excluded.last_active_at_ms
+                """,
+                (
+                    shared_id,
+                    app_kind,
+                    native_id,
+                    did,
+                    dname,
+                    originator,
+                    model,
+                    synced_seq,
+                    harvested_cursor,
+                    sync_mode,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.execute(
+                "UPDATE shared_sessions SET updated_at_ms = ?, lamport_clock = ? WHERE shared_id = ?",
+                (ts, lclk, shared_id),
+            )
+            self._append_journal(
+                conn,
+                shared_id,
+                "binding_added",
+                actor_app=app_kind,
+                actor_native_id=native_id,
+                details={"device_name": dname, "originator": originator, "model": model},
+            )
+        return self.get_shared_session(shared_id)  # type: ignore[return-value]
+
+    def unbind_native_session(self, app_kind: str, native_id: str) -> bool:
+        with self._tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT shared_id FROM session_bindings WHERE app_kind = ? AND native_id = ?",
+                (app_kind, native_id),
+            ).fetchone()
+            if not row:
+                return False
+            sid = row["shared_id"]
+            conn.execute(
+                "DELETE FROM session_bindings WHERE app_kind = ? AND native_id = ?",
+                (app_kind, native_id),
+            )
+            self._append_journal(
+                conn, sid, "binding_removed", actor_app=app_kind, actor_native_id=native_id
+            )
+            return True
+
+    def find_binding(self, app_kind: str, native_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM session_bindings WHERE app_kind = ? AND native_id = ?",
+                (app_kind, native_id),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def get_bindings_for_shared(self, shared_id: str) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM session_bindings WHERE shared_id = ? ORDER BY bound_at_ms ASC",
+                (shared_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def update_binding_cursors(
+        self,
+        app_kind: str,
+        native_id: str,
+        synced_seq: Optional[int] = None,
+        harvested_cursor: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> None:
+        ts = now_ms()
+        sets = ["last_active_at_ms = ?"]
+        params: List[Any] = [ts]
+        if synced_seq is not None:
+            sets.append("synced_seq = MAX(synced_seq, ?)")
+            params.append(int(synced_seq))
+        if harvested_cursor is not None:
+            sets.append("harvested_cursor = ?")
+            params.append(str(harvested_cursor))
+        if model:
+            sets.append("model = ?")
+            params.append(model)
+        params.extend([app_kind, native_id])
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                f"UPDATE session_bindings SET {', '.join(sets)} WHERE app_kind = ? AND native_id = ?",
+                params,
+            )
+
+    def update_session_metadata(
+        self,
+        shared_id: str,
+        title: Optional[str] = None,
+        archived: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        ts = now_ms()
+        with self._tx(immediate=True) as conn:
+            lclk = self._next_lamport(conn)
+            sets = ["updated_at_ms = ?", "lamport_clock = ?"]
+            params: List[Any] = [ts, lclk]
+            if title is not None:
+                sets.append("title = ?")
+                params.append(strip_nul_and_surrogates(title).strip())
+            if archived is not None:
+                sets.append("archived = ?")
+                params.append(1 if archived else 0)
+            params.append(shared_id)
+            conn.execute(
+                f"UPDATE shared_sessions SET {', '.join(sets)} WHERE shared_id = ?",
+                params,
+            )
+        return self.get_shared_session(shared_id)
+
+    # ------------------------------------------------------------------
+    # Shared Events (Canonical Ledger)
+    # ------------------------------------------------------------------
+
+    def append_events(
+        self,
+        shared_id: str,
+        events: List[Dict[str, Any]],
+        advance_origin_binding: bool = True,
+    ) -> Tuple[int, int]:
+        """Idempotently append normalized events using (shared_id, dedup_key)."""
+        if not events:
+            session = self.get_shared_session(shared_id)
+            return 0, int(session["latest_seq"]) if session else 0
+
+        inserted = 0
+        ts = now_ms()
+        with self._tx(immediate=True) as conn:
+            for ev in events:
+                dedup_key = str(ev["dedup_key"])
+                event_id = str(ev.get("event_id") or uuid.uuid4())
+                content = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or "")))
+                changed_files = ev.get("changed_files") or []
+                changed_json = json.dumps(changed_files, ensure_ascii=False)
+                orig_did = str(ev.get("origin_device_id") or self.device["device_id"])
+                orig_dname = str(ev.get("origin_device_name") or self.device["device_name"])
+                incoming_lamport = int(ev.get("lamport_ts") or 0)
+                lts = incoming_lamport if incoming_lamport > 0 else self._next_lamport(conn)
+                if incoming_lamport > 0:
+                    self._next_lamport(conn, observed=incoming_lamport)
+
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO shared_events(
+                        event_id, shared_id, dedup_key, origin_app, origin_native_id, origin_client,
+                        origin_device_id, origin_device_name, model, turn_id, role, content_md,
+                        changed_files_json, raw_ref, git_branch, git_sha, lamport_ts, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_id,
+                        shared_id,
+                        dedup_key,
+                        str(ev["origin_app"]),
+                        str(ev["origin_native_id"]),
+                        str(ev.get("origin_client") or ""),
+                        orig_did,
+                        orig_dname,
+                        str(ev.get("model") or ""),
+                        str(ev.get("turn_id") or ""),
+                        str(ev.get("role") or "assistant"),
+                        content,
+                        changed_json,
+                        str(ev.get("raw_ref") or ""),
+                        str(ev.get("git_branch") or ""),
+                        str(ev.get("git_sha") or ""),
+                        lts,
+                        int(ev.get("created_at_ms") or ts),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS mseq, COALESCE(MAX(lamport_ts), 0) AS ml FROM shared_events WHERE shared_id = ?",
+                (shared_id,),
+            ).fetchone()
+            latest_seq = int(row["mseq"]) if row else 0
+            max_l = int(row["ml"]) if row else 0
+            conn.execute(
+                "UPDATE shared_sessions SET latest_seq = ?, lamport_clock = MAX(lamport_clock, ?), updated_at_ms = ? WHERE shared_id = ?",
+                (latest_seq, max_l, ts, shared_id),
+            )
+            if advance_origin_binding and inserted > 0:
+                origins = {(str(ev["origin_app"]), str(ev["origin_native_id"])) for ev in events}
+                for o_app, o_nid in origins:
+                    unsynced_peer = conn.execute(
+                        """
+                        SELECT COUNT(*) FROM shared_events e
+                        JOIN session_bindings b
+                          ON b.shared_id = e.shared_id
+                         AND b.app_kind = ? AND b.native_id = ?
+                        WHERE e.shared_id = ?
+                          AND e.seq > b.synced_seq
+                          AND NOT (e.origin_app = ? AND e.origin_native_id = ?)
+                        """,
+                        (o_app, o_nid, shared_id, o_app, o_nid),
+                    ).fetchone()[0]
+                    if unsynced_peer == 0:
+                        conn.execute(
+                            """
+                            UPDATE session_bindings
+                               SET synced_seq = MAX(synced_seq, ?),
+                                   last_active_at_ms = ?
+                             WHERE shared_id = ? AND app_kind = ? AND native_id = ?
+                            """,
+                            (latest_seq, ts, shared_id, o_app, o_nid),
+                        )
+            if inserted > 0:
+                self._append_journal(
+                    conn,
+                    shared_id,
+                    "events_appended",
+                    details={"inserted": inserted, "latest_seq": latest_seq},
+                )
+        return inserted, latest_seq
+
+    def list_events(
+        self,
+        shared_id: str,
+        after_seq: int = 0,
+        before_seq: Optional[int] = None,
+        exclude_origin: Optional[Tuple[str, str]] = None,
+        limit: int = 200,
+        causal_order: bool = False,
+    ) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            clauses = ["shared_id = ?", "seq > ?"]
+            params: List[Any] = [shared_id, int(after_seq)]
+            if before_seq is not None:
+                clauses.append("seq < ?")
+                params.append(int(before_seq))
+            if exclude_origin is not None:
+                clauses.append("NOT (origin_app = ? AND origin_native_id = ?)")
+                params.extend([exclude_origin[0], exclude_origin[1]])
+            params.append(int(limit))
+            order = "created_at_ms ASC, lamport_ts ASC, seq ASC" if causal_order else "seq ASC"
+            rows = conn.execute(
+                f"SELECT * FROM shared_events WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_event(r) for r in rows]
+        finally:
+            conn.close()
+
+    def count_unsynced_peer_events(self, shared_id: str, app_kind: str, native_id: str) -> int:
+        conn = self._connect()
+        try:
+            binding = conn.execute(
+                "SELECT synced_seq FROM session_bindings WHERE shared_id = ? AND app_kind = ? AND native_id = ?",
+                (shared_id, app_kind, native_id),
+            ).fetchone()
+            synced_seq = int(binding["synced_seq"]) if binding else 0
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM shared_events
+                 WHERE shared_id = ? AND seq > ?
+                   AND NOT (origin_app = ? AND origin_native_id = ?)
+                """,
+                (shared_id, synced_seq, app_kind, native_id),
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Multi-Device Snapshot Export & CRDT-Style Idempotent Merge
+    # ------------------------------------------------------------------
+
+    def export_sync_snapshot(
+        self,
+        since_lamport: int = 0,
+        only_device_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Export sessions, bindings, events, leases, and peer devices above since_lamport."""
+        conn = self._connect()
+        try:
+            sessions = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM shared_sessions WHERE lamport_clock > ? ORDER BY updated_at_ms ASC",
+                    (int(since_lamport),),
+                ).fetchall()
+            ]
+            # Always include sessions referenced by exported events
+            if only_device_id:
+                ev_rows = conn.execute(
+                    "SELECT * FROM shared_events WHERE lamport_ts > ? AND origin_device_id = ? ORDER BY lamport_ts ASC, seq ASC",
+                    (int(since_lamport), only_device_id),
+                ).fetchall()
+            else:
+                ev_rows = conn.execute(
+                    "SELECT * FROM shared_events WHERE lamport_ts > ? ORDER BY lamport_ts ASC, seq ASC",
+                    (int(since_lamport),),
+                ).fetchall()
+            events = [self._row_to_event(r) for r in ev_rows]
+
+            sids = {s["shared_id"] for s in sessions} | {e["shared_id"] for e in events}
+            if sids:
+                placeholders = ",".join("?" for _ in sids)
+                sessions = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM shared_sessions WHERE shared_id IN ({placeholders})",
+                        list(sids),
+                    ).fetchall()
+                ]
+                bindings = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM session_bindings WHERE shared_id IN ({placeholders})",
+                        list(sids),
+                    ).fetchall()
+                ]
+            else:
+                bindings = []
+
+            leases = [dict(r) for r in conn.execute("SELECT * FROM session_leases").fetchall()]
+            devices = [dict(r) for r in conn.execute("SELECT * FROM peer_devices").fetchall()]
+
+            return {
+                "schema_version": 2,
+                "source_device": self.device,
+                "lamport_clock": self.current_lamport(),
+                "exported_at_ms": now_ms(),
+                "sessions": sessions,
+                "bindings": bindings,
+                "events": events,
+                "leases": leases,
+                "devices": devices,
+            }
+        finally:
+            conn.close()
+
+    def merge_sync_snapshot(
+        self,
+        snapshot: Dict[str, Any],
+        sync_leases: bool = False,
+    ) -> Dict[str, int]:
+        """Idempotently merge a remote device/hub snapshot into local SQLite.
+
+        Crucially: remote events receive a fresh local monotonic `seq`, while local
+        bindings' `synced_seq` is NEVER overwritten by remote cursors — guaranteeing
+        every newly replicated peer event is delivered on the local device's next turn.
+        """
+        sessions_merged = 0
+        bindings_merged = 0
+        events_inserted = 0
+        devices_merged = 0
+
+        with self._tx(immediate=True) as conn:
+            remote_lclk = int(snapshot.get("lamport_clock") or 0)
+            if remote_lclk > 0:
+                self._next_lamport(conn, observed=remote_lclk)
+
+            for dev in snapshot.get("devices") or []:
+                did = str(dev.get("device_id") or "")
+                if not did:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO peer_devices(device_id, device_name, role, endpoint_url, platform, last_seen_ms)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(device_id) DO UPDATE SET
+                        device_name = CASE WHEN excluded.device_name != '' THEN excluded.device_name ELSE peer_devices.device_name END,
+                        role = CASE WHEN excluded.role != '' THEN excluded.role ELSE peer_devices.role END,
+                        endpoint_url = CASE WHEN excluded.endpoint_url != '' THEN excluded.endpoint_url ELSE peer_devices.endpoint_url END,
+                        platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE peer_devices.platform END,
+                        last_seen_ms = MAX(peer_devices.last_seen_ms, excluded.last_seen_ms)
+                    """,
+                    (
+                        did,
+                        str(dev.get("device_name") or ""),
+                        str(dev.get("role") or ""),
+                        str(dev.get("endpoint_url") or ""),
+                        str(dev.get("platform") or ""),
+                        int(dev.get("last_seen_ms") or now_ms()),
+                    ),
+                )
+                devices_merged += 1
+
+            for s in snapshot.get("sessions") or []:
+                sid = str(s.get("shared_id") or "")
+                if not sid:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO shared_sessions(
+                        shared_id, title, workspace_path, repo_fingerprint, git_branch,
+                        latest_seq, lamport_clock, archived, created_at_ms, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    ON CONFLICT(shared_id) DO UPDATE SET
+                        title = CASE WHEN excluded.updated_at_ms > shared_sessions.updated_at_ms AND excluded.title != '' THEN excluded.title ELSE shared_sessions.title END,
+                        repo_fingerprint = CASE WHEN shared_sessions.repo_fingerprint = '' THEN excluded.repo_fingerprint ELSE shared_sessions.repo_fingerprint END,
+                        git_branch = CASE WHEN excluded.updated_at_ms > shared_sessions.updated_at_ms AND excluded.git_branch != '' THEN excluded.git_branch ELSE shared_sessions.git_branch END,
+                        lamport_clock = MAX(shared_sessions.lamport_clock, excluded.lamport_clock),
+                        updated_at_ms = MAX(shared_sessions.updated_at_ms, excluded.updated_at_ms)
+                    """,
+                    (
+                        sid,
+                        str(s.get("title") or ""),
+                        str(s.get("workspace_path") or ""),
+                        str(s.get("repo_fingerprint") or ""),
+                        str(s.get("git_branch") or ""),
+                        int(s.get("lamport_clock") or 0),
+                        1 if s.get("archived") else 0,
+                        int(s.get("created_at_ms") or now_ms()),
+                        int(s.get("updated_at_ms") or now_ms()),
+                    ),
+                )
+                sessions_merged += 1
+
+            for b in snapshot.get("bindings") or []:
+                sid = str(b.get("shared_id") or "")
+                app_kind = str(b.get("app_kind") or "")
+                native_id = str(b.get("native_id") or "")
+                if not (sid and app_kind in VALID_APPS and native_id):
+                    continue
+                # Preserve existing local synced_seq so we never skip delivering new events locally!
+                conn.execute(
+                    """
+                    INSERT INTO session_bindings(
+                        shared_id, app_kind, native_id, device_id, device_name, originator, model,
+                        synced_seq, harvested_cursor, sync_mode, bound_at_ms, last_active_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    ON CONFLICT(app_kind, native_id) DO UPDATE SET
+                        device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE session_bindings.device_id END,
+                        device_name = CASE WHEN excluded.device_name != '' THEN excluded.device_name ELSE session_bindings.device_name END,
+                        originator = CASE WHEN excluded.originator != '' THEN excluded.originator ELSE session_bindings.originator END,
+                        model = CASE WHEN excluded.model != '' THEN excluded.model ELSE session_bindings.model END,
+                        last_active_at_ms = MAX(session_bindings.last_active_at_ms, excluded.last_active_at_ms)
+                    """,
+                    (
+                        sid,
+                        app_kind,
+                        native_id,
+                        str(b.get("device_id") or ""),
+                        str(b.get("device_name") or ""),
+                        str(b.get("originator") or ""),
+                        str(b.get("model") or ""),
+                        str(b.get("harvested_cursor") or ""),
+                        str(b.get("sync_mode") or "auto_delta"),
+                        int(b.get("bound_at_ms") or now_ms()),
+                        int(b.get("last_active_at_ms") or now_ms()),
+                    ),
+                )
+                bindings_merged += 1
+
+            touched_sids = set()
+            for ev in snapshot.get("events") or []:
+                sid = str(ev.get("shared_id") or "")
+                dedup_key = str(ev.get("dedup_key") or "")
+                if not (sid and dedup_key):
+                    continue
+                changed = ev.get("changed_files")
+                if isinstance(changed, list):
+                    changed_json = json.dumps(changed, ensure_ascii=False)
+                else:
+                    changed_json = str(ev.get("changed_files_json") or "[]")
+                ev_l = int(ev.get("lamport_ts") or 0)
+                if ev_l <= 0:
+                    ev_l = self._next_lamport(conn)
+                else:
+                    self._next_lamport(conn, observed=ev_l)
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO shared_events(
+                        event_id, shared_id, dedup_key, origin_app, origin_native_id, origin_client,
+                        origin_device_id, origin_device_name, model, turn_id, role, content_md,
+                        changed_files_json, raw_ref, git_branch, git_sha, lamport_ts, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(ev.get("event_id") or uuid.uuid4()),
+                        sid,
+                        dedup_key,
+                        str(ev.get("origin_app") or ""),
+                        str(ev.get("origin_native_id") or ""),
+                        str(ev.get("origin_client") or ""),
+                        str(ev.get("origin_device_id") or ""),
+                        str(ev.get("origin_device_name") or ""),
+                        str(ev.get("model") or ""),
+                        str(ev.get("turn_id") or ""),
+                        str(ev.get("role") or "assistant"),
+                        strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or ""))),
+                        changed_json,
+                        str(ev.get("raw_ref") or ""),
+                        str(ev.get("git_branch") or ""),
+                        str(ev.get("git_sha") or ""),
+                        ev_l,
+                        int(ev.get("created_at_ms") or now_ms()),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    events_inserted += 1
+                    touched_sids.add(sid)
+
+            for sid in touched_sids:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS mseq, COALESCE(MAX(lamport_ts), 0) AS ml FROM shared_events WHERE shared_id = ?",
+                    (sid,),
+                ).fetchone()
+                conn.execute(
+                    "UPDATE shared_sessions SET latest_seq = ?, lamport_clock = MAX(lamport_clock, ?), updated_at_ms = ? WHERE shared_id = ?",
+                    (int(row["mseq"]), int(row["ml"]), now_ms(), sid),
+                )
+
+            if sync_leases:
+                # Mirror authoritative Hub lease state into local cache for fast UI display
+                remote_leases = {
+                    str(l["shared_id"]): l
+                    for l in (snapshot.get("leases") or [])
+                    if l.get("shared_id")
+                }
+                existing_sids = {
+                    r["shared_id"]
+                    for r in conn.execute("SELECT shared_id FROM shared_sessions").fetchall()
+                }
+                conn.execute("DELETE FROM session_leases")
+                for sid, l in remote_leases.items():
+                    if sid not in existing_sids:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO session_leases(
+                            shared_id, holder_app, holder_native_id, holder_client,
+                            holder_device_id, holder_device_name, holder_pid,
+                            lease_token, acquired_at_ms, heartbeat_at_ms, ttl_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid,
+                            str(l["holder_app"]),
+                            str(l["holder_native_id"]),
+                            str(l.get("holder_client") or ""),
+                            str(l.get("holder_device_id") or ""),
+                            str(l.get("holder_device_name") or ""),
+                            int(l.get("holder_pid") or 0),
+                            str(l.get("lease_token") or ""),
+                            int(l.get("acquired_at_ms") or now_ms()),
+                            int(l.get("heartbeat_at_ms") or now_ms()),
+                            int(l.get("ttl_ms") or self.config.lease_ttl_ms),
+                        ),
+                    )
+
+        return {
+            "sessions_merged": sessions_merged,
+            "bindings_merged": bindings_merged,
+            "events_inserted": events_inserted,
+            "devices_merged": devices_merged,
+        }
+
+    # ------------------------------------------------------------------
+    # Message Queue
+    # ------------------------------------------------------------------
+
+    def enqueue_message(
+        self,
+        shared_id: str,
+        target_app: str,
+        message_text: str,
+        sender_app: str = "user",
+        sender_native_id: str = "",
+        target_device_id: str = "",
+    ) -> Dict[str, Any]:
+        ts = now_ms()
+        clean = strip_nul_and_surrogates(message_text)
+        with self._tx(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO message_queue(
+                    shared_id, target_app, target_device_id, sender_app, sender_native_id,
+                    sender_device_name, message_text, status, error_text, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
+                """,
+                (
+                    shared_id,
+                    target_app,
+                    target_device_id,
+                    sender_app,
+                    sender_native_id,
+                    self.device["device_name"],
+                    clean,
+                    ts,
+                    ts,
+                ),
+            )
+            qid = int(cur.lastrowid)
+            self._append_journal(
+                conn,
+                shared_id,
+                "message_queued",
+                actor_app=sender_app,
+                actor_native_id=sender_native_id,
+                details={"queue_id": qid, "target_app": target_app, "target_device_id": target_device_id},
+            )
+            row = conn.execute("SELECT * FROM message_queue WHERE id = ?", (qid,)).fetchone()
+        return dict(row)
+
+    def list_queue(self, shared_id: str, status: Optional[str] = "pending") -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM message_queue WHERE shared_id = ? AND status = ? ORDER BY id ASC",
+                    (shared_id, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM message_queue WHERE shared_id = ? ORDER BY id ASC",
+                    (shared_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def update_queue_status(self, queue_id: int, status: str, error_text: str = "") -> None:
+        ts = now_ms()
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                "UPDATE message_queue SET status = ?, error_text = ?, updated_at_ms = ? WHERE id = ?",
+                (status, error_text, ts, int(queue_id)),
+            )
+
+    # ------------------------------------------------------------------
+    # Journal / Audit
+    # ------------------------------------------------------------------
+
+    def list_journal(self, shared_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM sync_journal WHERE shared_id = ? ORDER BY id DESC LIMIT ?",
+                (shared_id, int(limit)),
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["details"] = json.loads(item.pop("details_json", "{}"))
+                except json.JSONDecodeError:
+                    item["details"] = {}
+                out.append(item)
+            return out
+        finally:
+            conn.close()
+
+    def _append_journal(
+        self,
+        conn: sqlite3.Connection,
+        shared_id: str,
+        action: str,
+        actor_app: str = "",
+        actor_native_id: str = "",
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO sync_journal(shared_id, action, actor_app, actor_native_id, details_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                shared_id,
+                action,
+                actor_app,
+                actor_native_id,
+                json.dumps(details or {}, ensure_ascii=False),
+                now_ms(),
+            ),
+        )
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        try:
+            d["changed_files"] = json.loads(d.pop("changed_files_json", "[]"))
+        except json.JSONDecodeError:
+            d["changed_files"] = []
+        return d
+
+    @staticmethod
+    def _row_to_session(
+        row: sqlite3.Row,
+        bindings: List[sqlite3.Row],
+        lease: Optional[sqlite3.Row],
+    ) -> Dict[str, Any]:
+        d = dict(row)
+        d["archived"] = bool(d.get("archived"))
+        d["bindings"] = [dict(b) for b in bindings]
+        d["lease"] = dict(lease) if lease else None
+        return d

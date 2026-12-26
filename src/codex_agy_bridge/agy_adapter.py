@@ -1,0 +1,490 @@
+"""Antigravity local storage reader, ConversationService client, and agentapi wrapper."""
+
+from __future__ import annotations
+
+import datetime
+import errno
+import fcntl
+import json
+import os
+import sqlite3
+import subprocess
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import APP_ANTIGRAVITY
+from .config import BridgeConfig, normalize_workspace_path
+from .security import has_bridge_marker, redact_secrets, strip_nul_and_surrogates
+
+
+def _iso_to_ms(value: Optional[str]) -> int:
+    if not value:
+        return 0
+    try:
+        s = value.strip().replace("Z", "+00:00")
+        return int(datetime.datetime.fromisoformat(s).timestamp() * 1000)
+    except (ValueError, TypeError):
+        return 0
+
+
+def _open_ro_sqlite(db_path: Path) -> Optional[sqlite3.Connection]:
+    if not db_path.exists():
+        return None
+    for uri in (
+        f"file:{db_path}?mode=ro",
+        f"file:{db_path}?mode=ro&immutable=1",
+    ):
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("SELECT 1").fetchone()
+            return conn
+        except sqlite3.Error:
+            continue
+    return None
+
+
+class AgyAdapter:
+    """Interfaces with Antigravity summaries DB, transcript logs, ConversationService, and agentapi."""
+
+    def __init__(self, config: BridgeConfig) -> None:
+        self.config = config
+
+    @property
+    def ls_address(self) -> str:
+        return os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+
+    @property
+    def csrf_token(self) -> str:
+        return os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+
+    @property
+    def has_ls_credentials(self) -> bool:
+        return bool(self.ls_address and self.csrf_token)
+
+    # ------------------------------------------------------------------
+    # Documented ConversationService Connect HTTP+JSON API
+    # ------------------------------------------------------------------
+
+    def _call_conversation_service(
+        self,
+        method: str,
+        body: Dict[str, Any],
+        timeout_sec: float = 6.0,
+    ) -> Optional[Dict[str, Any]]:
+        if not self.has_ls_credentials:
+            return None
+        url = f"http://{self.ls_address}/product.v1.ConversationService/{method}"
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": self.csrf_token,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, json.JSONDecodeError):
+            return None
+
+    def get_live_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        return self._call_conversation_service("GetConversation", {"conversationId": conversation_id})
+
+    def create_conversation(
+        self,
+        title: str,
+        prompt_text: str = "",
+        project_id: Optional[str] = None,
+        model: str = "flash",
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Create an Antigravity conversation via ConversationService or agentapi fallback."""
+        if self.has_ls_credentials:
+            body: Dict[str, Any] = {
+                "title": strip_nul_and_surrogates(title)[:160],
+                "model": model,
+                "tags": tags or ["codex-agy-bridge"],
+            }
+            pid = project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+            if pid:
+                body["projectId"] = pid
+            if prompt_text:
+                body["prompt"] = [{"text": strip_nul_and_surrogates(prompt_text)}]
+            res = self._call_conversation_service("CreateConversation", body, timeout_sec=10.0)
+            if res and isinstance(res.get("conversation"), dict):
+                conv = res["conversation"]
+                return {"ok": True, "conversation_id": conv.get("id", ""), "conversation": conv}
+
+        # Fallback: agentapi new-conversation (available in Sidecar)
+        if self.config.agentapi_bin and prompt_text:
+            cmd = [self.config.agentapi_bin, "new-conversation", f"--title={title[:140]}", f"--model={model}", strip_nul_and_surrogates(prompt_text)]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                if proc.returncode == 0:
+                    return {"ok": True, "stdout": proc.stdout.strip(), "via": "agentapi"}
+                return {"ok": False, "error": proc.stderr.strip() or f"agentapi exit {proc.returncode}"}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return {
+            "ok": False,
+            "error": (
+                "Antigravity ConversationService credentials are not available in this process. "
+                "Ensure the codex-agy-bridge Sidecar is running inside Antigravity App."
+            ),
+        }
+
+    def send_message_as_user(
+        self,
+        conversation_id: str,
+        content: str,
+        model: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Send a user-role prompt into an existing Antigravity conversation (Sidecar only)."""
+        if not self.config.agentapi_bin:
+            return {"ok": False, "error": "agentapi binary not found"}
+        cmd = [self.config.agentapi_bin, "send-message", "--as-user"]
+        if model:
+            cmd.append(f"--model={model}")
+        cmd.extend([conversation_id, strip_nul_and_surrogates(content)])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if proc.returncode == 0:
+                return {"ok": True, "conversation_id": conversation_id, "stdout": proc.stdout.strip()}
+            return {"ok": False, "error": proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def update_conversation_title(self, conversation_id: str, title: str) -> bool:
+        res = self._call_conversation_service(
+            "UpdateConversation",
+            {"conversationId": conversation_id, "annotations": {"title": title[:160]}},
+        )
+        return res is not None
+
+    # ------------------------------------------------------------------
+    # Active State Detection (Live API + Summaries DB + Presence Lock)
+    # ------------------------------------------------------------------
+
+    def is_conversation_running(self, conversation_id: str) -> Optional[bool]:
+        live = self.get_live_conversation(conversation_id)
+        if live and isinstance(live.get("state"), dict):
+            run_state = str(live["state"].get("runState") or "")
+            if run_state == "RUN_STATE_RUNNING":
+                return True
+            if run_state in ("RUN_STATE_IDLE", "RUN_STATE_CANCELLING"):
+                return False
+
+        # Fallback: check presence lock or summaries DB status
+        conn = _open_ro_sqlite(self.config.agy_summaries_db)
+        if conn is not None:
+            try:
+                row = conn.execute(
+                    "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                if row:
+                    status = str(row["status"] or "")
+                    if "RUNNING" in status:
+                        return True
+                    if "IDLE" in status or "DONE" in status:
+                        return False
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        lock_path = self.config.agy_presence_dir / f"{conversation_id}.lock"
+        if lock_path.exists():
+            fd = -1
+            try:
+                fd = os.open(str(lock_path), os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    return False
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                        return True
+            except OSError:
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return None
+
+    # ------------------------------------------------------------------
+    # Discovery (Read-Only from conversation_summaries.db)
+    # ------------------------------------------------------------------
+
+    def list_conversations(
+        self,
+        workspace_path: Optional[str] = None,
+        query: str = "",
+        include_subagents: bool = False,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        conn = _open_ro_sqlite(self.config.agy_summaries_db)
+        if conn is None:
+            return []
+        try:
+            clauses = ["killed = 0"]
+            params: List[Any] = []
+            if not include_subagents:
+                clauses.append("(parent_conversation_id = '' OR parent_conversation_id IS NULL)")
+                clauses.append("nesting_depth = 0")
+            if query:
+                like = f"%{query}%"
+                clauses.append("(title LIKE ? OR preview LIKE ? OR conversation_id LIKE ?)")
+                params.extend([like, like, like])
+            where = "WHERE " + " AND ".join(clauses)
+            # Fetch a slightly wider slice if workspace filtering is requested in Python
+            sql_limit = int(limit * 4) if workspace_path else int(limit)
+            params.append(sql_limit)
+            rows = conn.execute(
+                f"""
+                SELECT conversation_id, title, preview, step_count, last_modified_time,
+                       workspace_uris, status, source, project_id, agent_name, last_user_input_time
+                  FROM conversation_summaries
+                  {where}
+                 ORDER BY last_modified_time DESC
+                 LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+            norm_filter = normalize_workspace_path(workspace_path) if workspace_path else ""
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                cid = str(r["conversation_id"])
+                ws_list = self._parse_workspace_uris(r["workspace_uris"])
+                primary_ws = ws_list[0] if ws_list else ""
+                if norm_filter and norm_filter not in ws_list:
+                    continue
+                status = str(r["status"] or "")
+                updated_ms = _iso_to_ms(r["last_modified_time"])
+                out.append(
+                    {
+                        "app_kind": APP_ANTIGRAVITY,
+                        "native_id": cid,
+                        "title": (r["title"] or r["preview"] or cid[:8]).strip()[:160],
+                        "preview": (r["preview"] or "")[:240],
+                        "workspace_path": primary_ws,
+                        "workspaces": ws_list,
+                        "originator": r["source"] or "Antigravity App",
+                        "project_id": r["project_id"] or "",
+                        "step_count": int(r["step_count"] or 0),
+                        "model": "",
+                        "updated_at_ms": updated_ms,
+                        "created_at_ms": _iso_to_ms(r["last_user_input_time"]) or updated_ms,
+                        "native_active": "RUNNING" in status,
+                    }
+                )
+                if len(out) >= limit:
+                    break
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    def get_conversation_meta(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        conn = _open_ro_sqlite(self.config.agy_summaries_db)
+        if conn is None:
+            return None
+        try:
+            r = conn.execute(
+                """
+                SELECT conversation_id, title, preview, step_count, last_modified_time,
+                       workspace_uris, status, source, project_id, last_user_input_time
+                  FROM conversation_summaries
+                 WHERE conversation_id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+            if not r:
+                return None
+            ws_list = self._parse_workspace_uris(r["workspace_uris"])
+            updated_ms = _iso_to_ms(r["last_modified_time"])
+            return {
+                "app_kind": APP_ANTIGRAVITY,
+                "native_id": str(r["conversation_id"]),
+                "title": (r["title"] or r["preview"] or conversation_id[:8]).strip()[:160],
+                "preview": (r["preview"] or "")[:240],
+                "workspace_path": ws_list[0] if ws_list else "",
+                "workspaces": ws_list,
+                "originator": r["source"] or "Antigravity App",
+                "project_id": r["project_id"] or "",
+                "step_count": int(r["step_count"] or 0),
+                "model": "",
+                "updated_at_ms": updated_ms,
+                "created_at_ms": _iso_to_ms(r["last_user_input_time"]) or updated_ms,
+                "native_active": "RUNNING" in str(r["status"] or ""),
+            }
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Transcript Harvesting (brain/<id>/.system_generated/logs/transcript.jsonl)
+    # ------------------------------------------------------------------
+
+    def transcript_path(self, conversation_id: str) -> Optional[Path]:
+        base = self.config.agy_brain_dir / conversation_id / ".system_generated" / "logs"
+        for name in ("transcript.jsonl", "transcript_full.jsonl"):
+            p = base / name
+            if p.is_file():
+                return p
+        return None
+
+    def read_conversation_events(
+        self,
+        conversation_id: str,
+        limit: int = 300,
+        explicit_transcript_path: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Parse Antigravity transcript.jsonl into normalized chronological bridge events."""
+        tpath = Path(explicit_transcript_path) if explicit_transcript_path and os.path.isfile(explicit_transcript_path) else self.transcript_path(conversation_id)
+        if tpath is None:
+            return []
+
+        meta = self.get_conversation_meta(conversation_id)
+        origin_client = (meta or {}).get("originator") or "Antigravity App"
+
+        events: List[Dict[str, Any]] = []
+        tool_buf: List[str] = []
+        files_buf: List[str] = []
+        last_tool_step = 0
+        last_tool_ts = 0
+        last_model = ""
+
+        def flush_tools() -> None:
+            nonlocal tool_buf, files_buf
+            if not tool_buf and not files_buf:
+                return
+            lines = tool_buf[:12]
+            if len(tool_buf) > 12:
+                lines.append(f"... (+{len(tool_buf) - 12} more tool calls)")
+            events.append(
+                {
+                    "dedup_key": f"agy:{conversation_id}:tools:{last_tool_step}",
+                    "origin_app": APP_ANTIGRAVITY,
+                    "origin_native_id": conversation_id,
+                    "origin_client": origin_client,
+                    "model": last_model,
+                    "turn_id": f"step-{last_tool_step}",
+                    "role": "tool_summary",
+                    "content_md": "\n".join(lines),
+                    "changed_files": sorted(set(files_buf)),
+                    "raw_ref": f"transcript:{conversation_id}:step={last_tool_step}",
+                    "created_at_ms": last_tool_ts,
+                }
+            )
+            tool_buf = []
+            files_buf = []
+
+        try:
+            with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
+                for line_no, line in enumerate(fh, start=1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    stype = str(obj.get("type") or "")
+                    step_idx = int(obj.get("step_index") if obj.get("step_index") is not None else line_no)
+                    ts_ms = _iso_to_ms(obj.get("created_at"))
+
+                    if stype == "USER_INPUT":
+                        flush_tools()
+                        content = str(obj.get("content") or "").strip()
+                        if not content or has_bridge_marker(content):
+                            continue
+                        events.append(
+                            {
+                                "dedup_key": f"agy:{conversation_id}:step:{step_idx}",
+                                "origin_app": APP_ANTIGRAVITY,
+                                "origin_native_id": conversation_id,
+                                "origin_client": origin_client,
+                                "model": last_model,
+                                "turn_id": f"step-{step_idx}",
+                                "role": "user",
+                                "content_md": content,
+                                "changed_files": [],
+                                "raw_ref": f"transcript:{conversation_id}:step={step_idx}",
+                                "created_at_ms": ts_ms,
+                            }
+                        )
+                    elif stype == "PLANNER_RESPONSE":
+                        model = str(obj.get("model") or last_model)
+                        if model:
+                            last_model = model
+                        tcalls = obj.get("tool_calls") or []
+                        for tc in tcalls:
+                            if not isinstance(tc, dict):
+                                continue
+                            tname = str(tc.get("name") or "")
+                            if tname.startswith("mcp_codex-agy-bridge") or tname in ("update_focus", "update_steps"):
+                                continue
+                            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                            if tname in ("write_file", "edit_file", "replace_file_content", "multi_replace_file_content"):
+                                fpath = args.get("Path") or args.get("TargetFile")
+                                if fpath:
+                                    files_buf.append(str(fpath))
+                                    tool_buf.append(f"{tname}: {fpath}")
+                            elif tname == "run_command":
+                                cmd = str(args.get("CommandLine") or "").strip().splitlines()[0] if args.get("CommandLine") else ""
+                                tool_buf.append(f"$ {cmd[:140]}")
+                            elif tname:
+                                tool_buf.append(f"tool:{tname}")
+                            last_tool_step = step_idx
+                            last_tool_ts = ts_ms
+
+                        content = str(obj.get("content") or "").strip()
+                        if content and not has_bridge_marker(content):
+                            flush_tools()
+                            events.append(
+                                {
+                                    "dedup_key": f"agy:{conversation_id}:step:{step_idx}",
+                                    "origin_app": APP_ANTIGRAVITY,
+                                    "origin_native_id": conversation_id,
+                                    "origin_client": origin_client,
+                                    "model": model,
+                                    "turn_id": f"step-{step_idx}",
+                                    "role": "assistant",
+                                    "content_md": content,
+                                    "changed_files": [],
+                                    "raw_ref": f"transcript:{conversation_id}:step={step_idx}",
+                                    "created_at_ms": ts_ms,
+                                }
+                            )
+        except OSError:
+            return []
+
+        flush_tools()
+        return events[-limit:]
+
+    @staticmethod
+    def _parse_workspace_uris(raw: Any) -> List[str]:
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(items, list):
+                return []
+            return [normalize_workspace_path(str(u)) for u in items if u]
+        except json.JSONDecodeError:
+            return []

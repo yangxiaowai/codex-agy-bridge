@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Codex ⇄ Antigravity Session Bridge</title>
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">⇄</span>
+          <div class="brand-copy">
+            <h1 class="brand-title">Session Bridge</h1>
+            <p class="brand-sub" id="mode-subtitle">Codex ⇄ Antigravity Federated Console</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="device-pill" class="pill pill-muted" title="Connected devices">Local</span>
+          <span id="conn-pill" class="pill pill-muted">Connecting…</span>
+          <button id="btn-sync-now" type="button" class="btn btn-ghost hidden" title="Sync across devices now">⇅ Sync</button>
+          <button id="btn-pair-open" type="button" class="btn btn-primary">+ Pair</button>
+          <button id="btn-refresh" type="button" class="btn btn-ghost" title="Refresh sessions">↻</button>
+        </div>
+      </header>
+
+      <div class="workspace" id="workspace">
+        <aside class="rail" aria-label="Sessions">
+          <div class="rail-controls">
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="Filter title, workspace, or #id…"
+              aria-label="Filter sessions"
+            />
+            <div class="tabs" role="tablist" aria-label="Session categories">
+              <button type="button" class="tab active" data-tab="shared" role="tab" aria-selected="true">
+                Shared <span class="count" id="cnt-shared">0</span>
+              </button>
+              <button type="button" class="tab" data-tab="codex" role="tab" aria-selected="false">
+                Codex <span class="count" id="cnt-codex">0</span>
+              </button>
+              <button type="button" class="tab" data-tab="antigravity" role="tab" aria-selected="false">
+                AGY <span class="count" id="cnt-agy">0</span>
+              </button>
+            </div>
+          </div>
+          <div id="session-list" class="session-list" role="list"></div>
+        </aside>
+
+        <main class="stage" aria-label="Timeline and Controls">
+          <div id="empty-stage" class="empty-stage">
+            <div class="empty-glyph" aria-hidden="true">⇄</div>
+            <h2>Select a session to inspect or bridge</h2>
+            <p>
+              Browse unified timelines across Codex and Antigravity, inspect SSH-style exclusive
+              write locks, or pair two conversations for automatic incremental sync.
+            </p>
+            <button id="btn-empty-pair" type="button" class="btn btn-primary">Pair Codex ⇄ Antigravity Session</button>
+          </div>
+
+          <section id="detail-stage" class="detail-stage hidden">
+            <div class="detail-head">
+              <div class="detail-title-row">
+                <div class="detail-title-group">
+                  <button id="btn-back-mobile" type="button" class="btn btn-ghost btn-sm mobile-only">← Sessions</button>
+                  <h2 id="detail-title" class="detail-title">Session</h2>
+                </div>
+                <div id="detail-peers" class="peer-strip"></div>
+              </div>
+              <div id="lock-bar" class="lock-bar lock-idle">
+                <div class="lock-info">
+                  <span class="lock-led" aria-hidden="true"></span>
+                  <span id="lock-text">Write lock: Idle — both apps ready</span>
+                </div>
+                <div class="lock-actions" id="lock-actions"></div>
+              </div>
+            </div>
+
+            <div id="timeline" class="timeline" aria-live="polite"></div>
+
+            <div class="dock" id="action-dock">
+              <div class="dock-top">
+                <div class="dock-targets" role="group" aria-label="Target runtime">
+                  <button type="button" class="target-btn active" data-target="codex">
+                    <span class="dot dot-codex"></span>Continue in Codex
+                  </button>
+                  <button type="button" class="target-btn" data-target="antigravity">
+                    <span class="dot dot-agy"></span>Continue in Antigravity
+                  </button>
+                </div>
+                <div class="dock-extras" id="dock-extras"></div>
+              </div>
+              <div class="dock-compose">
+                <textarea
+                  id="prompt-input"
+                  rows="2"
+                  placeholder="Optional continuation prompt (or leave blank to sync context / create linked session)…"
+                ></textarea>
+                <div class="dock-send-col">
+                  <button id="btn-handoff" type="button" class="btn btn-primary">Switch &amp; Sync</button>
+                  <button id="btn-queue" type="button" class="btn btn-ghost btn-sm" title="Queue while peer holds lock">Queue</button>
+                </div>
+              </div>
+              <p id="dock-feedback" class="dock-feedback" role="status"></p>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- Native Modal Dialog: Pair Codex + Antigravity Sessions -->
+    <dialog id="pair-dialog" closedby="any" aria-labelledby="pair-dialog-title">
+      <h1 id="pair-dialog-title" class="dialog-title">Pair Shared Session</h1>
+      <p class="dialog-desc">
+        Link a Codex thread and/or an Antigravity conversation into one federated session with
+        automatic delta sync and exclusive write locking.
+      </p>
+      <form id="pair-form" method="dialog" class="dialog-form">
+        <label class="field">
+          <span>Shared Title (optional)</span>
+          <input id="pair-title" type="text" placeholder="Auto-inferred from selected session" />
+        </label>
+        <label class="field">
+          <span>Codex Thread</span>
+          <select id="pair-codex-select"></select>
+        </label>
+        <label class="field">
+          <span>Antigravity Conversation</span>
+          <select id="pair-agy-select"></select>
+        </label>
+        <div class="dialog-footer">
+          <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
+          <button type="submit" value="confirm" class="btn btn-primary">Bind &amp; Harvest</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Native Modal Dialog: Confirm Force Steal / Release Lock -->
+    <dialog id="lock-dialog" closedby="closerequest" aria-labelledby="lock-dialog-title">
+      <h1 id="lock-dialog-title" class="dialog-title">Override Write Lock?</h1>
+      <p id="lock-dialog-desc" class="dialog-desc">
+        Another client currently holds the exclusive write lease. Releasing or stealing it while a
+        peer turn is still running may cause overlapping edits in the workspace.
+      </p>
+      <form method="dialog" class="dialog-footer">
+        <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Keep Lock</button>
+        <button type="submit" value="confirm" class="btn btn-danger">Force Release</button>
+      </form>
+    </dialog>
+
+    <div id="toast-area" class="toast-area" aria-live="polite"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,945 @@
+import './styles.css';
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+
+type AppKind = 'codex' | 'antigravity';
+
+interface Binding {
+  shared_id: string;
+  app_kind: AppKind;
+  native_id: string;
+  device_id?: string;
+  device_name?: string;
+  is_local_device?: boolean;
+  originator: string;
+  model: string;
+  synced_seq: number;
+  unsynced_peer_events?: number;
+  sync_state?: 'in_sync' | 'behind';
+  native_active?: boolean;
+}
+
+interface LockInfo {
+  locked: boolean;
+  stale?: boolean;
+  stale_reason?: string;
+  age_ms?: number;
+  via_hub?: boolean;
+  lease?: {
+    holder_app: AppKind;
+    holder_native_id: string;
+    holder_client?: string;
+    holder_device_id?: string;
+    holder_device_name?: string;
+    acquired_at_ms: number;
+  } | null;
+}
+
+interface SharedSession {
+  shared_id: string;
+  title: string;
+  workspace_path: string;
+  repo_fingerprint?: string;
+  git_branch?: string;
+  latest_seq: number;
+  updated_at_ms: number;
+  pending_queue_count?: number;
+  bindings: Binding[];
+  lock: LockInfo;
+}
+
+interface PeerDevice {
+  device_id: string;
+  device_name: string;
+  role: string;
+  platform?: string;
+  is_local?: boolean;
+  online?: boolean;
+}
+
+interface NativeItem {
+  app_kind: AppKind;
+  native_id: string;
+  title: string;
+  preview: string;
+  workspace_path: string;
+  originator: string;
+  model: string;
+  updated_at_ms: number;
+  native_active: boolean;
+  shared_id?: string | null;
+}
+
+interface BridgeEvent {
+  seq: number;
+  origin_app: AppKind;
+  origin_native_id: string;
+  origin_client: string;
+  origin_device_name?: string;
+  model: string;
+  role: string;
+  content_md: string;
+  changed_files?: string[];
+  git_branch?: string;
+  git_sha?: string;
+  created_at_ms: number;
+}
+
+interface SessionsPayload {
+  shared_sessions: SharedSession[];
+  codex_threads: NativeItem[];
+  antigravity_conversations: NativeItem[];
+  devices?: PeerDevice[];
+  remote?: {
+    mode: string;
+    hub_url?: string;
+    has_folder_sync?: boolean;
+    local_device?: { device_id: string; device_name: string };
+  };
+  summary: {
+    shared_count: number;
+    codex_count: number;
+    antigravity_count: number;
+    locked_count: number;
+    device_count?: number;
+  };
+  focus_shared_id?: string;
+}
+
+type Selection =
+  | { mode: 'shared'; sharedId: string }
+  | { mode: 'standalone'; appKind: AppKind; nativeId: string };
+
+// ------------------------------------------------------------------
+// Dual-Mode Transport (MCP App iframe via ext-apps OR Localhost REST/SSE)
+// ------------------------------------------------------------------
+
+const isEmbeddedIframe = (() => {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+})();
+
+const bridgeToken =
+  document.querySelector<HTMLMetaElement>('meta[name="bridge-token"]')?.content || '';
+
+let mcpApp: App | null = null;
+let hostCaps: Record<string, unknown> = {};
+
+async function callBackend(tool: string, args: Record<string, unknown> = {}): Promise<any> {
+  if (mcpApp) {
+    const res = await mcpApp.callServerTool({ name: tool, arguments: args });
+    const sc = (res as any)?.structuredContent;
+    if (sc && typeof sc === 'object') return sc;
+    const text = (res as any)?.content?.[0]?.text || '{}';
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: !(res as any)?.isError, message: text };
+    }
+  }
+
+  // Standalone localhost HTTP Daemon mode
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (bridgeToken) headers['Authorization'] = `Bearer ${bridgeToken}`;
+
+  if (tool === 'bridge_list_sessions' || tool === 'bridge_open_console') {
+    const q = new URLSearchParams();
+    if (args.workspace_path) q.set('workspace', String(args.workspace_path));
+    if (args.query) q.set('q', String(args.query));
+    if (args.limit) q.set('limit', String(args.limit));
+    const r = await fetch(`/api/sessions?${q.toString()}`, { headers });
+    return r.json();
+  }
+  if (tool === 'bridge_read_timeline') {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(args)) {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+    }
+    const r = await fetch(`/api/timeline?${q.toString()}`, { headers });
+    return r.json();
+  }
+  if (tool === 'bridge_bind_sessions') {
+    const r = await fetch('/api/bind', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_unbind_session') {
+    const r = await fetch('/api/unbind', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_handoff') {
+    const r = await fetch('/api/handoff', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_queue_message') {
+    const r = await fetch('/api/queue', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_lock_control') {
+    const action = String(args.action || 'inspect');
+    if (action === 'inspect') {
+      const r = await fetch(`/api/lock/inspect?shared_id=${encodeURIComponent(String(args.shared_id))}`, { headers });
+      return r.json();
+    }
+    const endpoint = action === 'release' ? '/api/lock/release' : '/api/lock/acquire';
+    const body =
+      action === 'release'
+        ? { shared_id: args.shared_id, force: true }
+        : {
+            shared_id: args.shared_id,
+            holder_app: args.app_kind || 'antigravity',
+            holder_native_id: args.native_id || 'manual',
+            force_steal: action === 'steal',
+          };
+    const r = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body) });
+    return r.json();
+  }
+  if (tool === 'bridge_sync_now') {
+    const r = await fetch('/api/sync/now', { method: 'POST', headers, body: '{}' });
+    return r.json();
+  }
+  if (tool === 'bridge_devices') {
+    const r = await fetch('/api/devices', { headers });
+    return r.json();
+  }
+  if (tool === 'bridge_health') {
+    const r = await fetch('/api/health', { headers });
+    return r.json();
+  }
+  return { ok: false, error: `Unsupported tool ${tool}` };
+}
+
+// ------------------------------------------------------------------
+// State & DOM References
+// ------------------------------------------------------------------
+
+let stateData: SessionsPayload = {
+  shared_sessions: [],
+  codex_threads: [],
+  antigravity_conversations: [],
+  summary: { shared_count: 0, codex_count: 0, antigravity_count: 0, locked_count: 0 },
+};
+let activeTab: 'shared' | 'codex' | 'antigravity' = 'shared';
+let searchTerm = '';
+let selection: Selection | null = null;
+let targetApp: AppKind = 'codex';
+let lastTimelineEvents: BridgeEvent[] = [];
+let lastTimelineTitle = '';
+let pendingLockAction: { sharedId: string; mode: 'release' | 'steal' } | null = null;
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const workspaceEl = $<HTMLDivElement>('workspace');
+const sessionListEl = $<HTMLDivElement>('session-list');
+const emptyStageEl = $<HTMLDivElement>('empty-stage');
+const detailStageEl = $<HTMLElement>('detail-stage');
+const detailTitleEl = $<HTMLHeadingElement>('detail-title');
+const detailPeersEl = $<HTMLDivElement>('detail-peers');
+const lockBarEl = $<HTMLDivElement>('lock-bar');
+const lockTextEl = $<HTMLSpanElement>('lock-text');
+const lockActionsEl = $<HTMLDivElement>('lock-actions');
+const timelineEl = $<HTMLDivElement>('timeline');
+const promptInput = $<HTMLTextAreaElement>('prompt-input');
+const dockFeedback = $<HTMLParagraphElement>('dock-feedback');
+const dockExtras = $<HTMLDivElement>('dock-extras');
+const devicePill = $<HTMLSpanElement>('device-pill');
+const btnSyncNow = $<HTMLButtonElement>('btn-sync-now');
+const connPill = $<HTMLSpanElement>('conn-pill');
+const modeSubtitle = $<HTMLParagraphElement>('mode-subtitle');
+const pairDialog = $<HTMLDialogElement>('pair-dialog');
+const lockDialog = $<HTMLDialogElement>('lock-dialog');
+
+// ------------------------------------------------------------------
+// Utilities
+// ------------------------------------------------------------------
+
+function shortId(id: string): string {
+  return id ? id.slice(0, 8) : 'unknown';
+}
+
+function baseName(p: string): string {
+  if (!p) return '';
+  const segs = p.replace(/\/+$/, '').split('/');
+  return segs[segs.length - 1] || p;
+}
+
+function relTime(ms: number): string {
+  if (!ms) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(ms).toLocaleDateString();
+}
+
+function showToast(msg: string): void {
+  const area = $('toast-area');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  area.appendChild(el);
+  window.setTimeout(() => el.remove(), 3400);
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// ------------------------------------------------------------------
+// Rendering: Session List
+// ------------------------------------------------------------------
+
+function renderCounts(): void {
+  $('cnt-shared').textContent = String(stateData.shared_sessions.length);
+  $('cnt-codex').textContent = String(stateData.codex_threads.length);
+  $('cnt-agy').textContent = String(stateData.antigravity_conversations.length);
+
+  const rem = stateData.remote;
+  const devs = stateData.devices || [];
+  if (rem) {
+    const devName = rem.local_device?.device_name || 'Local';
+    const onlineCount = devs.filter((d) => d.online).length || 1;
+    const modeTag = rem.mode === 'hub' ? 'Hub' : rem.mode === 'spoke' ? 'Spoke' : rem.has_folder_sync ? 'Folder' : 'Local';
+    devicePill.textContent = devs.length > 1 ? `${devName} · ${modeTag} (${onlineCount}/${devs.length})` : `${devName} · ${modeTag}`;
+    devicePill.title = devs.map((d) => `${d.device_name} [${d.role}${d.online ? ', online' : ', offline'}]`).join('\n');
+    const canSync = rem.mode === 'spoke' || Boolean(rem.has_folder_sync);
+    btnSyncNow.classList.toggle('hidden', !canSync);
+  }
+}
+
+function renderList(): void {
+  renderCounts();
+  sessionListEl.replaceChildren();
+  const q = searchTerm.trim().toLowerCase();
+
+  if (activeTab === 'shared') {
+    const items = stateData.shared_sessions.filter((s) => {
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        s.shared_id.toLowerCase().includes(q) ||
+        s.workspace_path.toLowerCase().includes(q)
+      );
+    });
+    if (items.length === 0) {
+      sessionListEl.appendChild(
+        el('p', 'card-meta', 'No paired sessions yet. Click "+ Pair" or pick a Codex/AGY session to bridge.'),
+      );
+      return;
+    }
+    for (const s of items) {
+      const btn = el('button', 'session-card');
+      btn.type = 'button';
+      if (selection?.mode === 'shared' && selection.sharedId === s.shared_id) {
+        btn.classList.add('selected');
+      }
+      const top = el('div', 'card-top');
+      top.appendChild(el('span', 'card-title', s.title));
+      if (s.lock?.locked && s.lock.lease) {
+        const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
+        const dtag = s.lock.lease.holder_device_name ? `@${s.lock.lease.holder_device_name}` : '';
+        top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}${dtag}`));
+      }
+      btn.appendChild(top);
+
+      const meta = el('div', 'card-meta');
+      for (const b of s.bindings) {
+        const cls = b.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy';
+        const sym = b.sync_state === 'behind' ? `↻${b.unsynced_peer_events || ''}` : '✓';
+        const lbl = b.app_kind === 'codex' ? 'Codex' : 'AGY';
+        const dtag = b.device_name ? `@${b.device_name}` : '';
+        meta.appendChild(el('span', cls, `${lbl}${dtag} #${shortId(b.native_id)} ${sym}`));
+      }
+      if (s.repo_fingerprint) {
+        meta.appendChild(el('span', 'mono', s.repo_fingerprint));
+      } else if (s.workspace_path) {
+        meta.appendChild(el('span', 'mono', baseName(s.workspace_path)));
+      }
+      meta.appendChild(el('span', '', relTime(s.updated_at_ms)));
+      btn.appendChild(meta);
+
+      btn.addEventListener('click', () => selectSession({ mode: 'shared', sharedId: s.shared_id }));
+      sessionListEl.appendChild(btn);
+    }
+    return;
+  }
+
+  const nativeList =
+    activeTab === 'codex' ? stateData.codex_threads : stateData.antigravity_conversations;
+  const filtered = nativeList.filter((item) => {
+    if (!q) return true;
+    return (
+      item.title.toLowerCase().includes(q) ||
+      item.native_id.toLowerCase().includes(q) ||
+      item.workspace_path.toLowerCase().includes(q)
+    );
+  });
+
+  if (filtered.length === 0) {
+    sessionListEl.appendChild(el('p', 'card-meta', `No ${activeTab} conversations matched.`));
+    return;
+  }
+
+  for (const item of filtered) {
+    const btn = el('button', 'session-card');
+    btn.type = 'button';
+    const isSelected =
+      (selection?.mode === 'standalone' &&
+        selection.appKind === item.app_kind &&
+        selection.nativeId === item.native_id) ||
+      (selection?.mode === 'shared' && item.shared_id && selection.sharedId === item.shared_id);
+    if (isSelected) btn.classList.add('selected');
+
+    const top = el('div', 'card-top');
+    top.appendChild(el('span', 'card-title', item.title));
+    if (item.shared_id) {
+      top.appendChild(el('span', 'pill pill-muted', '⇄ Linked'));
+    } else if (item.native_active) {
+      top.appendChild(el('span', 'pill pill-locked', 'Active'));
+    }
+    btn.appendChild(top);
+
+    const meta = el('div', 'card-meta');
+    meta.appendChild(
+      el(
+        'span',
+        item.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy',
+        `#${shortId(item.native_id)}`,
+      ),
+    );
+    if (item.model) meta.appendChild(el('span', 'mono', item.model));
+    if (item.workspace_path) meta.appendChild(el('span', 'mono', baseName(item.workspace_path)));
+    meta.appendChild(el('span', '', relTime(item.updated_at_ms)));
+    btn.appendChild(meta);
+
+    btn.addEventListener('click', () => {
+      if (item.shared_id) {
+        selectSession({ mode: 'shared', sharedId: item.shared_id });
+      } else {
+        selectSession({ mode: 'standalone', appKind: item.app_kind, nativeId: item.native_id });
+      }
+    });
+    sessionListEl.appendChild(btn);
+  }
+}
+
+// ------------------------------------------------------------------
+// Rendering: Timeline & Lock Bar
+// ------------------------------------------------------------------
+
+async function selectSession(sel: Selection): Promise<void> {
+  selection = sel;
+  workspaceEl.classList.add('has-selection');
+  emptyStageEl.classList.add('hidden');
+  detailStageEl.classList.remove('hidden');
+  renderList();
+
+  // Default handoff target to the opposite app for standalone sessions
+  if (sel.mode === 'standalone') {
+    setTargetApp(sel.appKind === 'codex' ? 'antigravity' : 'codex');
+  }
+
+  timelineEl.replaceChildren(el('p', 'card-meta', 'Loading timeline…'));
+  dockFeedback.textContent = '';
+
+  const args =
+    sel.mode === 'shared'
+      ? { shared_id: sel.sharedId, limit: 100 }
+      : { app_kind: sel.appKind, native_id: sel.nativeId, limit: 100 };
+  const data = await callBackend('bridge_read_timeline', args);
+  if (!data?.ok) {
+    timelineEl.replaceChildren(el('p', 'card-meta', data?.error || 'Failed to load timeline.'));
+    return;
+  }
+
+  renderDetail(data);
+}
+
+function renderDetail(data: any): void {
+  const sess = data.session || {};
+  const isShared = data.mode === 'shared';
+  lastTimelineTitle = sess.title || 'Session';
+  lastTimelineEvents = data.events || [];
+  detailTitleEl.textContent = lastTimelineTitle;
+
+  // Peer pills
+  detailPeersEl.replaceChildren();
+  if (isShared) {
+    const bindings: Binding[] = sess.bindings || [];
+    for (const b of bindings) {
+      const cls = b.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy';
+      const label = b.app_kind === 'codex' ? 'Codex' : 'Antigravity';
+      const dtag = b.device_name ? `@${b.device_name}` : '';
+      detailPeersEl.appendChild(el('span', cls, `${label}${dtag} · #${shortId(b.native_id)}`));
+    }
+    if (sess.repo_fingerprint) {
+      detailPeersEl.appendChild(el('span', 'pill pill-muted mono', sess.repo_fingerprint));
+    }
+    detailPeersEl.appendChild(el('span', 'pill pill-muted mono', `shared:${shortId(sess.shared_id)}`));
+  } else {
+    const kind: AppKind = sess.app_kind || (selection?.mode === 'standalone' ? selection.appKind : 'codex');
+    const nid: string = sess.native_id || (selection?.mode === 'standalone' ? selection.nativeId : '');
+    detailPeersEl.appendChild(
+      el('span', kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy', `${kind} · #${shortId(nid)} (unbound)`),
+    );
+    const promoteBtn = el('button', 'btn btn-sm', 'Promote to Shared');
+    promoteBtn.type = 'button';
+    promoteBtn.addEventListener('click', async () => {
+      const res = await callBackend('bridge_bind_sessions', {
+        codex_thread_id: kind === 'codex' ? nid : undefined,
+        agy_conversation_id: kind === 'antigravity' ? nid : undefined,
+      });
+      if (res?.ok && res.session?.shared_id) {
+        showToast(`Created shared session #${shortId(res.session.shared_id)}`);
+        await refreshAll();
+        await selectSession({ mode: 'shared', sharedId: res.session.shared_id });
+      }
+    });
+    detailPeersEl.appendChild(promoteBtn);
+  }
+
+  // Lock Telemetry Bar
+  lockActionsEl.replaceChildren();
+  const lock: LockInfo | undefined = isShared ? sess.lock : undefined;
+  if (isShared && lock?.locked && lock.lease) {
+    lockBarEl.className = 'lock-bar lock-active';
+    const who = lock.lease.holder_app === 'codex' ? 'Codex' : 'Antigravity';
+    const devPart = lock.lease.holder_device_name ? ` on ${lock.lease.holder_device_name}` : '';
+    const age = Math.max(0, Math.floor((lock.age_ms || 0) / 1000));
+    lockTextEl.textContent = `🔒 Exclusive write lock held by ${who}${devPart} (#${shortId(lock.lease.holder_native_id)}) · ${age}s`;
+
+    const releaseBtn = el('button', 'btn btn-sm btn-danger', 'Force Release');
+    releaseBtn.type = 'button';
+    releaseBtn.addEventListener('click', () => {
+      pendingLockAction = { sharedId: sess.shared_id, mode: 'release' };
+      lockDialog.showModal();
+    });
+    lockActionsEl.appendChild(releaseBtn);
+  } else if (isShared) {
+    lockBarEl.className = 'lock-bar lock-idle';
+    const qCount = (data.queue || []).length;
+    lockTextEl.textContent =
+      qCount > 0
+        ? `Write lock: Idle · ${qCount} queued message(s) waiting`
+        : 'Write lock: Idle — safe to send from Codex or Antigravity';
+  } else {
+    lockBarEl.className = 'lock-bar lock-idle';
+    lockTextEl.textContent = sess.native_active
+      ? 'Native session currently active — promote to shared to enforce cross-app locking'
+      : 'Standalone session — switch & sync below to bind automatically';
+  }
+
+  // Timeline events
+  timelineEl.replaceChildren();
+  if (lastTimelineEvents.length === 0) {
+    timelineEl.appendChild(el('p', 'card-meta', 'No recorded turns yet in this session.'));
+  } else {
+    for (const ev of lastTimelineEvents) {
+      const card = el(
+        'article',
+        `event-card origin-${ev.origin_app} role-${ev.role}`,
+      );
+      const head = el('div', 'event-head');
+      const originWrap = el('div', 'event-origin');
+      originWrap.appendChild(
+        el(
+          'span',
+          ev.origin_app === 'codex' ? 'pill pill-codex' : 'pill pill-agy',
+          ev.origin_app === 'codex' ? 'Codex' : 'Antigravity',
+        ),
+      );
+      const gitTag = ev.git_branch || ev.git_sha ? `git:${ev.git_branch || ''}${ev.git_sha ? '@' + ev.git_sha : ''}` : '';
+      const provenance = [
+        ev.origin_device_name ? `@${ev.origin_device_name}` : '',
+        ev.origin_client && ev.origin_client !== ev.origin_app ? ev.origin_client : '',
+        `#${shortId(ev.origin_native_id)}`,
+        ev.model || '',
+        gitTag,
+        ev.role.toUpperCase(),
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      originWrap.appendChild(el('span', 'mono', provenance));
+      head.appendChild(originWrap);
+
+      const rightMeta = el(
+        'span',
+        'mono',
+        `seq #${ev.seq}${ev.created_at_ms ? ' · ' + new Date(ev.created_at_ms).toLocaleTimeString() : ''}`,
+      );
+      head.appendChild(rightMeta);
+      card.appendChild(head);
+
+      if (ev.role === 'tool_summary') {
+        const det = el('details', 'tool-details');
+        det.appendChild(
+          el('summary', '', `Tool activity (${(ev.changed_files || []).length} file(s) touched)`),
+        );
+        det.appendChild(el('pre', '', ev.content_md));
+        card.appendChild(det);
+      } else {
+        card.appendChild(el('p', 'event-body', ev.content_md));
+      }
+
+      if (ev.changed_files && ev.changed_files.length > 0) {
+        const chips = el('div', 'file-chips');
+        for (const f of ev.changed_files.slice(0, 10)) {
+          chips.appendChild(el('span', 'file-chip', baseName(f)));
+        }
+        card.appendChild(chips);
+      }
+      timelineEl.appendChild(card);
+    }
+    timelineEl.scrollTop = timelineEl.scrollHeight;
+  }
+
+  renderDockExtras();
+}
+
+function renderDockExtras(): void {
+  dockExtras.replaceChildren();
+  if (!mcpApp) return;
+
+  if (hostCaps.updateModelContext) {
+    const attachBtn = el('button', 'btn btn-ghost btn-sm', '📎 Attach Context Pill');
+    attachBtn.type = 'button';
+    attachBtn.addEventListener('click', async () => {
+      if (!mcpApp) return;
+      const tail = lastTimelineEvents
+        .slice(-6)
+        .map((e) => `[${e.origin_app} #${shortId(e.origin_native_id)} ${e.role}] ${e.content_md.slice(0, 500)}`)
+        .join('\n\n');
+      await mcpApp.updateModelContext({
+        content: [
+          {
+            type: 'text',
+            text: `Synced context from "${lastTimelineTitle}":\n\n${tail}`,
+            _meta: {
+              'com.google.antigravity/ui': {
+                label: `⇄ ${lastTimelineTitle.slice(0, 28)}`,
+                description: `${lastTimelineEvents.length} events from Session Bridge`,
+              },
+            },
+          } as any,
+        ],
+      });
+      showToast('Attached session context pill to your next Antigravity message');
+    });
+    dockExtras.appendChild(attachBtn);
+  }
+}
+
+function setTargetApp(app: AppKind): void {
+  targetApp = app;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.target-btn')) {
+    btn.classList.toggle('active', btn.dataset.target === app);
+  }
+}
+
+// ------------------------------------------------------------------
+// Actions: Refresh, Pair, Handoff, Queue, Lock Override
+// ------------------------------------------------------------------
+
+async function refreshAll(): Promise<void> {
+  const res = await callBackend('bridge_list_sessions', { limit: 60 });
+  if (res && Array.isArray(res.shared_sessions)) {
+    stateData = res;
+    renderList();
+    if (res.focus_shared_id && !selection) {
+      await selectSession({ mode: 'shared', sharedId: res.focus_shared_id });
+    } else if (selection) {
+      const args =
+        selection.mode === 'shared'
+          ? { shared_id: selection.sharedId, limit: 100 }
+          : { app_kind: selection.appKind, native_id: selection.nativeId, limit: 100 };
+      const tl = await callBackend('bridge_read_timeline', args);
+      if (tl?.ok) renderDetail(tl);
+    }
+  }
+}
+
+function openPairModal(): void {
+  const cxSel = $<HTMLSelectElement>('pair-codex-select');
+  const agSel = $<HTMLSelectElement>('pair-agy-select');
+  cxSel.replaceChildren(new Option('— None (bind later) —', ''));
+  for (const t of stateData.codex_threads) {
+    cxSel.appendChild(new Option(`[#${shortId(t.native_id)}] ${t.title}`, t.native_id));
+  }
+  agSel.replaceChildren(new Option('— None (bind later) —', ''));
+  for (const c of stateData.antigravity_conversations) {
+    agSel.appendChild(new Option(`[#${shortId(c.native_id)}] ${c.title}`, c.native_id));
+  }
+  $<HTMLInputElement>('pair-title').value = '';
+  pairDialog.showModal();
+}
+
+async function runHandoff(queueOnly = false): Promise<void> {
+  if (!selection) return;
+  const prompt = promptInput.value.trim();
+
+  if (queueOnly) {
+    if (selection.mode !== 'shared' || !prompt) {
+      dockFeedback.textContent = 'Queue requires a bound shared session and non-empty message.';
+      return;
+    }
+    const res = await callBackend('bridge_queue_message', {
+      shared_id: selection.sharedId,
+      target_app: targetApp,
+      message_text: prompt,
+    });
+    if (res?.ok) {
+      promptInput.value = '';
+      dockFeedback.textContent = `Queued message #${res.queue_item?.id} for ${targetApp}.`;
+      showToast('Message added to bridge queue');
+      await refreshAll();
+    } else {
+      dockFeedback.textContent = res?.error || 'Queue failed.';
+    }
+    return;
+  }
+
+  dockFeedback.textContent = `Switching to ${targetApp}…`;
+  const args: Record<string, unknown> = {
+    target_app: targetApp,
+    prompt,
+  };
+  if (selection.mode === 'shared') {
+    args.shared_id = selection.sharedId;
+  } else {
+    args.source_app = selection.appKind;
+    args.source_native_id = selection.nativeId;
+  }
+
+  const res = await callBackend('bridge_handoff', args);
+  if (!res?.ok) {
+    dockFeedback.textContent = res?.error || 'Handoff failed.';
+    return;
+  }
+
+  // If running inside Antigravity aux_pane and Sidecar couldn't create conversation directly,
+  // use MCP App's native `app.sendMessage({ _meta: { "com.google.antigravity/message": { target: "new" } } })`!
+  if (res.status === 'needs_client_launch' && mcpApp && hostCaps.message && res.ready_prompt) {
+    try {
+      const sent = await mcpApp.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: String(res.ready_prompt) }],
+        _meta: { 'com.google.antigravity/message': { target: 'new' } },
+      } as any);
+      const newConvId = (sent as any)?._meta?.['com.google.antigravity/message']?.conversationId;
+      if (newConvId && res.shared_id) {
+        await callBackend('bridge_bind_sessions', {
+          shared_id: res.shared_id,
+          agy_conversation_id: newConvId,
+        });
+        dockFeedback.textContent = `Spawned & bound Antigravity conversation #${shortId(newConvId)}!`;
+        promptInput.value = '';
+        await refreshAll();
+        return;
+      }
+    } catch {
+      // Fall through to showing hint
+    }
+  }
+
+  promptInput.value = '';
+  dockFeedback.textContent = res.hint || res.message || `Status: ${res.status}`;
+  showToast(res.status === 'queued' ? 'Peer locked — queued message safely' : `Synced to ${targetApp}`);
+  await refreshAll();
+  if (res.shared_id) {
+    await selectSession({ mode: 'shared', sharedId: res.shared_id });
+  }
+}
+
+// ------------------------------------------------------------------
+// Event Wiring & Light-Dismiss Fallback (per Modern Web Guidance)
+// ------------------------------------------------------------------
+
+function setupEventListeners(): void {
+  $('btn-refresh').addEventListener('click', () => refreshAll());
+  btnSyncNow.addEventListener('click', async () => {
+    btnSyncNow.disabled = true;
+    try {
+      const res = await callBackend('bridge_sync_now', {});
+      showToast(res?.ok ? 'Cross-device sync complete' : (res?.hub?.error || 'Sync failed'));
+      await refreshAll();
+    } finally {
+      btnSyncNow.disabled = false;
+    }
+  });
+  $('btn-pair-open').addEventListener('click', openPairModal);
+  $('btn-empty-pair').addEventListener('click', openPairModal);
+  $('btn-back-mobile').addEventListener('click', () => {
+    workspaceEl.classList.remove('has-selection');
+  });
+
+  $('search-input').addEventListener('input', (e) => {
+    searchTerm = (e.target as HTMLInputElement).value;
+    renderList();
+  });
+
+  for (const tabBtn of document.querySelectorAll<HTMLButtonElement>('.tab')) {
+    tabBtn.addEventListener('click', () => {
+      activeTab = tabBtn.dataset.tab as 'shared' | 'codex' | 'antigravity';
+      for (const b of document.querySelectorAll<HTMLButtonElement>('.tab')) {
+        const isAct = b === tabBtn;
+        b.classList.toggle('active', isAct);
+        b.setAttribute('aria-selected', String(isAct));
+      }
+      renderList();
+    });
+  }
+
+  for (const tbtn of document.querySelectorAll<HTMLButtonElement>('.target-btn')) {
+    tbtn.addEventListener('click', () => setTargetApp(tbtn.dataset.target as AppKind));
+  }
+
+  $('btn-handoff').addEventListener('click', () => runHandoff(false));
+  $('btn-queue').addEventListener('click', () => runHandoff(true));
+
+  pairDialog.addEventListener('close', async () => {
+    const val = pairDialog.returnValue;
+    pairDialog.returnValue = '';
+    if (val !== 'confirm') return;
+    const codexId = $<HTMLSelectElement>('pair-codex-select').value || undefined;
+    const agyId = $<HTMLSelectElement>('pair-agy-select').value || undefined;
+    const title = $<HTMLInputElement>('pair-title').value.trim();
+    if (!codexId && !agyId) {
+      showToast('Pick at least one Codex or Antigravity session');
+      return;
+    }
+    const res = await callBackend('bridge_bind_sessions', {
+      codex_thread_id: codexId,
+      agy_conversation_id: agyId,
+      title,
+    });
+    if (res?.ok && res.session?.shared_id) {
+      showToast(`Paired shared session #${shortId(res.session.shared_id)}`);
+      activeTab = 'shared';
+      await refreshAll();
+      await selectSession({ mode: 'shared', sharedId: res.session.shared_id });
+    } else {
+      showToast(res?.error || 'Failed to pair sessions');
+    }
+  });
+
+  lockDialog.addEventListener('close', async () => {
+    const val = lockDialog.returnValue;
+    lockDialog.returnValue = '';
+    const act = pendingLockAction;
+    pendingLockAction = null;
+    if (val !== 'confirm' || !act) return;
+    await callBackend('bridge_lock_control', {
+      action: 'release',
+      shared_id: act.sharedId,
+    });
+    showToast('Write lock released');
+    await refreshAll();
+  });
+
+  // Safari fallback for closedby="any" light dismiss
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e: PointerEvent, dlg: HTMLDialogElement) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dlg of document.querySelectorAll<HTMLDialogElement>('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dlg.addEventListener('pointerdown', (e) => {
+        pressedOutside = outside(e, dlg);
+      });
+      dlg.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e, dlg)) dlg.close();
+      });
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Bootstrap
+// ------------------------------------------------------------------
+
+async function boot(): Promise<void> {
+  setupEventListeners();
+
+  if (isEmbeddedIframe) {
+    const app = new App({ name: 'codex-agy-bridge', version: '0.1.0' }, {});
+    // Register handlers BEFORE connect() so no initial notification is missed
+    app.ontoolresult = (result: any) => {
+      const sc = result?.structuredContent;
+      if (sc && Array.isArray(sc.shared_sessions)) {
+        stateData = sc;
+        renderList();
+        if (sc.focus_shared_id) {
+          selectSession({ mode: 'shared', sharedId: sc.focus_shared_id });
+        }
+      }
+    };
+    app.onhostcontextchanged = (ctx: any) => {
+      if (ctx?.theme) applyDocumentTheme(ctx.theme);
+      if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    };
+
+    try {
+      await app.connect();
+      mcpApp = app;
+      hostCaps = (app.getHostCapabilities() as Record<string, unknown>) || {};
+      const ctx: any = app.getHostContext();
+      if (ctx?.theme) applyDocumentTheme(ctx.theme);
+      if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+      connPill.textContent = 'MCP App · Live';
+      connPill.className = 'pill pill-agy';
+      modeSubtitle.textContent = 'Antigravity Embedded MCP App Console';
+      await refreshAll();
+      // Poll gently in iframe mode (CSP blocks EventSource)
+      window.setInterval(() => {
+        refreshAll().catch(() => {});
+      }, 6000);
+      return;
+    } catch {
+      // Fallback to standalone mode if not actually hosted by an MCP Apps parent
+      mcpApp = null;
+    }
+  }
+
+  // Standalone Companion Web Console served by BridgeDaemon on 127.0.0.1
+  connPill.textContent = 'Daemon SSE · Live';
+  connPill.className = 'pill pill-codex';
+  modeSubtitle.textContent = 'Standalone Companion Console (Codex / SSH)';
+  await refreshAll();
+
+  if (bridgeToken && typeof EventSource !== 'undefined') {
+    const es = new EventSource(`/api/events/stream?token=${encodeURIComponent(bridgeToken)}`);
+    const onChange = () => {
+      refreshAll().catch(() => {});
+    };
+    es.addEventListener('state_changed', onChange);
+    es.addEventListener('lock_changed', onChange);
+    es.addEventListener('queue_changed', onChange);
+    es.addEventListener('turn_entered', onChange);
+    es.addEventListener('turn_exited', onChange);
+    es.onerror = () => {
+      connPill.textContent = 'Reconnecting…';
+      connPill.className = 'pill pill-locked';
+    };
+    es.onopen = () => {
+      connPill.textContent = 'Daemon SSE · Live';
+      connPill.className = 'pill pill-codex';
+    };
+  }
+}
+
+boot();

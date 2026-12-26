@@ -1,0 +1,158 @@
+"""Unit tests for BridgeStore and LeaseLockManager (concurrency, TTL, force-steal, queue)."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from codex_agy_bridge import APP_ANTIGRAVITY, APP_CODEX
+from codex_agy_bridge.config import BridgeConfig
+from codex_agy_bridge.locks import LeaseLockManager
+from codex_agy_bridge.store import BridgeStore, now_ms
+
+
+class TestStoreAndLocks(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.config = BridgeConfig(
+            bridge_home=root / "bridge",
+            codex_home=root / "codex",
+            agy_home=root / "agy",
+            agy_config_home=root / "agy_cfg",
+            lease_ttl_ms=5000,
+        )
+        self.store = BridgeStore(self.config)
+        self.locks = LeaseLockManager(self.config, self.store)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_shared_session_bindings_and_idempotent_events(self) -> None:
+        s = self.store.create_shared_session(title="Auth Refactor", workspace_path="/tmp/repo/")
+        sid = s["shared_id"]
+        self.store.bind_native_session(sid, APP_CODEX, "cx-1111", originator="Codex Desktop", model="gpt-6.3")
+        self.store.bind_native_session(sid, APP_ANTIGRAVITY, "ag-2222", originator="Antigravity App")
+
+        ev1 = {
+            "dedup_key": "codex:cx-1111:1",
+            "origin_app": APP_CODEX,
+            "origin_native_id": "cx-1111",
+            "origin_client": "Codex Desktop",
+            "model": "gpt-6.3",
+            "role": "user",
+            "content_md": "Fix login bug",
+            "changed_files": ["auth.py"],
+            "created_at_ms": now_ms(),
+        }
+        inserted1, seq1 = self.store.append_events(sid, [ev1])
+        self.assertEqual(inserted1, 1)
+        self.assertGreater(seq1, 0)
+
+        # Duplicate insert must be ignored idempotently
+        inserted2, seq2 = self.store.append_events(sid, [ev1])
+        self.assertEqual(inserted2, 0)
+        self.assertEqual(seq1, seq2)
+
+        # Codex authored it -> 0 unsynced for Codex, 1 unsynced for Antigravity
+        self.assertEqual(self.store.count_unsynced_peer_events(sid, APP_CODEX, "cx-1111"), 0)
+        self.assertEqual(self.store.count_unsynced_peer_events(sid, APP_ANTIGRAVITY, "ag-2222"), 1)
+
+    def test_exclusive_lock_conflict_reentry_and_release(self) -> None:
+        sid = self.store.create_shared_session(title="Lock Test")["shared_id"]
+
+        r1 = self.locks.acquire(sid, APP_CODEX, "cx-1")
+        self.assertTrue(r1.acquired)
+
+        # Same holder re-entering succeeds & refreshes
+        r_same = self.locks.acquire(sid, APP_CODEX, "cx-1")
+        self.assertTrue(r_same.acquired)
+
+        # Different app is blocked
+        r_peer = self.locks.acquire(sid, APP_ANTIGRAVITY, "ag-1")
+        self.assertFalse(r_peer.acquired)
+        self.assertIn("Codex", r_peer.reason)
+        self.assertEqual(r_peer.conflict_holder["holder_native_id"], "cx-1")
+
+        # Release by non-holder without force fails
+        self.assertFalse(self.locks.release(sid, holder_app=APP_ANTIGRAVITY, holder_native_id="ag-1"))
+        # Release by holder succeeds
+        self.assertTrue(self.locks.release(sid, holder_app=APP_CODEX, holder_native_id="cx-1"))
+
+        # Now Antigravity acquires cleanly
+        r_ag = self.locks.acquire(sid, APP_ANTIGRAVITY, "ag-1")
+        self.assertTrue(r_ag.acquired)
+
+    def test_stale_ttl_and_passive_probe_reclaim(self) -> None:
+        sid = self.store.create_shared_session(title="Stale Test")["shared_id"]
+        # Acquire with tiny 1ms TTL
+        r1 = self.locks.acquire(sid, APP_CODEX, "cx-stale", ttl_ms=1)
+        self.assertTrue(r1.acquired)
+
+        # Force heartbeat back in time
+        with self.store._tx(immediate=True) as conn:
+            conn.execute(
+                "UPDATE session_leases SET heartbeat_at_ms = ?, acquired_at_ms = ? WHERE shared_id = ?",
+                (now_ms() - 10_000, now_ms() - 10_000, sid),
+            )
+
+        r2 = self.locks.acquire(sid, APP_ANTIGRAVITY, "ag-new")
+        self.assertTrue(r2.acquired)
+        self.assertTrue(r2.reclaimed_stale)
+
+        # Passive probe reporting holder is idle should also reclaim once past grace window
+        probed_locks = LeaseLockManager(
+            self.config,
+            self.store,
+            native_active_probe=lambda app, nid: False if nid == "ag-new" else None,
+            probe_grace_ms=0,
+        )
+        r3 = probed_locks.acquire(sid, APP_CODEX, "cx-reclaimer")
+        self.assertTrue(r3.acquired)
+        self.assertTrue(r3.reclaimed_stale)
+
+    def test_force_steal_and_concurrent_threads(self) -> None:
+        sid = self.store.create_shared_session(title="Race Test")["shared_id"]
+
+        # 8 concurrent threads race to acquire the lock — exactly ONE wins
+        winners = []
+        barrier = threading.Barrier(8)
+
+        def worker(idx: int) -> None:
+            barrier.wait()
+            app = APP_CODEX if idx % 2 == 0 else APP_ANTIGRAVITY
+            res = self.locks.acquire(sid, app, f"id-{idx}")
+            if res.acquired:
+                winners.append(idx)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(winners), 1)
+
+        # Force steal succeeds regardless of active holder
+        steal = self.locks.acquire(sid, APP_ANTIGRAVITY, "stealer-99", force_steal=True)
+        self.assertTrue(steal.acquired)
+        self.assertEqual(steal.lease["holder_native_id"], "stealer-99")
+
+    def test_message_queue_lifecycle(self) -> None:
+        sid = self.store.create_shared_session(title="Queue Test")["shared_id"]
+        q1 = self.store.enqueue_message(sid, APP_CODEX, "Run pytest next", sender_app=APP_ANTIGRAVITY)
+        self.assertEqual(q1["status"], "pending")
+        pending = self.store.list_queue(sid, status="pending")
+        self.assertEqual(len(pending), 1)
+        self.store.update_queue_status(q1["id"], "dispatched")
+        self.assertEqual(len(self.store.list_queue(sid, status="pending")), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

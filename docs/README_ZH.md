@@ -1,0 +1,149 @@
+<p align="right">
+  <a href="../README.md">English</a> · <strong>简体中文</strong>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./images/hero-light.svg">
+    <img alt="codex-agy-bridge — 联邦会话共享、仿 SSH 排他写锁与跨设备协同同步" src="./images/hero-dark.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/yangxiaowai/codex-agy-bridge/actions/workflows/ci.yml"><img src="https://github.com/yangxiaowai/codex-agy-bridge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/python-3.9%2B%20(%E9%9B%B6%E4%BE%9D%E8%B5%96)-3B82F6.svg" alt="Python 3.9+ Zero Dependencies">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-64748B.svg" alt="macOS and Linux">
+  <a href="./PROTOCOL.md"><img src="https://img.shields.io/badge/protocol-v2%20%E8%A7%84%E8%8C%83-F59E0B.svg" alt="Protocol v2 Spec"></a>
+</p>
+
+<p align="center">
+  <b>打通 OpenAI Codex 与 Google Antigravity 的联邦共享会话插件：统一查看两边带来源徽章的对话历史、仿 Codex SSH 机制的并发排他写锁、切软件自动增量续聊，并支持 MacBook Pro ⇄ Mac mini 多设备协同开发。</b>
+</p>
+
+---
+
+## 为什么做 `codex-agy-bridge`？
+
+当你同时使用 **OpenAI Codex** 和 **Google Antigravity**，或者在 **MacBook Pro** 和 **Mac mini** 之间切换干活时，往往会遇到这些痛点：
+
+| 痛点 | 没有 Bridge 时 | 使用 `codex-agy-bridge` 后 |
+| :--- | :--- | :--- |
+| **历史记录割裂** | Codex 和 Antigravity 各自存储，格式完全不兼容 | **统一合流时间线**：一屏查看两边全部会话，每条记录带 `[软件 · @设备 · #短ID · 模型 · git]` 来源徽章 |
+| **切换成本高** | 额度用尽或换模型时，需要手动复制上下文重新解释背景 | **全自动增量同步**：切到另一端发下一句话时，Hook 自动按游标拉取对方新增轮次并注入模型上下文 |
+| **并发写冲突** | 两款软件或两台电脑同时对同一任务发指令，互相踩工作区 | **仿 Codex SSH 排他写锁**：双端 Hook 硬拦截正在运行的共享会话（支持安全排队、TTL 防僵尸锁与一键强释） |
+| **多机路径不一致** | MBP 和 Mac mini 的本地代码目录路径不同，会话对不上号 | **跨设备协同同步**：通过标准化的 Git `repo_fingerprint` 跨路径匹配仓库，支持 Hub-Spoke 实时锁或 iCloud/Syncthing 目录同步 |
+| **篡改原生库风险** | 强行改写原生 Protobuf/SQLite 一升级就崩溃或丢数据 | **原生库严格只读**：只用 `mode=ro` 读取，所有写操作仅走官方 `codex app-server`、`ConversationService`、`agentapi` 与 Hooks |
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./images/provenance-preview-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./images/provenance-preview-light.svg">
+    <img alt="统一来源徽章时间线与排他写锁状态条示意" src="./images/provenance-preview-dark.svg" width="100%">
+  </picture>
+</p>
+
+---
+
+## 核心特性
+
+- **零运行时依赖**：核心引擎 100% 基于 Python 3.9+ 标准库（`/usr/bin/python3`），前端控制台已预编译为单文件 `ui/app.html`，用户安装使用无需 `pip install` 或 Node.js，在受限 GUI/Sidecar `PATH` 环境下依然稳健运行。
+- **双端硬拦截排他锁（仿 Codex SSH 锁并修复僵尸锁痛点）**：
+  - **Antigravity 侧**：`PreInvocation` Hook 在冲突时返回 `terminationBehavior: "terminate"` 直接阻断调用；放行时通过 `systemMessage.metadata.user_markdown` 在聊天画布内联渲染带来源徽章的同步卡片。
+  - **Codex 侧**：`UserPromptSubmit` Hook 在冲突时返回 `decision: "block"` 硬阻断，放行时通过 `additionalContext` 注入增量上下文（并支持 `codex app-server` 的 `thread/inject_items` 持久化写入）。
+  - **防死锁机制**：OS `fcntl.flock` + 心跳 TTL + 15 秒启动宽限期 + 仅限本机的 PID/原生状态探针。
+- **双模统一控制台 UI**：
+  - **Antigravity 内嵌 MCP App**：基于 `@modelcontextprotocol/ext-apps`，同时挂载到左侧全局栏（`global`）与右侧辅助面板（`aux_pane`），自动继承宿主深浅色主题。
+  - **Codex 伴生 Web 控制台**：本地 `http://127.0.0.1:<port>/` 实时 SSE 推送视图，方便在 Codex Desktop 或 SSH 终端旁随时查看合流记录与锁状态。
+- **双传输跨设备同步**：
+  - **Hub-Spoke 实时模式（Tailscale / 局域网 / SSH 隧道）**：由常驻主机（如 **Mac mini**）担任权威锁中心与同步 Hub，实现真正的跨设备全局强排他锁。
+  - **共享目录模式（iCloud Drive / Syncthing / Dropbox）**：每台设备只追加写入自己的 `devices/<device_id>.events.jsonl`，**绝不同步 `.sqlite`**，彻底避免云盘冲突坏库。
+- **安全与隐私隔离**：跨模型工具输出采用 `<peer_history_data>` 只读数据隔离（防间接提示词注入）、确定性 `<!-- codex-agy-bridge:sync ... -->` 反回环标记、密钥自动脱敏与 `0600` Bearer Token 鉴权。详见 [SECURITY.md](../SECURITY.md)。
+
+---
+
+## 60 秒快速上手
+
+### 1. 单机安装
+
+```bash
+git clone https://github.com/yangxiaowai/codex-agy-bridge.git
+cd codex-agy-bridge
+
+# 先 dry-run 预览将写入的所有路径
+./bin/codex-agy-bridge install --dry-run
+
+# 一键安装（自动备份已有 ~/.codex/hooks.json 与 config.toml，不触碰 Antigravity config.json）
+./bin/codex-agy-bridge install        # 本地开发可加 --dev 软链安装
+./bin/codex-agy-bridge doctor
+```
+
+> [!NOTE]
+> **首次启用提示：**
+> 1. **Antigravity App**：打开 **Plugins → Installed**，确认 **Codex ⇄ Antigravity Session Bridge** 及其 **Session Bridge Daemon** Sidecar 已启用，即可从左侧栏或右侧 `+` 面板打开 **Session Bridge**。
+> 2. **Codex Desktop / CLI**：下次打开 Codex 时，在 *"Hooks need review"* 弹窗点一次 **Trust** 即可激活自动锁与增量同步。
+
+### 2. 开启跨设备协同（MacBook Pro ⇄ Mac mini）
+
+#### 模式 A：Hub-Spoke 实时同步 + 跨机全局强排他锁（推荐）
+
+```bash
+# 1. 在 Mac mini（Hub）上初始化并启动服务：
+./bin/codex-agy-bridge remote init-hub --name "Mac mini" --host 0.0.0.0 --port 7788
+./bin/codex-agy-bridge serve --host 0.0.0.0 --port 7788   # 或重启 Antigravity Sidecar
+
+# 2. 在 MacBook Pro（Spoke）上通过 Tailscale / 局域网直连：
+./bin/codex-agy-bridge remote join http://<mac-mini-ip>:7788 --token <上方生成的TOKEN> --name "MacBook Pro"
+```
+
+<details>
+<summary><b>不想暴露局域网端口？使用加密 SSH 隧道连接</b></summary>
+
+```bash
+# 1. Mac mini 仅监听回环地址 127.0.0.1：
+./bin/codex-agy-bridge remote init-hub --name "Mac mini" --host 127.0.0.1 --port 7788
+./bin/codex-agy-bridge serve --host 127.0.0.1 --port 7788
+
+# 2. MacBook Pro 建立 SSH 端口转发并接入：
+./bin/codex-agy-bridge remote tunnel mac-mini --local-port 7788 --remote-port 7788
+./bin/codex-agy-bridge remote join http://127.0.0.1:7788 --token <TOKEN> --ssh mac-mini --name "MacBook Pro"
+```
+</details>
+
+#### 模式 B：共享目录同步（iCloud Drive / Syncthing，零网络配置，可与模式 A 叠加做离线备份）
+
+```bash
+# 在 MacBook Pro 与 Mac mini 上分别命名并指向同一个同步目录：
+./bin/codex-agy-bridge device set-name "MacBook Pro"   # 另一台设为 "Mac mini"
+./bin/codex-agy-bridge remote folder "$HOME/Library/Mobile Documents/com~apple~CloudDocs/codex-agy-bridge"
+```
+
+---
+
+## 常用命令速查
+
+```bash
+./bin/codex-agy-bridge doctor                                           # 环境与服务体检
+./bin/codex-agy-bridge list [--workspace /path/to/repo] [-q 关键词]      # 查看共享与单端会话
+./bin/codex-agy-bridge bind --codex <thread_id> --agy <conv_id>         # 绑定双端会话
+./bin/codex-agy-bridge timeline --shared-id <shared_id>                 # 查看带来源徽章的合流记录
+./bin/codex-agy-bridge lock inspect|release|steal <shared_id>           # 查看/释放/抢占排他写锁
+./bin/codex-agy-bridge queue <shared_id> --target codex -m "后续指令"    # 锁定期间安全排队
+./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并同步上下文到对端
+./bin/codex-agy-bridge remote status / sync                             # 查看多机状态或立即同步
+./bin/codex-agy-bridge serve --open                                     # 打开独立伴生 Web 控制台
+./bin/codex-agy-bridge uninstall [--purge]                              # 干净卸载
+```
+
+---
+
+## 相关文档与开源协议
+
+- **[架构深度解析](./ARCHITECTURE.md)** · **[同步与锁协议规范 v2](./PROTOCOL.md)**
+- **[安全策略与威胁模型](../SECURITY.md)** · **[贡献指南](../CONTRIBUTING.md)** · **[行为准则](../CODE_OF_CONDUCT.md)** · **[更新日志](../CHANGELOG.md)** · **[MIT 开源协议](../LICENSE)**
+
+## 设计致谢
+
+本项目为基于 MIT 协议的独立自研实现，设计过程中充分学习了以下开源社区项目的实战经验：
+[AaronWong1999/ccx](https://github.com/AaronWong1999/ccx) · [KeeVeeG/multi-agent-bridge](https://github.com/KeeVeeG/multi-agent-bridge) · [hitsmaxft/codex-bridge](https://github.com/hitsmaxft/codex-bridge) · [khusdasz-cmd/antigravity-codex-bridge](https://github.com/khusdasz-cmd/antigravity-codex-bridge) · [pma1999/session-bridge](https://github.com/pma1999/session-bridge)

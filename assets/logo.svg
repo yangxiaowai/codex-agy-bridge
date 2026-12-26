@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bg-ring" x1="36" y1="36" x2="220" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+  <rect x="26" y="26" width="204" height="204" rx="46" stroke="url(#bg-ring)" stroke-width="14" fill="none"/>
+  <!-- Left Node (Codex Emerald) -->
+  <circle cx="80" cy="128" r="24" fill="#10B981"/>
+  <!-- Right Node (Antigravity Cobalt) -->
+  <circle cx="176" cy="128" r="24" fill="#3B82F6"/>
+  <!-- Upper Right Arrow -->
+  <path d="M106 106H156M144 92L158 106L144 120" stroke="#10B981" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Lower Left Arrow -->
+  <path d="M150 150H100M112 136L98 150L112 164" stroke="#3B82F6" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

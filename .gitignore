@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.DS_Store
+ui-src/node_modules/
+ui-src/dist/
+.pytest_cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

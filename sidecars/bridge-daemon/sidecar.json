@@ -1,0 +1,7 @@
+{
+  "display_name": "Session Bridge Daemon",
+  "description": "Hosts the local Codex <-> Antigravity Session Bridge HTTP/SSE daemon, exclusive lease lock coordinator, and companion Web Console.",
+  "command": "/usr/bin/python3",
+  "args": ["../../bin/bridge-daemon"],
+  "restart_policy": "always"
+}

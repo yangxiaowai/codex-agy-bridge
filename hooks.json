@@ -1,0 +1,25 @@
+{
+  "codex-agy-bridge": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./bin/hook-agy",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./bin/hook-agy",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./bin/hook-agy",
+        "timeout": 10
+      }
+    ]
+  }
+}

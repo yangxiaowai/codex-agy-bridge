@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to `codex-agy-bridge` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-26
+
+### Added
+- **Federated Session Store (Schema v2)**: Zero-dependency SQLite WAL event ledger (`shared_sessions`, `session_bindings`, `shared_events`, `session_leases`, `message_queue`, `peer_devices`, `sync_journal`) with Lamport logical clocks and cross-machine Git `repo_fingerprint` matching.
+- **SSH-Style Exclusive Write Leases**: Atomic SQLite + OS `flock` locking with 15s probe grace window, TTL expiration, local-scoped PID & native lock probes, message queueing while locked, and force-steal/release controls.
+- **Dual-End Lifecycle Hooks**:
+  - Antigravity `SessionStart`, `PreInvocation` (lock enforcement via `terminationBehavior: "terminate"`, debounced `invocationNum == 0` delta injection, inline `metadata.user_markdown` provenance cards), and `Stop`.
+  - Codex `SessionStart`, `UserPromptSubmit` (`decision: "block"` + `additionalContext` injection), `Stop`, and `Interrupt` (3s timeout compliant with Codex CLI 0.175.0).
+- **Codex & Antigravity Adapters**: Read-only SQLite/JSONL harvesters + live `codex app-server` single-session JSON-RPC (`thread/start` with `source='vscode'`, `thread/name/set`, `thread/inject_items`, `codex queue`) and Antigravity `ConversationService` / `agentapi`.
+- **Multi-Device Sync (MacBook Pro ⇄ Mac mini)**:
+  - Hub-Spoke real-time HTTP sync + authoritative distributed locking over Tailscale, LAN, or SSH tunnels (`remote init-hub / join / tunnel / sync / status`).
+  - Append-only per-device JSONL folder sync (`remote folder`) safe for iCloud Drive / Syncthing / Dropbox.
+- **Dual-Mode Console UI (`ui/app.html`)**: Single-file bundle supporting both Antigravity MCP Apps (`aux_pane` + `global` sidebar via `@modelcontextprotocol/ext-apps`) and standalone Companion Web Console (SSE live stream).
+- **Safe Idempotent Installer & Diagnostics**: Backup-first setup for Antigravity plugins and Codex `hooks.json` / `config.toml` plus `doctor` diagnostics.

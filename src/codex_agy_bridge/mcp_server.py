@@ -1,0 +1,556 @@
+"""Zero-dependency stdio JSON-RPC 2.0 MCP Server + Antigravity MCP App host.
+
+Exposes:
+- MCP App UI resource `ui://codex-agy-bridge/console.html` (`text/html;profile=mcp-app`)
+  mounted in Antigravity's `aux_pane` (side panel) AND `global` (left sidebar)!
+- Shared tools for both Codex and Antigravity models + app-only UI tools.
+- Transparently proxies through the running BridgeDaemon Sidecar (so Antigravity
+  ConversationService / agentapi and live SSE broadcasts stay in sync), falling
+  back directly to SyncEngine when the daemon is offline.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from . import APP_NAME, __version__
+from .config import BridgeConfig
+from .daemon import DaemonClient, _find_ui_html
+from .security import format_origin_header, short_id
+from .sync_engine import SyncEngine
+
+APP_RESOURCE_URI = "ui://codex-agy-bridge/console.html"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+
+
+def _tool_specs() -> List[Dict[str, Any]]:
+    return [
+        {
+            "name": "bridge_open_console",
+            "title": "Session Bridge",
+            "description": (
+                "Open the unified Codex <-> Antigravity Session Bridge console showing all "
+                "paired and standalone conversations, live SSH-style lock status, origin-badged "
+                "merged timelines, and one-click handoff controls."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "description": "Optional workspace path filter.",
+                    },
+                    "shared_id": {
+                        "type": "string",
+                        "description": "Optional shared session ID to focus immediately.",
+                    },
+                },
+            },
+            "_meta": {
+                "ui": {"resourceUri": APP_RESOURCE_URI},
+                "com.google.antigravity/ui": {
+                    "entrypoints": [
+                        {
+                            "type": "aux_pane",
+                            "title": "Session Bridge",
+                            "hideFloatingComposer": True,
+                        },
+                        {
+                            "type": "global",
+                            "title": "Session Bridge",
+                        },
+                    ]
+                },
+            },
+        },
+        {
+            "name": "bridge_list_sessions",
+            "title": "List Unified Sessions",
+            "description": (
+                "List paired Codex <-> Antigravity shared sessions (with lock & sync status) "
+                "alongside standalone Codex threads and Antigravity conversations."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_path": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "default": 40},
+                },
+            },
+        },
+        {
+            "name": "bridge_read_timeline",
+            "title": "Read Shared or Native Timeline",
+            "description": (
+                "Read chronological messages with software/thread origin badges from a shared "
+                "session or a standalone Codex/Antigravity conversation. Supports seq pagination."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shared_id": {"type": "string"},
+                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "native_id": {"type": "string"},
+                    "after_seq": {"type": "integer", "default": 0},
+                    "before_seq": {"type": "integer"},
+                    "limit": {"type": "integer", "default": 60},
+                },
+            },
+        },
+        {
+            "name": "bridge_bind_sessions",
+            "title": "Bind Codex & Antigravity Sessions",
+            "description": (
+                "Pair a Codex thread and/or Antigravity conversation into a federated SharedSession "
+                "with automatic bidirectional delta sync and exclusive write locking."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codex_thread_id": {"type": "string"},
+                    "agy_conversation_id": {"type": "string"},
+                    "shared_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "workspace_path": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "bridge_unbind_session",
+            "title": "Unbind Native Session",
+            "description": "Detach a Codex thread or Antigravity conversation from its shared session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "native_id": {"type": "string"},
+                },
+                "required": ["app_kind", "native_id"],
+            },
+        },
+        {
+            "name": "bridge_handoff",
+            "title": "Handoff / Switch Software",
+            "description": (
+                "Seamlessly switch a conversation to Codex or Antigravity: binds if needed, "
+                "respects active peer locks (or queues/steals), and syncs incremental context."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_app": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "shared_id": {"type": "string"},
+                    "source_app": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "source_native_id": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "workspace_path": {"type": "string"},
+                    "force_steal": {"type": "boolean", "default": False},
+                },
+                "required": ["target_app"],
+            },
+        },
+        {
+            "name": "bridge_lock_control",
+            "title": "Inspect or Manage Session Lock",
+            "description": (
+                "Inspect, acquire, release, or force-steal the SSH-style exclusive write lease "
+                "for a shared session."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["inspect", "acquire", "release", "steal"]},
+                    "shared_id": {"type": "string"},
+                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "native_id": {"type": "string"},
+                },
+                "required": ["action", "shared_id"],
+            },
+        },
+        {
+            "name": "bridge_queue_message",
+            "title": "Queue Message While Locked",
+            "description": (
+                "Queue a follow-up message for a shared session while the peer app holds the write lock."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shared_id": {"type": "string"},
+                    "target_app": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "message_text": {"type": "string"},
+                },
+                "required": ["shared_id", "target_app", "message_text"],
+            },
+        },
+        {
+            "name": "bridge_sync_now",
+            "title": "Sync Across Devices Now",
+            "description": (
+                "Trigger an immediate cross-device synchronization pass with the configured "
+                "Hub (e.g. Mac mini) and/or shared folder (iCloud / Syncthing)."
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "bridge_devices",
+            "title": "List Connected Devices",
+            "description": "Show local device identity, sync topology (standalone/hub/spoke), and peer devices.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "bridge_health",
+            "title": "Bridge Runtime Health",
+            "description": "Internal UI health probe.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "_meta": {"ui": {"visibility": ["app"]}},
+        },
+    ]
+
+
+class BridgeMCPServer:
+    """Stdio JSON-RPC 2.0 MCP Server implementation."""
+
+    def __init__(self, config: Optional[BridgeConfig] = None, engine: Optional[SyncEngine] = None) -> None:
+        self.config = config or BridgeConfig()
+        self.engine = engine or SyncEngine(self.config)
+        self.daemon = DaemonClient(self.config)
+
+    # ------------------------------------------------------------------
+    # Tool Execution (Daemon-First with Local SQLite Fallback)
+    # ------------------------------------------------------------------
+
+    def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        args = args or {}
+
+        if name == "bridge_sync_now":
+            data = self.daemon.request("POST", "/api/sync/now", body={}, timeout=10.0)
+            if not data:
+                data = self.engine.remote.sync_once()
+            return self._ok_result(json.dumps(data, ensure_ascii=False), data)
+
+        if name == "bridge_devices":
+            data = self.daemon.request("GET", "/api/devices", timeout=2.0)
+            if not data:
+                data = {"ok": True, **self.engine.remote.status()}
+            devs = data.get("peer_devices") or []
+            lines = [f"Sync mode: {data.get('mode', 'standalone')} ({len(devs)} device(s)):"]
+            for d in devs:
+                tag = "LOCAL" if d.get("is_local") else ("ONLINE" if d.get("online") else "OFFLINE")
+                lines.append(f"- [{tag}] {d.get('device_name')} ({d.get('role')}, id={short_id(d.get('device_id', ''))})")
+            return self._ok_result("\n".join(lines), data)
+
+        if name == "bridge_health":
+            d_health = self.daemon.request("GET", "/api/health", timeout=1.5)
+            payload = d_health or {
+                "ok": True,
+                "app": APP_NAME,
+                "version": __version__,
+                "daemon_online": False,
+                "has_agy_ls": self.engine.agy.has_ls_credentials,
+                "has_codex_bin": bool(self.config.codex_bin),
+                "has_agentapi_bin": bool(self.config.agentapi_bin),
+                "bridge_home": str(self.config.bridge_home),
+            }
+            if d_health:
+                payload["daemon_online"] = True
+            return self._ok_result(json.dumps(payload, ensure_ascii=False), payload)
+
+        if name in ("bridge_open_console", "bridge_list_sessions"):
+            ws = args.get("workspace_path")
+            q = args.get("query", "")
+            limit = int(args.get("limit") or 40)
+            qs = urllib.parse.urlencode(
+                {k: v for k, v in (("workspace", ws), ("q", q), ("limit", limit)) if v}
+            )
+            data = self.daemon.request("GET", f"/api/sessions?{qs}")
+            if not data or not data.get("ok"):
+                data = {"ok": True, **self.engine.list_unified_sessions(workspace_path=ws, query=q, limit=limit)}
+            if name == "bridge_open_console" and args.get("shared_id"):
+                data["focus_shared_id"] = args["shared_id"]
+            # Trim large payloads for safe trajectory storage (<1 MiB)
+            summary = data.get("summary") or {}
+            text_lines = [
+                f"Session Bridge ({summary.get('shared_count', 0)} shared, "
+                f"{summary.get('codex_count', 0)} Codex, {summary.get('antigravity_count', 0)} Antigravity, "
+                f"{summary.get('locked_count', 0)} locked):"
+            ]
+            for s in (data.get("shared_sessions") or [])[:15]:
+                lock_flag = "LOCKED" if (s.get("lock") or {}).get("locked") else "IDLE"
+                peers = ", ".join(f"{b['app_kind']}#{short_id(b['native_id'])}" for b in s.get("bindings", []))
+                text_lines.append(f"- [{lock_flag}] {s['title']} (shared_id={s['shared_id']}) -> {peers}")
+            return self._ok_result("\n".join(text_lines), data)
+
+        if name == "bridge_read_timeline":
+            params: Dict[str, Any] = {
+                "shared_id": args.get("shared_id"),
+                "app_kind": args.get("app_kind"),
+                "native_id": args.get("native_id"),
+                "after_seq": int(args.get("after_seq") or 0),
+                "before_seq": args.get("before_seq"),
+                "limit": int(args.get("limit") or 60),
+            }
+            qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+            data = self.daemon.request("GET", f"/api/timeline?{qs}")
+            if not data:
+                data = self.engine.read_timeline(**params)
+            if not data.get("ok"):
+                return self._err_result(str(data.get("error") or "Timeline read failed"))
+            events = data.get("events") or []
+            lines = [f"Timeline ({data.get('mode')}, {len(events)} events):"]
+            for ev in events[-30:]:
+                hdr = format_origin_header(ev)
+                body = str(ev.get("content_md") or "").strip().replace("\n", " ")
+                if len(body) > 300:
+                    body = body[:300] + "..."
+                lines.append(f"#{ev.get('seq')} [{ev.get('role')}] {hdr}: {body}")
+            return self._ok_result("\n".join(lines), data)
+
+        if name == "bridge_bind_sessions":
+            data = self.daemon.request("POST", "/api/bind", body=args)
+            if not data:
+                try:
+                    sess = self.engine.bind_sessions(
+                        codex_thread_id=args.get("codex_thread_id"),
+                        agy_conversation_id=args.get("agy_conversation_id"),
+                        shared_id=args.get("shared_id"),
+                        title=args.get("title", ""),
+                        workspace_path=args.get("workspace_path", ""),
+                    )
+                    data = {"ok": True, "session": sess}
+                except Exception as exc:
+                    return self._err_result(str(exc))
+            if not data.get("ok"):
+                return self._err_result(str(data.get("error") or "Bind failed"))
+            sess = data["session"]
+            return self._ok_result(
+                f"Bound shared session {sess['shared_id']} ({sess['title']}). Harvested {sess.get('harvested_events', 0)} events.",
+                data,
+            )
+
+        if name == "bridge_unbind_session":
+            data = self.daemon.request("POST", "/api/unbind", body=args)
+            if not data:
+                ok = self.engine.store.unbind_native_session(
+                    str(args["app_kind"]), str(args["native_id"])
+                )
+                data = {"ok": ok}
+            return self._ok_result(f"Unbind result: {data.get('ok')}", data)
+
+        if name == "bridge_handoff":
+            data = self.daemon.request("POST", "/api/handoff", body=args, timeout=25.0)
+            if not data:
+                data = self.engine.handoff(
+                    target_app=str(args["target_app"]),
+                    shared_id=args.get("shared_id"),
+                    source_app=args.get("source_app"),
+                    source_native_id=args.get("source_native_id"),
+                    prompt=str(args.get("prompt", "")),
+                    workspace_path=str(args.get("workspace_path", "")),
+                    force_steal=bool(args.get("force_steal", False)),
+                )
+            if not data.get("ok"):
+                return self._err_result(str(data.get("error") or "Handoff failed"), data)
+            msg = data.get("hint") or data.get("message") or f"Handoff status: {data.get('status')}"
+            return self._ok_result(msg, data)
+
+        if name == "bridge_lock_control":
+            action = str(args.get("action") or "inspect")
+            sid = str(args["shared_id"])
+            if action == "inspect":
+                data = self.daemon.request(
+                    "GET", f"/api/lock/inspect?shared_id={urllib.parse.quote(sid)}"
+                ) or {"ok": True, **self.engine.locks.inspect_lock(sid)}
+            elif action in ("acquire", "steal"):
+                payload = {
+                    "shared_id": sid,
+                    "holder_app": str(args.get("app_kind") or "antigravity"),
+                    "holder_native_id": str(args.get("native_id") or "manual"),
+                    "force_steal": action == "steal",
+                }
+                data = self.daemon.request("POST", "/api/lock/acquire", body=payload)
+                if not data:
+                    res = self.engine.locks.acquire(**payload)
+                    data = {"ok": res.acquired, **res.to_dict()}
+            elif action == "release":
+                payload = {
+                    "shared_id": sid,
+                    "holder_app": args.get("app_kind"),
+                    "holder_native_id": args.get("native_id"),
+                    "force": True,
+                }
+                data = self.daemon.request("POST", "/api/lock/release", body=payload)
+                if not data:
+                    released = self.engine.locks.release(**payload)
+                    data = {"ok": True, "released": released}
+            else:
+                return self._err_result(f"Unsupported lock action: {action}")
+            return self._ok_result(json.dumps(data, ensure_ascii=False), data)
+
+        if name == "bridge_queue_message":
+            data = self.daemon.request("POST", "/api/queue", body=args)
+            if not data:
+                item = self.engine.store.enqueue_message(
+                    shared_id=str(args["shared_id"]),
+                    target_app=str(args["target_app"]),
+                    message_text=str(args["message_text"]),
+                )
+                data = {"ok": True, "queue_item": item}
+            return self._ok_result(
+                f"Queued message #{data['queue_item']['id']} for {args['target_app']} on shared session {args['shared_id']}.",
+                data,
+            )
+
+        return self._err_result(f"Unknown tool: {name}")
+
+    @staticmethod
+    def _ok_result(text: str, structured: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": structured,
+        }
+
+    @staticmethod
+    def _err_result(message: str, structured: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "isError": True,
+            "content": [{"type": "text", "text": message}],
+        }
+        if structured is not None:
+            out["structuredContent"] = structured
+        return out
+
+    # ------------------------------------------------------------------
+    # JSON-RPC 2.0 Dispatcher
+    # ------------------------------------------------------------------
+
+    def handle_request(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        # Notifications have no id
+        if req_id is None:
+            return None
+
+        try:
+            if method == "initialize":
+                client_proto = str(params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSIONS[0])
+                proto = client_proto if client_proto in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {
+                            "tools": {"listChanged": False},
+                            "resources": {"subscribe": False, "listChanged": False},
+                        },
+                        "serverInfo": {
+                            "name": APP_NAME,
+                            "version": __version__,
+                        },
+                    },
+                }
+
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _tool_specs()}}
+
+            if method == "tools/call":
+                tname = str(params.get("name") or "")
+                targs = params.get("arguments") or {}
+                res = self.call_tool(tname, targs)
+                return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+            if method == "resources/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "resources": [
+                            {
+                                "uri": APP_RESOURCE_URI,
+                                "name": "Session Bridge Console",
+                                "description": "Interactive Codex <-> Antigravity session sharing & lock console",
+                                "mimeType": "text/html;profile=mcp-app",
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            }
+                        ]
+                    },
+                }
+
+            if method == "resources/read":
+                uri = str(params.get("uri") or "")
+                if uri != APP_RESOURCE_URI:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+                    }
+                ui_file = _find_ui_html()
+                if not ui_file:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32000, "message": "ui/app.html missing; run build or reinstall"},
+                    }
+                html_text = ui_file.read_text(encoding="utf-8")
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": APP_RESOURCE_URI,
+                                "mimeType": "text/html;profile=mcp-app",
+                                "text": html_text,
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            }
+                        ]
+                    },
+                }
+
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": str(exc)},
+            }
+
+    def serve_stdio(self) -> None:
+        """Read newline-delimited JSON-RPC frames from stdin and write responses to stdout."""
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            resp = self.handle_request(msg)
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+
+
+def main() -> None:
+    server = BridgeMCPServer()
+    server.serve_stdio()
+
+
+if __name__ == "__main__":
+    main()
