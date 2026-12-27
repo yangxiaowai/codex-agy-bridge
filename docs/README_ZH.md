@@ -48,12 +48,14 @@
 
 ## 核心特性
 
-- **同项目会话一键同步 + 动态单/双来源图标（`🟢` / `🟣` / `🟢🟣`）**：
-  - 支持直接按项目/工作区批量同步两边会话（CLI `sync-project`、MCP `bridge_sync_project` 或控制台顶部 **⇄ Project** 按钮）：Antigravity 独有会话原生投影进 Codex 聊天气泡，Codex 独有会话零 Token 自动建入对应 Antigravity 项目的侧边栏。
-  - 每条同步会话的标题与控制台卡片均自动标记来源图标：仅 Codex 编辑显示 **`🟢`**、仅 Antigravity 编辑显示 **`🟣`**；一旦**两边都有过编辑/发送记录**，双端原生标题自动同步升级为双图标 **`🟢🟣`**！
+- **跨端共享项目自动合并 + Codex / Antigravity 定制矢量小图标**：
+  - **智能项目合并**：自动读取 Codex（`projects`/`project_roots` + 官方 `project/create`）与 Antigravity（`project_id` + 工作区目录），按**相同文件夹**、**相同 Git 仓库**或**相同项目名称**自动合并为共享项目（并支持跨 MBP ⇄ Mac mini 同步）：
+    - **同目录不同名称**：合并为一个共享项目，并用各自小图标**分别展示两款软件中的不同名字**；
+    - **同名称（即使路径不同）**：自动合并为同一个共享项目，**直接展示那一个相同的名称**并关联全部目录。
+  - **清爽缩略图标（告别粗糙圆球）**：Session Bridge 控制台内全部采用精致的定制 **Codex** 与 **Antigravity** 矢量小图标（SVG），双端均有编辑或合并时自动并排展示**双图标**；原生软件侧边栏标题采用极简清爽的 `[Codex]`、`[AGY]` 微标，一旦双端都有编辑记录即自动联动升级为 **`[Codex·AGY]`**！
 - **原生会话窗口直接同步（`v0.2.0`）**：
-  - **同步到 Codex 原生会话（默认开启 · 零 Token）**：当 Antigravity（或另一台 Mac 上的 Codex）完成一轮回复且本机配对的 Codex 线程空闲时，Bridge 按 Codex 官方 rollout 格式追加标准轮次记录并调用 `codex app-server` 的 `thread/resume`，由 **Codex 自己的投影器** 自动生成 `thread_history_1.sqlite` 索引。你在 Codex Desktop/CLI 中打开该会话即可**直接看到带 `🟣 [Antigravity · @MacBook Pro · #短ID]` 徽章的原生聊天气泡**，并且模型已自带完整记忆，可直接接着往下聊（不改写 Codex SQLite、无回环重复、无重复注入；若 Codex 正在运行持有写锁，则安全延后并在下一次发消息时通过 `UserPromptSubmit` 自动注入上下文）。
-  - **同步到 Antigravity 原生会话（内联完整卡片 + 可选零 Token 实时推送）**：严格不篡改 Antigravity 私有 Protobuf `.db`；`SessionStart` 与 `PreInvocation` 会通过 `systemMessage.metadata.user_markdown` 在 Antigravity 聊天画布内联渲染完整的 `🟢 Codex` 同步对话卡片（包含完整用户提问、Codex 回复、修改文件与设备/Git 标识），同时将 `<peer_session_sync>` 持久化到模型上下文中。支持可选开启即时推送（`codex-agy-bridge mirror --agy-live-push on`）：通过 Sidecar `agentapi send-message --as-user` 触发 `PreInvocation` 零 Token 短路（`terminationBehavior: "terminate"`），空闲时实时把 Codex 新消息推入 Antigravity 聊天流。
+  - **同步到 Codex 原生会话（默认开启 · 零 Token）**：当 Antigravity（或另一台 Mac 上的 Codex）完成一轮回复且本机配对的 Codex 线程空闲时，Bridge 按 Codex 官方 rollout 格式追加标准轮次记录并调用 `codex app-server` 的 `thread/resume`，由 **Codex 自己的投影器** 自动生成 `thread_history_1.sqlite` 索引。你在 Codex Desktop/CLI 中打开该会话即可**直接看到带 `[Antigravity · @MacBook Pro · #短ID]` 徽章的原生聊天气泡**，并且模型已自带完整记忆，可直接接着往下聊（不改写 Codex SQLite、无回环重复、无重复注入；若 Codex 正在运行持有写锁，则安全延后并在下一次发消息时通过 `UserPromptSubmit` 自动注入上下文）。
+  - **同步到 Antigravity 原生会话（内联完整卡片 + 可选零 Token 实时推送）**：严格不篡改 Antigravity 私有 Protobuf `.db`；`SessionStart` 与 `PreInvocation` 会通过 `systemMessage.metadata.user_markdown` 在 Antigravity 聊天画布内联渲染完整的 `` `Codex` `` 同步对话卡片（包含完整用户提问、Codex 回复、修改文件与设备/Git 标识），同时将 `<peer_session_sync>` 持久化到模型上下文中。支持可选开启即时推送（`codex-agy-bridge mirror --agy-live-push on`）：通过 Sidecar `agentapi send-message --as-user` 触发 `PreInvocation` 零 Token 短路（`terminationBehavior: "terminate"`），空闲时实时把 Codex 新消息推入 Antigravity 聊天流。
 - **零运行时依赖**：核心引擎 100% 基于 Python 3.9+ 标准库（`/usr/bin/python3`），前端控制台已预编译为单文件 `ui/app.html`，用户安装使用无需 `pip install` 或 Node.js，在受限 GUI/Sidecar `PATH` 环境下依然稳健运行。
 - **双端硬拦截排他锁（仿 Codex SSH 锁并修复僵尸锁痛点）**：
   - **Antigravity 侧**：`PreInvocation` Hook 在冲突时返回 `terminationBehavior: "terminate"` 直接阻断调用。
@@ -145,8 +147,8 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge timeline --shared-id <shared_id>                 # 查看带来源徽章的合流记录
 ./bin/codex-agy-bridge lock inspect|release|steal <shared_id>           # 查看/释放/抢占排他写锁
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "后续指令"    # 锁定期间安全排队
-./bin/codex-agy-bridge projects                                         # 查看双端识别到的全部项目及未同步会话数
-./bin/codex-agy-bridge sync-project [项目路径] [--dry-run] [--limit 20]  # 一键同步同项目下两边会话并打 🟢/🟣/🟢🟣 图标
+./bin/codex-agy-bridge projects                                         # 查看自动合并后的共享项目列表（支持同目录异名/同名合并）
+./bin/codex-agy-bridge sync-project [项目路径或名称] [--dry-run]          # 一键共享项目并同步旗下会话，自动打 [Codex]/[AGY]/[Codex·AGY] 微标
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并原生镜像对话气泡到对端
 ./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]    # 立即触发本地原生会话镜像
 ./bin/codex-agy-bridge mirror --agy-live-push on                        # 可选：开启 Antigravity 空闲零 Token 实时推送

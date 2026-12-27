@@ -465,6 +465,7 @@ class BridgeDaemon:
                             push_agy=bool(body.get("push_agy", False)),
                             dry_run=bool(body.get("dry_run", False)),
                             project_id=str(body.get("project_id") or ""),
+                            project_key=str(body.get("project_key") or ""),
                         )
                         if not body.get("dry_run"):
                             daemon.broadcaster.publish(

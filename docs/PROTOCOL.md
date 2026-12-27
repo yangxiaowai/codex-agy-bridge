@@ -115,14 +115,14 @@ When a paired local Codex thread is idle (`is_thread_writer_locked(tid) is not T
 
 1. Groups chronological peer events into deterministic turns with `turn_id = "bridge-sync-<shared8>-<seq_start>-<seq_end>"`.
 2. Scans existing rollout lines to preserve strictly monotonic `ordinal` numbering and skip already-mirrored `turn_id` values (idempotency).
-3. Appends Codex's standard turn records (`task_started`, `response_item:message(user)`, `event_msg:item_completed(UserMessage)`, `event_msg:item_completed(AgentMessage)`, `response_item:message(assistant)`, `task_complete`) using `bridge-sync-*` / `msg-bridge-sync-*` IDs — keeping visible chat bubbles clean with origin badges (`🟣 [Antigravity · @Device · #id]`, `**🟣 Antigravity** · @Device · model`) and zero raw HTML comments.
+3. Appends Codex's standard turn records (`task_started`, `response_item:message(user)`, `event_msg:item_completed(UserMessage)`, `event_msg:item_completed(AgentMessage)`, `response_item:message(assistant)`, `task_complete`) using `bridge-sync-*` / `msg-bridge-sync-*` IDs — keeping visible chat bubbles clean with origin tags (`[Antigravity · @Device · #id]`, ``**`Antigravity`** · @Device · model``) and zero raw HTML comments.
 4. Invokes `codex app-server` `thread/resume` (`persistExtendedHistory: true`) so **Codex's own projector** populates `thread_history_1.sqlite` (`thread_turns` & `thread_items`) at zero LLM token cost and zero direct SQLite writes, then advances `synced_seq` to prevent redundant `UserPromptSubmit` context injection.
 5. If Codex holds an active writer flock, rollout mirroring defers safely and `UserPromptSubmit` injects the delta via `additionalContext` on the next prompt.
 
 ### 5.2 Antigravity Native Inline Cards & Optional Zero-Token Live Push
 Antigravity's private protobuf databases (`conversations/*.db`) are **never** mutated directly:
 
-1. **Default (`SessionStart` + `PreInvocation`)**: Injects a persistent `systemMessage` containing `<peer_session_sync>` (model memory) paired with `metadata.user_markdown` rendering full origin-badged `🟢 Codex` conversation cards inline inside Antigravity's native chat stream.
+1. **Default (`SessionStart` + `PreInvocation`)**: Injects a persistent `systemMessage` containing `<peer_session_sync>` (model memory) paired with `metadata.user_markdown` rendering full origin-badged `` `Codex` `` conversation cards inline inside Antigravity's native chat stream.
 2. **Optional Live Push (`agy_live_push = true`)**: When an Antigravity conversation is idle and the Sidecar has `agentapi` + LS credentials, the bridge sends a compact trigger containing `<!-- codex-agy-bridge:mirror shared_id=... seq=... -->` via `agentapi send-message --as-user`. `PreInvocation` intercepts the marker, injects the full `systemMessage` + `metadata.user_markdown`, advances `synced_seq`, and returns `terminationBehavior: "terminate"` before any LLM call (zero tokens). `Stop` ignores `TERMINAL_CUSTOM_HOOK` to prevent echo loops.
 
 ---

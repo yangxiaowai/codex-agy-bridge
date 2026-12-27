@@ -111,6 +111,76 @@ class AgyAdapter:
     def get_live_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         return self._call_conversation_service("GetConversation", {"conversationId": conversation_id})
 
+    def list_projects(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Discover Antigravity projects and their workspace roots from conversation_summaries.db (RO)."""
+        conn = _open_ro_sqlite(self.config.agy_summaries_db)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                """
+                SELECT project_id, workspace_uris, last_modified_time
+                  FROM conversation_summaries
+                 WHERE killed = 0
+                   AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
+                   AND nesting_depth = 0
+                 ORDER BY last_modified_time DESC
+                 LIMIT 600
+                """
+            ).fetchall()
+            by_pid: Dict[str, Dict[str, Any]] = {}
+            by_ws: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                pid = str(r["project_id"] or "").strip()
+                ws_list = self._parse_workspace_uris(r["workspace_uris"])
+                ts_ms = _iso_to_ms(r["last_modified_time"])
+                if pid and pid != "outside-of-project":
+                    entry = by_pid.setdefault(
+                        pid,
+                        {
+                            "app_kind": APP_ANTIGRAVITY,
+                            "project_id": pid,
+                            "name": "",
+                            "roots": [],
+                            "updated_at_ms": 0,
+                        },
+                    )
+                    for w in ws_list:
+                        if w not in entry["roots"]:
+                            entry["roots"].append(w)
+                    entry["updated_at_ms"] = max(entry["updated_at_ms"], ts_ms)
+                else:
+                    for w in ws_list:
+                        entry = by_ws.setdefault(
+                            w,
+                            {
+                                "app_kind": APP_ANTIGRAVITY,
+                                "project_id": "",
+                                "name": w.rstrip("/").split("/")[-1],
+                                "roots": [w],
+                                "updated_at_ms": 0,
+                            },
+                        )
+                        entry["updated_at_ms"] = max(entry["updated_at_ms"], ts_ms)
+
+            out: List[Dict[str, Any]] = []
+            for entry in by_pid.values():
+                if not entry["name"] and entry["roots"]:
+                    # Prefer the most recently used root's basename as the Antigravity project display name
+                    entry["name"] = entry["roots"][0].rstrip("/").split("/")[-1]
+                if entry["roots"] or entry["name"]:
+                    out.append(entry)
+            seen_roots = {w for e in out for w in e["roots"]}
+            for w, entry in by_ws.items():
+                if w not in seen_roots:
+                    out.append(entry)
+            out.sort(key=lambda e: int(e["updated_at_ms"]), reverse=True)
+            return out[:limit]
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
     def resolve_project_id(self, workspace_path: Optional[str]) -> str:
         """Resolve Antigravity's projectId for a given local workspace path from summaries DB (RO)."""
         norm = normalize_workspace_path(workspace_path) if workspace_path else ""

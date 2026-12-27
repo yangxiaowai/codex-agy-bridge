@@ -287,7 +287,7 @@ html, body {
   outline-offset: -1px;
 }
 
-/* Dual/Single App Origin Icon Badges (Codex / Antigravity / Both) */
+/* Crisp Codex & Antigravity Mini Vector Icon Badges */
 .origin-icons {
   display: inline-flex;
   align-items: center;
@@ -295,43 +295,140 @@ html, body {
   flex-shrink: 0;
 }
 
+.origin-icons.dual {
+  gap: 0;
+}
+
+.origin-icons.dual .app-icon + .app-icon {
+  margin-left: -4px;
+  box-shadow: 0 0 0 1.5px var(--surface);
+}
+
 .app-icon {
   display: inline-grid;
   place-items: center;
-  width: 19px;
-  height: 19px;
-  border-radius: 5px;
-  font-size: 10px;
-  font-weight: 800;
-  line-height: 1;
-  letter-spacing: -0.03em;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.app-icon svg {
+  width: 13px;
+  height: 13px;
+  display: block;
 }
 
 .app-icon-codex {
   background: var(--codex-bg);
   color: var(--codex);
-  border-color: color-mix(in srgb, var(--codex) 35%, transparent);
+  border-color: color-mix(in srgb, var(--codex) 34%, transparent);
 }
 
 .app-icon-agy {
   background: var(--agy-bg);
   color: var(--agy);
-  border-color: color-mix(in srgb, var(--agy) 35%, transparent);
+  border-color: color-mix(in srgb, var(--agy) 34%, transparent);
+}
+
+.app-icon-sm {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+}
+
+.app-icon-sm svg {
+  width: 11px;
+  height: 11px;
 }
 
 .card-title-wrap {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   flex: 1;
 }
 
+.dual-name-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.app-name-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.app-name-chip span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-card {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--radius-md);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.project-card:hover {
+  border-color: var(--agy);
+}
+
+.project-card.active-project {
+  border-color: var(--agy);
+  background: var(--surface-alt);
+}
+
+.project-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.project-card-main {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.project-roots {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
 .tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
   padding: 3px;
   background: var(--surface-alt);
   border-radius: var(--radius-sm);
@@ -342,15 +439,15 @@ html, body {
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 5px 6px;
+  padding: 5px 4px;
   border-radius: 5px;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .tab.active {

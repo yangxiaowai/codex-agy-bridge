@@ -151,9 +151,83 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY]), ORIGIN_ICON_AGY)
         self.assertEqual(origin_icon_for_apps([APP_CODEX, APP_ANTIGRAVITY]), ORIGIN_ICON_BOTH)
         self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY, APP_CODEX]), ORIGIN_ICON_BOTH)
+        # Strips both new [Codex·AGY] micro-tags and any legacy 🟢🟣⇄ prefixes
         self.assertEqual(strip_origin_title_prefix("🟢🟣 ⇄ 设计论文主图"), "设计论文主图")
-        self.assertEqual(format_badged_session_title("🟣 设计论文主图", [APP_CODEX, APP_ANTIGRAVITY]), "🟢🟣 设计论文主图")
-        self.assertEqual(format_badged_session_title("🟢 API 重构", [APP_CODEX]), "🟢 API 重构")
+        self.assertEqual(strip_origin_title_prefix("[Codex·AGY] 设计论文主图"), "设计论文主图")
+        self.assertEqual(strip_origin_title_prefix("[AGY] 论文主图"), "论文主图")
+        self.assertEqual(format_badged_session_title("[AGY] 设计论文主图", [APP_CODEX, APP_ANTIGRAVITY]), "[Codex·AGY] 设计论文主图")
+        self.assertEqual(format_badged_session_title("🟢 API 重构", [APP_CODEX]), "[Codex] API 重构")
+
+    def test_shared_project_merging_same_folder_diff_names_and_same_name_diff_folders(self) -> None:
+        # Case 1: SAME folder, DIFFERENT app names (Codex: "单词记忆程序", Antigravity: "kaoyan-vocab")
+        vocab_dir = self.tmp / "kaoyan-vocab"
+        vocab_dir.mkdir()
+        # Case 2: DIFFERENT folders, SAME project name ("ERP系统" on disk_a vs disk_b)
+        erp_a = self.tmp / "disk_a" / "ERP系统"
+        erp_b = self.tmp / "disk_b" / "ERP系统"
+        erp_a.mkdir(parents=True)
+        erp_b.mkdir(parents=True)
+
+        # Seed Codex projects + project_roots + threads
+        self.cfg.codex_home.mkdir(parents=True, exist_ok=True)
+        cdb = self.cfg.codex_home / "state_5.sqlite"
+        conn = sqlite3.connect(str(cdb))
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT, metadata TEXT, position INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS project_roots (project_id TEXT, position INTEGER, path TEXT)"
+        )
+        conn.execute("INSERT INTO projects VALUES ('cx-p-vocab', '单词记忆程序', '{}', 0, 1000, 2000)")
+        conn.execute("INSERT INTO project_roots VALUES ('cx-p-vocab', 0, ?)", (str(vocab_dir),))
+        conn.execute("INSERT INTO projects VALUES ('cx-p-erp', 'ERP系统', '{}', 1, 1000, 3000)")
+        conn.execute("INSERT INTO project_roots VALUES ('cx-p-erp', 0, ?)", (str(erp_a),))
+        conn.commit()
+        conn.close()
+        _seed_codex_state_and_rollout(
+            self.cfg.codex_home,
+            [
+                ("cx-vocab-1", "优化背词曲线", str(vocab_dir), "优化艾宾浩斯复习算法"),
+                ("cx-erp-1", "ERP 库存接口", str(erp_a), "完善库存扣减接口"),
+            ],
+        )
+
+        # Seed Antigravity conversations in same vocab_dir (different name!) and erp_b (same name, different path!)
+        _seed_agy_summaries(
+            self.cfg.agy_home,
+            [
+                ("ag-vocab-1", "Vocab UI Redesign", str(vocab_dir), "ag-p-vocab"),
+                ("ag-erp-1", "ERP 权限设计", str(erp_b), "ag-p-erp"),
+            ],
+        )
+
+        projs = self.engine.list_projects()
+        # 1. Vocab merged by SAME folder -> MUST display BOTH app names (`names_differ=True`)!
+        vocab_p = next(p for p in projs if str(vocab_dir.resolve()) in p["workspace_paths"])
+        self.assertTrue(vocab_p["names_differ"])
+        self.assertEqual(vocab_p["codex_name"], "单词记忆程序")
+        self.assertEqual(vocab_p["agy_name"], "kaoyan-vocab")
+        self.assertEqual(vocab_p["display_name"], "单词记忆程序 / kaoyan-vocab")
+        self.assertEqual(vocab_p["contributing_apps"], [APP_CODEX, APP_ANTIGRAVITY])
+        self.assertEqual(vocab_p["codex_count"], 1)
+        self.assertEqual(vocab_p["antigravity_count"], 1)
+
+        # 2. ERP merged by SAME project name across different paths -> single shared name (`names_differ=False`)!
+        erp_p = next(p for p in projs if p["display_name"] == "ERP系统")
+        self.assertFalse(erp_p["names_differ"])
+        self.assertEqual(erp_p["contributing_apps"], [APP_CODEX, APP_ANTIGRAVITY])
+        self.assertIn(str(erp_a.resolve()), erp_p["workspace_paths"])
+        self.assertIn(str(erp_b.resolve()), erp_p["workspace_paths"])
+        self.assertEqual(erp_p["codex_count"], 1)
+        self.assertEqual(erp_p["antigravity_count"], 1)
+
+        # 3. Sync dry-run by project name ("ERP系统") picks up conversations across BOTH merged roots!
+        dry = self.engine.sync_project(project_key="ERP系统", dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(len(dry["to_mirror_to_codex"]), 1)
+        self.assertEqual(len(dry["to_mirror_to_antigravity"]), 1)
+        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "[AGY] ERP 权限设计")
+        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "[Codex] ERP 库存接口")
 
     def test_project_discovery_dry_run_sync_and_dynamic_dual_icon_upgrade(self) -> None:
         # Seed Project Alpha (1 Codex-only + 1 AGY-only) and Project Beta (1 AGY-only, must remain untouched!)
@@ -185,8 +259,8 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         dry = self.engine.sync_project(str(self.proj_a), dry_run=True)
         self.assertTrue(dry["ok"])
         self.assertEqual(dry["resolved_project_id"], "proj-alpha-uuid")
-        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "🟣 Zotero 论文下载")
-        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "🟢 设计主图 Fig.1")
+        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "[AGY] Zotero 论文下载")
+        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "[Codex] 设计主图 Fig.1")
         self.assertEqual(len(self.engine.store.list_shared_sessions()), 0)
 
         # 4. Execute bidirectional sync_project on Project Alpha (mocking external RPC creates & renames)
@@ -207,6 +281,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
 
         with (
             mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.codex, "ensure_project", return_value={"ok": True, "project_id": "cx-proj-alpha"}),
             mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_create_cx),
             mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_create_ag),
             mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
@@ -219,17 +294,19 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(res["summary"]["to_antigravity"], 1)
         self.assertEqual(res["summary"]["errors"], 0)
 
-        # Verify AGY -> Codex got 🟣 icon and mirrored events
-        self.assertEqual(created_codex[0]["title"], "🟣 Zotero 论文下载")
+        # Verify AGY -> Codex got [AGY] badge, Codex projectId, and mirrored events
+        self.assertEqual(created_codex[0]["title"], "[AGY] Zotero 论文下载")
+        self.assertEqual(created_codex[0]["project_id"], "cx-proj-alpha")
         self.assertEqual(len(created_codex[0]["mirror_events"]), 2)
-        # Verify Codex -> AGY got 🟢 icon, ZERO-token empty prompt, and exact projectId!
-        self.assertEqual(created_agy[0]["title"], "🟢 设计主图 Fig.1")
+        # Verify Codex -> AGY got [Codex] badge, ZERO-token empty prompt, and exact projectId!
+        self.assertEqual(created_agy[0]["title"], "[Codex] 设计主图 Fig.1")
         self.assertEqual(created_agy[0]["prompt_text"], "")
         self.assertEqual(created_agy[0]["project_id"], "proj-alpha-uuid")
 
         # Verify idempotency: running sync_project again creates ZERO duplicates!
         with (
             mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.codex, "ensure_project", return_value={"ok": True, "project_id": "cx-proj-alpha"}),
             mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_create_cx),
             mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_create_ag),
             mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
@@ -240,7 +317,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(res2["summary"]["to_antigravity"], 0)
         self.assertEqual(res2["summary"]["refreshed"], 2)
 
-        # 5. DYNAMIC DUAL-ICON UPGRADE: User now edits the Codex-origin session (`🟢 设计主图 Fig.1`) inside Antigravity!
+        # 5. DYNAMIC DUAL-ICON UPGRADE: User now edits the Codex-origin session inside Antigravity!
         mirrored_agy_cid = created_agy[0]["cid"]
         sid_codex_origin = res["synced_to_antigravity"][0]["shared_id"]
         sess_before = self.engine.store.get_shared_session(sid_codex_origin)
@@ -265,13 +342,13 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
                 engine=self.engine,
             )
 
-        # BOTH apps' titles MUST now automatically upgrade from `🟢` -> `🟢🟣`!
+        # BOTH apps' titles MUST now automatically upgrade from [Codex] -> [Codex·AGY]!
         sess_after = self.engine.store.get_shared_session(sid_codex_origin)
         self.assertEqual(sess_after["origin_badge"], ORIGIN_ICON_BOTH)
         self.assertEqual(sess_after["contributing_apps"], [APP_CODEX, APP_ANTIGRAVITY])
-        self.assertEqual(sess_after["badged_title"], "🟢🟣 设计主图 Fig.1")
-        self.assertIn(("cx-alpha-1", "🟢🟣 设计主图 Fig.1"), renamed_codex)
-        self.assertIn((mirrored_agy_cid, "🟢🟣 设计主图 Fig.1"), renamed_agy)
+        self.assertEqual(sess_after["badged_title"], "[Codex·AGY] 设计主图 Fig.1")
+        self.assertIn(("cx-alpha-1", "[Codex·AGY] 设计主图 Fig.1"), renamed_codex)
+        self.assertIn((mirrored_agy_cid, "[Codex·AGY] 设计主图 Fig.1"), renamed_agy)
 
 
 if __name__ == "__main__":

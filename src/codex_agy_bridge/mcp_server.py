@@ -191,10 +191,11 @@ def _tool_specs() -> List[Dict[str, Any]]:
         },
         {
             "name": "bridge_list_projects",
-            "title": "List Projects / Workspaces",
+            "title": "List Merged Shared Projects",
             "description": (
-                "List all detected projects/workspaces across Codex and Antigravity with "
-                "unbound conversation counts and resolved Antigravity project IDs."
+                "List merged projects across Codex and Antigravity. Projects sharing the same "
+                "folder, Git repo, or project name are merged automatically: identical names "
+                "display one shared name; same folder with different app names shows both."
             ),
             "inputSchema": {
                 "type": "object",
@@ -205,19 +206,23 @@ def _tool_specs() -> List[Dict[str, Any]]:
         },
         {
             "name": "bridge_sync_project",
-            "title": "Sync All Project Conversations",
+            "title": "Share & Sync Project Conversations",
             "description": (
-                "Synchronize conversations under the same project/workspace across Codex and "
-                "Antigravity in one pass, automatically marking each conversation's title with "
-                "its active app origin icon(s): 🟢 (Codex only), 🟣 (Antigravity only), or "
-                "🟢🟣 (both apps have edited it)."
+                "Share and synchronize conversations under a merged project across Codex and "
+                "Antigravity in one pass (creating Codex projects via project/create and "
+                "zero-token Antigravity conversations in the matching projectId). Titles carry "
+                "active origin tags: [Codex], [AGY], or [Codex·AGY] when both apps have edited."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_path": {
                         "type": "string",
-                        "description": "Absolute local workspace/project directory path to synchronize.",
+                        "description": "Local workspace/project folder path (or omit if passing project_key).",
+                    },
+                    "project_key": {
+                        "type": "string",
+                        "description": "Merged project key or project name from bridge_list_projects.",
                     },
                     "direction": {
                         "type": "string",
@@ -244,7 +249,6 @@ def _tool_specs() -> List[Dict[str, Any]]:
                         "description": "Optional explicit Antigravity projectId override.",
                     },
                 },
-                "required": ["workspace_path"],
             },
         },
         {
@@ -316,18 +320,24 @@ class BridgeMCPServer:
             if not data:
                 data = {"ok": True, "projects": self.engine.list_projects(limit=limit)}
             projs = data.get("projects") or []
-            lines = [f"Detected {len(projs)} project(s):"]
+            lines = [f"Detected {len(projs)} merged project(s):"]
             for p in projs[:20]:
+                badge = p.get("origin_badge") or "⇄"
+                if p.get("names_differ"):
+                    name_str = f"Codex: {p.get('codex_name')} | AGY: {p.get('agy_name')}"
+                else:
+                    name_str = p.get("display_name") or p.get("name")
                 lines.append(
-                    f"- {p['name']} ({p['workspace_path']}): "
-                    f"shared={p['shared_count']}, codex={p['codex_count']} (unbound {p['codex_unbound']}), "
-                    f"agy={p['antigravity_count']} (unbound {p['antigravity_unbound']})"
+                    f"- {badge} {name_str} (key={p.get('project_key')}): "
+                    f"shared={p['shared_count']}, codex={p['codex_count']} (+{p['codex_unbound']}), "
+                    f"agy={p['antigravity_count']} (+{p['antigravity_unbound']})"
                 )
             return self._ok_result("\n".join(lines), data)
 
         if name == "bridge_sync_project":
             payload = {
                 "workspace_path": str(args.get("workspace_path") or ""),
+                "project_key": str(args.get("project_key") or ""),
                 "direction": str(args.get("direction") or "both"),
                 "limit": int(args.get("limit") or 20),
                 "push_agy": bool(args.get("push_agy", False)),
@@ -341,17 +351,17 @@ class BridgeMCPServer:
                 return self._err_result(str(data.get("error") or "Project sync failed"), data)
             if data.get("dry_run"):
                 txt = (
-                    f"[Dry run] {data['workspace_path']}: "
-                    f"{len(data.get('to_mirror_to_codex') or [])} AGY -> Codex (🟣), "
-                    f"{len(data.get('to_mirror_to_antigravity') or [])} Codex -> AGY (🟢), "
+                    f"[Dry run] {data.get('display_name') or data['workspace_path']}: "
+                    f"{len(data.get('to_mirror_to_codex') or [])} AGY -> Codex ([AGY]), "
+                    f"{len(data.get('to_mirror_to_antigravity') or [])} Codex -> AGY ([Codex]), "
                     f"{len(data.get('existing_shared') or [])} shared to refresh."
                 )
             else:
                 sm = data.get("summary") or {}
                 txt = (
                     f"Synced project {data['workspace_path']}: "
-                    f"{sm.get('to_codex', 0)} AGY -> Codex (🟣), "
-                    f"{sm.get('to_antigravity', 0)} Codex -> AGY (🟢), "
+                    f"{sm.get('to_codex', 0)} AGY -> Codex ([AGY]), "
+                    f"{sm.get('to_antigravity', 0)} Codex -> AGY ([Codex]), "
                     f"{sm.get('refreshed', 0)} shared refreshed, {sm.get('errors', 0)} errors."
                 )
             return self._ok_result(txt, data)

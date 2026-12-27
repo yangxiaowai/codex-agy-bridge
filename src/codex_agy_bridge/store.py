@@ -144,6 +144,20 @@ CREATE TABLE IF NOT EXISTS message_queue (
 CREATE INDEX IF NOT EXISTS idx_queue_shared_status
     ON message_queue(shared_id, status, id ASC);
 
+CREATE TABLE IF NOT EXISTS shared_projects (
+    project_key TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT '',
+    codex_name TEXT NOT NULL DEFAULT '',
+    agy_name TEXT NOT NULL DEFAULT '',
+    codex_project_id TEXT NOT NULL DEFAULT '',
+    agy_project_id TEXT NOT NULL DEFAULT '',
+    workspace_paths_json TEXT NOT NULL DEFAULT '[]',
+    repo_fingerprint TEXT NOT NULL DEFAULT '',
+    contributing_apps_json TEXT NOT NULL DEFAULT '[]',
+    lamport_clock INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_journal (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     shared_id TEXT NOT NULL,
@@ -233,7 +247,7 @@ class BridgeStore:
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
             conn.execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '3')"
             )
             conn.execute(
                 "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('lamport_clock', '0')"
@@ -800,6 +814,93 @@ class BridgeStore:
             conn.close()
 
     # ------------------------------------------------------------------
+    # Federated Shared Projects (Cross-App & Cross-Device Project Registry)
+    # ------------------------------------------------------------------
+
+    def upsert_shared_project(self, project: Dict[str, Any]) -> Dict[str, Any]:
+        pkey = str(project["project_key"])
+        ts = int(project.get("updated_at_ms") or now_ms())
+        ws_paths = sorted({str(p) for p in (project.get("workspace_paths") or []) if p})
+        apps = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in set(project.get("contributing_apps") or [])]
+        with self._tx(immediate=True) as conn:
+            lclk = self._next_lamport(conn, observed=int(project.get("lamport_clock") or 0))
+            existing = conn.execute(
+                "SELECT * FROM shared_projects WHERE project_key = ?", (pkey,)
+            ).fetchone()
+            if existing:
+                try:
+                    old_ws = set(json.loads(existing["workspace_paths_json"] or "[]"))
+                except json.JSONDecodeError:
+                    old_ws = set()
+                try:
+                    old_apps = set(json.loads(existing["contributing_apps_json"] or "[]"))
+                except json.JSONDecodeError:
+                    old_apps = set()
+                ws_paths = sorted(old_ws | set(ws_paths))
+                apps = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in (old_apps | set(apps))]
+            conn.execute(
+                """
+                INSERT INTO shared_projects(
+                    project_key, display_name, codex_name, agy_name,
+                    codex_project_id, agy_project_id, workspace_paths_json,
+                    repo_fingerprint, contributing_apps_json, lamport_clock, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_key) DO UPDATE SET
+                    display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE shared_projects.display_name END,
+                    codex_name = CASE WHEN excluded.codex_name != '' THEN excluded.codex_name ELSE shared_projects.codex_name END,
+                    agy_name = CASE WHEN excluded.agy_name != '' THEN excluded.agy_name ELSE shared_projects.agy_name END,
+                    codex_project_id = CASE WHEN excluded.codex_project_id != '' THEN excluded.codex_project_id ELSE shared_projects.codex_project_id END,
+                    agy_project_id = CASE WHEN excluded.agy_project_id != '' THEN excluded.agy_project_id ELSE shared_projects.agy_project_id END,
+                    workspace_paths_json = excluded.workspace_paths_json,
+                    repo_fingerprint = CASE WHEN excluded.repo_fingerprint != '' THEN excluded.repo_fingerprint ELSE shared_projects.repo_fingerprint END,
+                    contributing_apps_json = excluded.contributing_apps_json,
+                    lamport_clock = MAX(shared_projects.lamport_clock, excluded.lamport_clock),
+                    updated_at_ms = MAX(shared_projects.updated_at_ms, excluded.updated_at_ms)
+                """,
+                (
+                    pkey,
+                    str(project.get("display_name") or ""),
+                    str(project.get("codex_name") or ""),
+                    str(project.get("agy_name") or ""),
+                    str(project.get("codex_project_id") or ""),
+                    str(project.get("agy_project_id") or ""),
+                    json.dumps(ws_paths, ensure_ascii=False),
+                    str(project.get("repo_fingerprint") or ""),
+                    json.dumps(apps, ensure_ascii=False),
+                    lclk,
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM shared_projects WHERE project_key = ?", (pkey,)
+            ).fetchone()
+        return self._row_to_project(row)
+
+    def list_saved_shared_projects(self, limit: int = 200) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM shared_projects ORDER BY updated_at_ms DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_project(r) for r in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_to_project(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        try:
+            d["workspace_paths"] = json.loads(d.pop("workspace_paths_json", "[]"))
+        except json.JSONDecodeError:
+            d["workspace_paths"] = []
+        try:
+            d["contributing_apps"] = json.loads(d.pop("contributing_apps_json", "[]"))
+        except json.JSONDecodeError:
+            d["contributing_apps"] = []
+        return d
+
+    # ------------------------------------------------------------------
     # Multi-Device Snapshot Export & CRDT-Style Idempotent Merge
     # ------------------------------------------------------------------
 
@@ -853,9 +954,16 @@ class BridgeStore:
 
             leases = [dict(r) for r in conn.execute("SELECT * FROM session_leases").fetchall()]
             devices = [dict(r) for r in conn.execute("SELECT * FROM peer_devices").fetchall()]
+            projects = [
+                self._row_to_project(r)
+                for r in conn.execute(
+                    "SELECT * FROM shared_projects WHERE lamport_clock > ? ORDER BY updated_at_ms ASC",
+                    (int(since_lamport),),
+                ).fetchall()
+            ]
 
             return {
-                "schema_version": 2,
+                "schema_version": 3,
                 "source_device": self.device,
                 "lamport_clock": self.current_lamport(),
                 "exported_at_ms": now_ms(),
@@ -864,6 +972,7 @@ class BridgeStore:
                 "events": events,
                 "leases": leases,
                 "devices": devices,
+                "projects": projects,
             }
         finally:
             conn.close()
@@ -914,6 +1023,62 @@ class BridgeStore:
                     ),
                 )
                 devices_merged += 1
+
+            for proj in snapshot.get("projects") or []:
+                pkey = str(proj.get("project_key") or "")
+                if not pkey:
+                    continue
+                ws_list = proj.get("workspace_paths") or []
+                apps_list = proj.get("contributing_apps") or []
+                existing_p = conn.execute(
+                    "SELECT workspace_paths_json, contributing_apps_json FROM shared_projects WHERE project_key = ?",
+                    (pkey,),
+                ).fetchone()
+                if existing_p:
+                    try:
+                        ws_list = sorted(set(json.loads(existing_p["workspace_paths_json"] or "[]")) | set(ws_list))
+                    except json.JSONDecodeError:
+                        pass
+                    try:
+                        apps_list = [
+                            a for a in (APP_CODEX, APP_ANTIGRAVITY)
+                            if a in (set(json.loads(existing_p["contributing_apps_json"] or "[]")) | set(apps_list))
+                        ]
+                    except json.JSONDecodeError:
+                        pass
+                conn.execute(
+                    """
+                    INSERT INTO shared_projects(
+                        project_key, display_name, codex_name, agy_name,
+                        codex_project_id, agy_project_id, workspace_paths_json,
+                        repo_fingerprint, contributing_apps_json, lamport_clock, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_key) DO UPDATE SET
+                        display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE shared_projects.display_name END,
+                        codex_name = CASE WHEN excluded.codex_name != '' THEN excluded.codex_name ELSE shared_projects.codex_name END,
+                        agy_name = CASE WHEN excluded.agy_name != '' THEN excluded.agy_name ELSE shared_projects.agy_name END,
+                        codex_project_id = CASE WHEN excluded.codex_project_id != '' THEN excluded.codex_project_id ELSE shared_projects.codex_project_id END,
+                        agy_project_id = CASE WHEN excluded.agy_project_id != '' THEN excluded.agy_project_id ELSE shared_projects.agy_project_id END,
+                        workspace_paths_json = excluded.workspace_paths_json,
+                        repo_fingerprint = CASE WHEN excluded.repo_fingerprint != '' THEN excluded.repo_fingerprint ELSE shared_projects.repo_fingerprint END,
+                        contributing_apps_json = excluded.contributing_apps_json,
+                        lamport_clock = MAX(shared_projects.lamport_clock, excluded.lamport_clock),
+                        updated_at_ms = MAX(shared_projects.updated_at_ms, excluded.updated_at_ms)
+                    """,
+                    (
+                        pkey,
+                        str(proj.get("display_name") or ""),
+                        str(proj.get("codex_name") or ""),
+                        str(proj.get("agy_name") or ""),
+                        str(proj.get("codex_project_id") or ""),
+                        str(proj.get("agy_project_id") or ""),
+                        json.dumps(ws_list, ensure_ascii=False),
+                        str(proj.get("repo_fingerprint") or ""),
+                        json.dumps(apps_list, ensure_ascii=False),
+                        int(proj.get("lamport_clock") or 0),
+                        int(proj.get("updated_at_ms") or now_ms()),
+                    ),
+                )
 
             for s in snapshot.get("sessions") or []:
                 sid = str(s.get("shared_id") or "")

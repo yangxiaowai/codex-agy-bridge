@@ -140,16 +140,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ho.add_argument("--steal", action="store_true")
     p_ho.add_argument("--json", action="store_true")
 
-    # projects & sync-project (workspace-wide sync with 🟢 / 🟣 / 🟢🟣 origin icons)
-    p_prjs = sub.add_parser("projects", help="List workspaces/projects across Codex and Antigravity")
+    # projects & sync-project (merged shared projects with [Codex] / [AGY] / [Codex·AGY] tags)
+    p_prjs = sub.add_parser("projects", help="List merged shared projects across Codex and Antigravity")
     p_prjs.add_argument("--limit", type=int, default=30)
     p_prjs.add_argument("--json", action="store_true")
 
     p_sp = sub.add_parser(
         "sync-project",
-        help="Sync all recent conversations under one project/workspace across Codex & Antigravity with 🟢 / 🟣 / 🟢🟣 icons",
+        help="Share & sync conversations under a merged project across Codex & Antigravity",
     )
-    p_sp.add_argument("workspace", nargs="?", default=None, help="Project folder path (defaults to current working directory)")
+    p_sp.add_argument("target", nargs="?", default=None, help="Project folder path, name, or project_key (defaults to cwd)")
     p_sp.add_argument("--direction", choices=["both", "to_codex", "to_antigravity"], default="both")
     p_sp.add_argument("--limit", type=int, default=20, help="Max recent conversations per app (default 20)")
     p_sp.add_argument("--push-agy", action="store_true", help="Also push zero-token live cards into idle Antigravity chats")
@@ -461,20 +461,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             _print_json({"ok": True, "projects": projs})
             return 0
-        print(f"Detected {len(projs)} project(s):")
+        print(f"Detected {len(projs)} merged project(s):")
         for p in projs:
+            badge = p.get("origin_badge") or "⇄"
+            if p.get("names_differ"):
+                title_line = f"{badge} Codex: {p.get('codex_name')} | AGY: {p.get('agy_name')}"
+            else:
+                title_line = f"{badge} {p.get('display_name') or p.get('name')}"
             print(
-                f"  - {p['name']} | shared={p['shared_count']} "
-                f"🟢Codex={p['codex_count']}(+{p['codex_unbound']} new) "
-                f"🟣AGY={p['antigravity_count']}(+{p['antigravity_unbound']} new)\n"
-                f"    path: {p['workspace_path']}"
+                f"  - {title_line} | shared={p['shared_count']} "
+                f"Codex={p['codex_count']}(+{p['codex_unbound']}) "
+                f"AGY={p['antigravity_count']}(+{p['antigravity_unbound']})"
             )
+            roots = p.get("workspace_paths") or ([p["workspace_path"]] if p.get("workspace_path") else [])
+            for r in roots[:3]:
+                print(f"    root: {r}")
+            if len(roots) > 3:
+                print(f"    ... (+{len(roots) - 3} more roots)")
         return 0
 
     if args.cmd == "sync-project":
-        ws_path = args.workspace or os.getcwd()
+        raw_target = args.target or os.getcwd()
+        is_path = os.path.sep in raw_target or raw_target.startswith(("~", "."))
         req_body = {
-            "workspace_path": ws_path,
+            "workspace_path": raw_target if is_path else "",
+            "project_key": "" if is_path else raw_target,
             "direction": args.direction,
             "limit": args.limit,
             "push_agy": args.push_agy,
@@ -489,10 +500,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             sm = res.get("summary") or {}
             print(
                 f"Project synced: {res.get('workspace_path')}\n"
-                f"  🟣 AGY -> Codex       : {sm.get('to_codex', 0)}\n"
-                f"  🟢 Codex -> AGY       : {sm.get('to_antigravity', 0)}\n"
-                f"  🟢🟣 Shared refreshed : {sm.get('refreshed', 0)}\n"
-                f"  Errors                : {sm.get('errors', 0)}"
+                f"  [AGY]   -> Codex       : {sm.get('to_codex', 0)}\n"
+                f"  [Codex] -> Antigravity : {sm.get('to_antigravity', 0)}\n"
+                f"  [Codex·AGY] refreshed  : {sm.get('refreshed', 0)}\n"
+                f"  Errors                 : {sm.get('errors', 0)}"
             )
             for item in res.get("synced_to_codex") or []:
                 print(f"    + {item['title']} (codex #{short_id(item['codex_id'])}, {item['events']} events)")

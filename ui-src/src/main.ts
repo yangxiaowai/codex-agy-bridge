@@ -55,15 +55,24 @@ interface SharedSession {
 }
 
 interface ProjectInfo {
+  project_key: string;
   workspace_path: string;
+  workspace_paths?: string[];
   name: string;
+  display_name: string;
+  codex_name?: string;
+  agy_name?: string;
+  names_differ?: boolean;
   codex_count: number;
   codex_unbound: number;
   antigravity_count: number;
   antigravity_unbound: number;
   shared_count: number;
+  codex_project_id?: string;
   agy_project_id?: string;
   repo_fingerprint?: string;
+  contributing_apps?: AppKind[];
+  origin_badge?: string;
   latest_updated_ms: number;
 }
 
@@ -254,9 +263,9 @@ let stateData: SessionsPayload = {
   antigravity_conversations: [],
   summary: { shared_count: 0, codex_count: 0, antigravity_count: 0, locked_count: 0 },
 };
-let activeTab: 'shared' | 'codex' | 'antigravity' = 'shared';
+let activeTab: 'shared' | 'projects' | 'codex' | 'antigravity' = 'shared';
 let searchTerm = '';
-let selectedWorkspace = '';
+let selectedProjectKey = '';
 let projectsCache: ProjectInfo[] = [];
 let selection: Selection | null = null;
 let targetApp: AppKind = 'codex';
@@ -336,6 +345,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
 function renderCounts(): void {
   $('cnt-shared').textContent = String(stateData.shared_sessions.length);
+  $('cnt-projects').textContent = String(projectsCache.length);
   $('cnt-codex').textContent = String(stateData.codex_threads.length);
   $('cnt-agy').textContent = String(stateData.antigravity_conversations.length);
 
@@ -352,37 +362,77 @@ function renderCounts(): void {
   }
 }
 
-function createOriginIcons(apps: AppKind[]): HTMLSpanElement {
-  const wrap = el('span', 'origin-icons');
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createAppSvgIcon(kind: AppKind, small = false): HTMLSpanElement {
+  const wrap = el('span', `app-icon app-icon-${kind === 'codex' ? 'codex' : 'agy'}${small ? ' app-icon-sm' : ''}`);
+  wrap.title = kind === 'codex' ? 'OpenAI Codex' : 'Google Antigravity';
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+
+  if (kind === 'codex') {
+    // Crisp hexagonal terminal glyph representing OpenAI Codex
+    const hex = document.createElementNS(SVG_NS, 'path');
+    hex.setAttribute('d', 'M8 1.6 13.5 4.8v6.4L8 14.4 2.5 11.2V4.8L8 1.6Z');
+    hex.setAttribute('stroke', 'currentColor');
+    hex.setAttribute('stroke-width', '1.35');
+    hex.setAttribute('stroke-linejoin', 'round');
+    const term = document.createElementNS(SVG_NS, 'path');
+    term.setAttribute('d', 'm5.4 6.2 2.2 1.8-2.2 1.8M8.4 9.8h2.4');
+    term.setAttribute('stroke', 'currentColor');
+    term.setAttribute('stroke-width', '1.35');
+    term.setAttribute('stroke-linecap', 'round');
+    term.setAttribute('stroke-linejoin', 'round');
+    svg.append(hex, term);
+  } else {
+    // Crisp ascending delta-arc glyph representing Google Antigravity
+    const delta = document.createElementNS(SVG_NS, 'path');
+    delta.setAttribute('d', 'M8 2 13.2 13.3h-2.55L8 7.3 5.35 13.3H2.8L8 2Z');
+    delta.setAttribute('fill', 'currentColor');
+    const arc = document.createElementNS(SVG_NS, 'path');
+    arc.setAttribute('d', 'M4.2 10.6c2.25-1.5 5.35-1.5 7.6 0');
+    arc.setAttribute('stroke', 'currentColor');
+    arc.setAttribute('stroke-width', '1.3');
+    arc.setAttribute('stroke-linecap', 'round');
+    svg.append(delta, arc);
+  }
+  wrap.appendChild(svg);
+  return wrap;
+}
+
+function createOriginIcons(apps: AppKind[], small = false): HTMLSpanElement {
   const set = new Set(apps);
   const hasCx = set.has('codex');
   const hasAg = set.has('antigravity');
-  if (hasCx) {
-    const ic = el('span', 'app-icon app-icon-codex', 'CX');
-    ic.title = 'Edited in OpenAI Codex';
-    wrap.appendChild(ic);
-  }
-  if (hasAg) {
-    const ic = el('span', 'app-icon app-icon-agy', 'AG');
-    ic.title = 'Edited in Google Antigravity';
-    wrap.appendChild(ic);
-  }
+  const wrap = el('span', `origin-icons${hasCx && hasAg ? ' dual' : ''}`);
+  if (hasCx) wrap.appendChild(createAppSvgIcon('codex', small));
+  if (hasAg) wrap.appendChild(createAppSvgIcon('antigravity', small));
   if (hasCx && hasAg) {
-    wrap.title = 'Edited in both Codex & Antigravity (🟢🟣)';
+    wrap.title = 'Edited in both Codex & Antigravity';
   } else if (hasCx) {
-    wrap.title = 'Origin: OpenAI Codex (🟢)';
+    wrap.title = 'OpenAI Codex';
   } else if (hasAg) {
-    wrap.title = 'Origin: Google Antigravity (🟣)';
+    wrap.title = 'Google Antigravity';
   }
   return wrap;
 }
 
+function activeProjectRoots(): Set<string> | null {
+  if (!selectedProjectKey) return null;
+  const proj = projectsCache.find((p) => p.project_key === selectedProjectKey || p.workspace_path === selectedProjectKey);
+  if (!proj) return new Set([selectedProjectKey]);
+  return new Set(proj.workspace_paths && proj.workspace_paths.length > 0 ? proj.workspace_paths : [proj.workspace_path]);
+}
+
 function renderWorkspaceFilter(): void {
-  const prev = selectedWorkspace;
+  const prev = selectedProjectKey;
   workspaceFilterEl.replaceChildren(new Option('All Projects / Workspaces', ''));
   for (const p of projectsCache) {
-    const label = `${p.name} (🟢${p.codex_count} · 🟣${p.antigravity_count} · ⇄${p.shared_count})`;
-    workspaceFilterEl.appendChild(new Option(label, p.workspace_path));
+    const title = p.names_differ ? `${p.codex_name} / ${p.agy_name}` : p.display_name || p.name;
+    const label = `${title} (CX ${p.codex_count} · AG ${p.antigravity_count} · Shared ${p.shared_count})`;
+    workspaceFilterEl.appendChild(new Option(label, p.project_key));
   }
   workspaceFilterEl.value = prev;
 }
@@ -391,10 +441,114 @@ function renderList(): void {
   renderCounts();
   sessionListEl.replaceChildren();
   const q = searchTerm.trim().toLowerCase();
+  const filterRoots = activeProjectRoots();
+
+  if (activeTab === 'projects') {
+    const projs = projectsCache.filter((p) => {
+      if (!q) return true;
+      return (
+        (p.display_name || '').toLowerCase().includes(q) ||
+        (p.codex_name || '').toLowerCase().includes(q) ||
+        (p.agy_name || '').toLowerCase().includes(q) ||
+        (p.workspace_paths || [p.workspace_path]).some((r) => r.toLowerCase().includes(q))
+      );
+    });
+    if (projs.length === 0) {
+      sessionListEl.appendChild(el('p', 'card-meta', 'No shared or local projects detected yet.'));
+      return;
+    }
+    for (const p of projs) {
+      const card = el('div', `project-card${selectedProjectKey === p.project_key ? ' active-project' : ''}`);
+      const head = el('div', 'project-card-head');
+
+      const mainBtn = el('button', 'project-card-main');
+      mainBtn.type = 'button';
+      const pApps: AppKind[] =
+        p.contributing_apps && p.contributing_apps.length > 0
+          ? p.contributing_apps
+          : [
+              ...(p.codex_count > 0 || p.codex_name ? (['codex'] as AppKind[]) : []),
+              ...(p.antigravity_count > 0 || p.agy_name ? (['antigravity'] as AppKind[]) : []),
+            ];
+
+      if (p.names_differ && p.codex_name && p.agy_name) {
+        // Same folder / repo with DIFFERENT names in Codex vs Antigravity -> show both clearly with each app's mini icon!
+        const dual = el('div', 'dual-name-row');
+        const cxRow = el('div', 'app-name-chip');
+        cxRow.appendChild(createAppSvgIcon('codex', true));
+        cxRow.appendChild(el('span', '', p.codex_name));
+        const agRow = el('div', 'app-name-chip');
+        agRow.appendChild(createAppSvgIcon('antigravity', true));
+        agRow.appendChild(el('span', '', p.agy_name));
+        dual.append(cxRow, agRow);
+        mainBtn.appendChild(dual);
+      } else {
+        mainBtn.appendChild(createOriginIcons(pApps));
+        mainBtn.appendChild(el('span', 'card-title', p.display_name || p.name));
+      }
+
+      mainBtn.addEventListener('click', () => {
+        selectedProjectKey = selectedProjectKey === p.project_key ? '' : p.project_key;
+        workspaceFilterEl.value = selectedProjectKey;
+        activeTab = 'shared';
+        for (const b of document.querySelectorAll<HTMLButtonElement>('.tab')) {
+          const isAct = b.dataset.tab === 'shared';
+          b.classList.toggle('active', isAct);
+          b.setAttribute('aria-selected', String(isAct));
+        }
+        renderList();
+      });
+      head.appendChild(mainBtn);
+
+      const syncBtn = el('button', 'btn btn-ghost btn-sm', '⇄ Sync');
+      syncBtn.type = 'button';
+      syncBtn.title = `Share & sync conversations in ${p.display_name || p.name}`;
+      syncBtn.addEventListener('click', async () => {
+        syncBtn.disabled = true;
+        showToast(`Syncing project ${p.display_name || p.name}…`);
+        try {
+          const res = await callBackend('bridge_sync_project', {
+            project_key: p.project_key,
+            workspace_path: p.workspace_path,
+            direction: 'both',
+            limit: 15,
+          });
+          if (res?.ok) {
+            const sm = res.summary || {};
+            showToast(`Synced ${p.display_name}: →Codex ${sm.to_codex || 0}, →AGY ${sm.to_antigravity || 0}, refreshed ${sm.refreshed || 0}`);
+            await refreshAll();
+          } else {
+            showToast(res?.error || 'Project sync failed');
+          }
+        } finally {
+          syncBtn.disabled = false;
+        }
+      });
+      head.appendChild(syncBtn);
+      card.appendChild(head);
+
+      const meta = el('div', 'card-meta');
+      meta.appendChild(el('span', 'pill pill-codex', `Codex ${p.codex_count}${p.codex_unbound ? ` (+${p.codex_unbound})` : ''}`));
+      meta.appendChild(el('span', 'pill pill-agy', `AGY ${p.antigravity_count}${p.antigravity_unbound ? ` (+${p.antigravity_unbound})` : ''}`));
+      meta.appendChild(el('span', 'pill pill-muted', `Shared ${p.shared_count}`));
+      card.appendChild(meta);
+
+      const roots = p.workspace_paths && p.workspace_paths.length > 0 ? p.workspace_paths : [p.workspace_path];
+      const rootBox = el('div', 'project-roots');
+      for (const r of roots.slice(0, 2)) {
+        if (r) rootBox.appendChild(el('span', '', r));
+      }
+      if (roots.length > 2) rootBox.appendChild(el('span', '', `+${roots.length - 2} more path(s)`));
+      card.appendChild(rootBox);
+
+      sessionListEl.appendChild(card);
+    }
+    return;
+  }
 
   if (activeTab === 'shared') {
     const items = stateData.shared_sessions.filter((s) => {
-      if (selectedWorkspace && s.workspace_path !== selectedWorkspace) return false;
+      if (filterRoots && s.workspace_path && !filterRoots.has(s.workspace_path)) return false;
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
@@ -404,7 +558,7 @@ function renderList(): void {
     });
     if (items.length === 0) {
       sessionListEl.appendChild(
-        el('p', 'card-meta', 'No paired sessions yet. Click "⇄ Project" to sync a whole project or "+ Pair" for one session.'),
+        el('p', 'card-meta', 'No paired sessions yet. Open the Projects tab or click "⇄ Project" to share a whole project.'),
       );
       return;
     }
@@ -455,7 +609,7 @@ function renderList(): void {
   const nativeList =
     activeTab === 'codex' ? stateData.codex_threads : stateData.antigravity_conversations;
   const filtered = nativeList.filter((item) => {
-    if (selectedWorkspace && item.workspace_path !== selectedWorkspace) return false;
+    if (filterRoots && item.workspace_path && !filterRoots.has(item.workspace_path)) return false;
     if (!q) return true;
     return (
       item.title.toLowerCase().includes(q) ||
@@ -557,9 +711,19 @@ async function selectSession(sel: Selection): Promise<void> {
 function renderDetail(data: any): void {
   const sess = data.session || {};
   const isShared = data.mode === 'shared';
-  lastTimelineTitle = sess.badged_title || sess.title || 'Session';
+  lastTimelineTitle = sess.title || 'Session';
   lastTimelineEvents = data.events || [];
-  detailTitleEl.textContent = lastTimelineTitle;
+  detailTitleEl.replaceChildren();
+  const detailApps: AppKind[] = isShared
+    ? (sess.contributing_apps && sess.contributing_apps.length > 0
+        ? sess.contributing_apps
+        : Array.from(new Set(((sess.bindings || []) as Binding[]).map((b) => b.app_kind))))
+    : [sess.app_kind || (selection?.mode === 'standalone' ? selection.appKind : 'codex')];
+  detailTitleEl.style.display = 'inline-flex';
+  detailTitleEl.style.alignItems = 'center';
+  detailTitleEl.style.gap = '7px';
+  detailTitleEl.appendChild(createOriginIcons(detailApps));
+  detailTitleEl.appendChild(el('span', '', lastTimelineTitle));
 
   // Peer pills
   detailPeersEl.replaceChildren();
@@ -640,6 +804,7 @@ function renderDetail(data: any): void {
       );
       const head = el('div', 'event-head');
       const originWrap = el('div', 'event-origin');
+      originWrap.appendChild(createAppSvgIcon(ev.origin_app, true));
       originWrap.appendChild(
         el(
           'span',
@@ -768,13 +933,14 @@ function openProjectSyncModal(): void {
   const wsSel = $<HTMLSelectElement>('project-sync-ws');
   wsSel.replaceChildren();
   if (projectsCache.length === 0) {
-    wsSel.appendChild(new Option('No workspaces detected yet', ''));
+    wsSel.appendChild(new Option('No projects detected yet', ''));
   } else {
     for (const p of projectsCache) {
-      const lbl = `${p.name} — 🟢${p.codex_count}(+${p.codex_unbound}) · 🟣${p.antigravity_count}(+${p.antigravity_unbound})`;
-      wsSel.appendChild(new Option(lbl, p.workspace_path));
+      const nameStr = p.names_differ ? `Codex: ${p.codex_name} / AGY: ${p.agy_name}` : (p.display_name || p.name);
+      const lbl = `${nameStr} — CX ${p.codex_count}(+${p.codex_unbound}) · AG ${p.antigravity_count}(+${p.antigravity_unbound})`;
+      wsSel.appendChild(new Option(lbl, p.project_key));
     }
-    if (selectedWorkspace) wsSel.value = selectedWorkspace;
+    if (selectedProjectKey) wsSel.value = selectedProjectKey;
   }
   projectSyncDialog.showModal();
 }
@@ -900,13 +1066,13 @@ function setupEventListeners(): void {
   });
 
   workspaceFilterEl.addEventListener('change', () => {
-    selectedWorkspace = workspaceFilterEl.value;
+    selectedProjectKey = workspaceFilterEl.value;
     renderList();
   });
 
   for (const tabBtn of document.querySelectorAll<HTMLButtonElement>('.tab')) {
     tabBtn.addEventListener('click', () => {
-      activeTab = tabBtn.dataset.tab as 'shared' | 'codex' | 'antigravity';
+      activeTab = tabBtn.dataset.tab as 'shared' | 'projects' | 'codex' | 'antigravity';
       for (const b of document.querySelectorAll<HTMLButtonElement>('.tab')) {
         const isAct = b === tabBtn;
         b.classList.toggle('active', isAct);
@@ -953,23 +1119,25 @@ function setupEventListeners(): void {
     const val = projectSyncDialog.returnValue;
     projectSyncDialog.returnValue = '';
     if (val !== 'confirm') return;
-    const ws = $<HTMLSelectElement>('project-sync-ws').value;
-    if (!ws) {
-      showToast('Select a project workspace first');
+    const pkey = $<HTMLSelectElement>('project-sync-ws').value;
+    if (!pkey) {
+      showToast('Select a shared project first');
       return;
     }
+    const proj = projectsCache.find((p) => p.project_key === pkey);
     const direction = $<HTMLSelectElement>('project-sync-dir').value;
     const limit = Math.max(1, Math.min(100, Number($<HTMLInputElement>('project-sync-limit').value) || 15));
-    showToast(`Syncing conversations in ${baseName(ws)}…`);
+    showToast(`Sharing & syncing ${proj?.display_name || pkey}…`);
     const res = await callBackend('bridge_sync_project', {
-      workspace_path: ws,
+      project_key: pkey,
+      workspace_path: proj?.workspace_path || '',
       direction,
       limit,
     });
     if (res?.ok) {
       const sm = res.summary || {};
-      showToast(`Project synced: 🟣→CX ${sm.to_codex || 0}, 🟢→AGY ${sm.to_antigravity || 0}, refreshed ${sm.refreshed || 0}`);
-      selectedWorkspace = ws;
+      showToast(`Project synced: →Codex ${sm.to_codex || 0}, →AGY ${sm.to_antigravity || 0}, refreshed ${sm.refreshed || 0}`);
+      selectedProjectKey = pkey;
       activeTab = 'shared';
       await refreshAll();
     } else {

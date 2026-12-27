@@ -107,6 +107,100 @@ class CodexAdapter:
     # Thread Discovery (Read-Only from state_5.sqlite)
     # ------------------------------------------------------------------
 
+    def list_projects(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Read Codex native projects + roots from state_5.sqlite (strictly read-only)."""
+        conn = _open_ro_sqlite(self.config.codex_state_db)
+        if conn is None:
+            return []
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "projects" not in tables:
+                return []
+            rows = conn.execute(
+                """
+                SELECT id, name, created_at_ms, updated_at_ms
+                  FROM projects
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            roots_map: Dict[str, List[str]] = {}
+            if "project_roots" in tables:
+                for rr in conn.execute(
+                    "SELECT project_id, path FROM project_roots ORDER BY position ASC"
+                ).fetchall():
+                    pid = str(rr["project_id"])
+                    norm = normalize_workspace_path(rr["path"])
+                    if norm:
+                        roots_map.setdefault(pid, []).append(norm)
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                pid = str(r["id"])
+                roots = roots_map.get(pid, [])
+                name = str(r["name"] or "").strip()
+                if not name and roots:
+                    name = roots[0].rstrip("/").split("/")[-1]
+                out.append(
+                    {
+                        "app_kind": APP_CODEX,
+                        "project_id": pid,
+                        "name": name,
+                        "roots": roots,
+                        "created_at_ms": int(r["created_at_ms"] or 0),
+                        "updated_at_ms": int(r["updated_at_ms"] or 0),
+                    }
+                )
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    def ensure_project(self, name: str, roots: List[str]) -> Dict[str, Any]:
+        """Ensure a Codex project exists for the given name & workspace roots via official `project/create`."""
+        norm_roots = [normalize_workspace_path(r) for r in roots if normalize_workspace_path(r)]
+        clean_name = strip_nul_and_surrogates(name).strip()[:120]
+        if not clean_name and norm_roots:
+            clean_name = norm_roots[0].rstrip("/").split("/")[-1]
+        if not norm_roots or not clean_name:
+            return {"ok": False, "error": "name and at least one root path required"}
+
+        existing = self.list_projects(limit=200)
+        for p in existing:
+            p_roots = set(p.get("roots") or [])
+            if p_roots & set(norm_roots) or (p.get("name", "").strip().lower() == clean_name.lower()):
+                return {"ok": True, "created": False, "project_id": p["project_id"], "name": p["name"], "roots": p["roots"]}
+
+        if not self.config.codex_bin:
+            return {"ok": False, "error": "codex binary not found"}
+
+        key_seed = f"{clean_name.lower()}::{'|'.join(sorted(norm_roots))}"
+        idem_key = f"codex-agy-bridge-{abs(hash(key_seed))}"
+        results, err = self._run_rpc_session(
+            [
+                (
+                    "project/create",
+                    {
+                        "idempotencyKey": idem_key,
+                        "name": clean_name,
+                        "roots": [{"path": r} for r in norm_roots],
+                    },
+                )
+            ],
+            timeout_sec=12.0,
+        )
+        if err or not results:
+            return {"ok": False, "error": err or "project/create returned empty result"}
+        proj = (results[0].get("result") or {}).get("project") or (results[0].get("result") or {})
+        pid = str(proj.get("id") or proj.get("projectId") or "")
+        return {"ok": bool(pid), "created": True, "project_id": pid, "name": clean_name, "roots": norm_roots}
+
     def list_threads(
         self,
         workspace_path: Optional[str] = None,
@@ -852,6 +946,7 @@ class CodexAdapter:
         first_prompt: str = "",
         mirror_events: Optional[List[Dict[str, Any]]] = None,
         shared_id: str = "",
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a persistent Codex thread with native mirrored turns (preferred) or injected context."""
         if not self.config.codex_bin:
@@ -924,11 +1019,18 @@ class CodexAdapter:
                 return {"ok": False, "error": f"initialize failed: {r1}"}
             send({"method": "initialized", "params": {}})
 
+            start_params: Dict[str, Any] = {
+                "ephemeral": False,
+                "cwd": norm_cwd,
+                "persistExtendedHistory": True,
+            }
+            if project_id:
+                start_params["projectId"] = project_id
             send(
                 {
                     "id": 2,
                     "method": "thread/start",
-                    "params": {"ephemeral": False, "cwd": norm_cwd, "persistExtendedHistory": True},
+                    "params": start_params,
                 }
             )
             r2 = recv_id(2, deadline)

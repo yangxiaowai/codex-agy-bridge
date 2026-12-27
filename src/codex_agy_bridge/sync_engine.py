@@ -365,99 +365,451 @@ class SyncEngine:
         }
 
     # ------------------------------------------------------------------
-    # Project / Workspace Discovery & Bulk Bidirectional Sync
+    # Federated Shared Projects (Merge by Folder, Git Repo, OR Same Name)
     # ------------------------------------------------------------------
 
     def list_projects(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Discover all projects/workspaces across Codex, Antigravity, and SharedSessions."""
-        codex_threads = self.codex.list_threads(limit=200)
-        agy_convs = self.agy.list_conversations(limit=200)
+        """Discover and merge shared projects across Codex, Antigravity, and persisted SharedProjects.
+
+        Merge rules:
+        1. Same folder path (normalized workspace_path overlap) -> merged into ONE shared project.
+           If Codex and Antigravity give that folder different project names, BOTH names are preserved
+           and returned (`codex_name`, `agy_name`, `names_differ=True`, `display_name="{codex} / {agy}"`).
+        2. Same project name (case-insensitive) across apps (even with different paths such as
+           internal SSD vs external drive or MBP vs Mac mini) -> merged into ONE shared project
+           showing that single shared name (`names_differ=False`).
+        3. Same Git `repo_fingerprint` -> merged into ONE shared project.
+        """
+        codex_projects = self.codex.list_projects(limit=200)
+        agy_projects = self.agy.list_projects(limit=200)
+        codex_threads = self.codex.list_threads(limit=300)
+        agy_convs = self.agy.list_conversations(limit=300)
         shared_sessions = self.store.list_shared_sessions(limit=200)
+        saved_projects = self.store.list_saved_shared_projects(limit=200)
 
         bound_lookup: Dict[Tuple[str, str], str] = {}
         for s in shared_sessions:
             for b in s.get("bindings", []):
                 bound_lookup[(str(b["app_kind"]), str(b["native_id"]))] = str(s["shared_id"])
 
-        projects: Dict[str, Dict[str, Any]] = {}
+        # Build atomic project nodes to cluster via Union-Find
+        nodes: List[Dict[str, Any]] = []
 
-        def _ensure(ws: str) -> Dict[str, Any]:
-            norm = normalize_workspace_path(ws)
-            if norm not in projects:
-                projects[norm] = {
-                    "workspace_path": norm,
-                    "name": norm.rstrip("/").split("/")[-1] if norm else "",
-                    "codex_count": 0,
-                    "codex_unbound": 0,
-                    "antigravity_count": 0,
-                    "antigravity_unbound": 0,
-                    "shared_count": 0,
-                    "agy_project_id": "",
-                    "repo_fingerprint": "",
-                    "latest_updated_ms": 0,
+        def _add_node(
+            app_kind: Optional[str],
+            name: str,
+            roots: List[str],
+            project_id: str = "",
+            repo_fp: str = "",
+            updated_ms: int = 0,
+            saved_codex_name: str = "",
+            saved_agy_name: str = "",
+            saved_codex_pid: str = "",
+            saved_agy_pid: str = "",
+            saved_apps: Optional[List[str]] = None,
+        ) -> None:
+            norm_roots = [normalize_workspace_path(r) for r in roots if normalize_workspace_path(r)]
+            clean_name = strip_origin_title_prefix(name).strip()
+            if not clean_name and norm_roots:
+                clean_name = norm_roots[0].rstrip("/").split("/")[-1]
+            if not norm_roots and not clean_name and not repo_fp:
+                return
+            nodes.append(
+                {
+                    "app_kind": app_kind,
+                    "name": clean_name,
+                    "roots": norm_roots,
+                    "project_id": project_id,
+                    "repo_fp": repo_fp,
+                    "updated_ms": int(updated_ms or 0),
+                    "saved_codex_name": saved_codex_name,
+                    "saved_agy_name": saved_agy_name,
+                    "saved_codex_pid": saved_codex_pid,
+                    "saved_agy_pid": saved_agy_pid,
+                    "saved_apps": list(saved_apps or []),
                 }
-            return projects[norm]
+            )
 
+        for sp in saved_projects:
+            _add_node(
+                app_kind=None,
+                name=sp.get("display_name") or sp.get("codex_name") or sp.get("agy_name") or "",
+                roots=sp.get("workspace_paths") or [],
+                repo_fp=str(sp.get("repo_fingerprint") or ""),
+                updated_ms=int(sp.get("updated_at_ms") or 0),
+                saved_codex_name=str(sp.get("codex_name") or ""),
+                saved_agy_name=str(sp.get("agy_name") or ""),
+                saved_codex_pid=str(sp.get("codex_project_id") or ""),
+                saved_agy_pid=str(sp.get("agy_project_id") or ""),
+                saved_apps=sp.get("contributing_apps") or [],
+            )
+
+        for cp in codex_projects:
+            _add_node(
+                app_kind=APP_CODEX,
+                name=str(cp.get("name") or ""),
+                roots=cp.get("roots") or [],
+                project_id=str(cp.get("project_id") or ""),
+                updated_ms=int(cp.get("updated_at_ms") or 0),
+            )
+
+        for ap in agy_projects:
+            _add_node(
+                app_kind=APP_ANTIGRAVITY,
+                name=str(ap.get("name") or ""),
+                roots=ap.get("roots") or [],
+                project_id=str(ap.get("project_id") or ""),
+                updated_ms=int(ap.get("updated_at_ms") or 0),
+            )
+
+        # Also ensure workspaces seen only in threads/conversations/shared_sessions appear as nodes
+        existing_cx_roots = {r for n in nodes if n["app_kind"] == APP_CODEX for r in n["roots"]}
         for t in codex_threads:
             ws = normalize_workspace_path(t.get("workspace_path"))
-            if not ws:
-                continue
-            p = _ensure(ws)
-            p["codex_count"] += 1
-            if (APP_CODEX, t["native_id"]) not in bound_lookup:
-                p["codex_unbound"] += 1
-            p["latest_updated_ms"] = max(p["latest_updated_ms"], int(t.get("updated_at_ms") or 0))
+            if ws and ws not in existing_cx_roots:
+                existing_cx_roots.add(ws)
+                _add_node(
+                    app_kind=APP_CODEX,
+                    name=ws.rstrip("/").split("/")[-1],
+                    roots=[ws],
+                    updated_ms=int(t.get("updated_at_ms") or 0),
+                )
 
+        existing_ag_roots = {r for n in nodes if n["app_kind"] == APP_ANTIGRAVITY for r in n["roots"]}
         for c in agy_convs:
             ws = normalize_workspace_path(c.get("workspace_path"))
-            if not ws:
-                continue
-            p = _ensure(ws)
-            p["antigravity_count"] += 1
-            if (APP_ANTIGRAVITY, c["native_id"]) not in bound_lookup:
-                p["antigravity_unbound"] += 1
-            if c.get("project_id") and c["project_id"] != "outside-of-project" and not p["agy_project_id"]:
-                p["agy_project_id"] = str(c["project_id"])
-            p["latest_updated_ms"] = max(p["latest_updated_ms"], int(c.get("updated_at_ms") or 0))
+            if ws and ws not in existing_ag_roots:
+                existing_ag_roots.add(ws)
+                pid = str(c.get("project_id") or "")
+                _add_node(
+                    app_kind=APP_ANTIGRAVITY,
+                    name=ws.rstrip("/").split("/")[-1],
+                    roots=[ws],
+                    project_id="" if pid == "outside-of-project" else pid,
+                    updated_ms=int(c.get("updated_at_ms") or 0),
+                )
 
         for s in shared_sessions:
             ws = normalize_workspace_path(s.get("workspace_path"))
-            if not ws:
-                continue
-            p = _ensure(ws)
-            p["shared_count"] += 1
-            if s.get("repo_fingerprint") and not p["repo_fingerprint"]:
-                p["repo_fingerprint"] = str(s["repo_fingerprint"])
-            p["latest_updated_ms"] = max(p["latest_updated_ms"], int(s.get("updated_at_ms") or 0))
+            fp = str(s.get("repo_fingerprint") or "")
+            if ws or fp:
+                _add_node(
+                    app_kind=None,
+                    name=ws.rstrip("/").split("/")[-1] if ws else "",
+                    roots=[ws] if ws else [],
+                    repo_fp=fp,
+                    updated_ms=int(s.get("updated_at_ms") or 0),
+                    saved_apps=s.get("contributing_apps") or [],
+                )
 
-        ordered = sorted(projects.values(), key=lambda item: item["latest_updated_ms"], reverse=True)
-        return ordered[:limit]
+        if not nodes:
+            return []
+
+        # Union-Find merging by: (1) exact folder path, (2) repo_fingerprint, (3) case-insensitive project name
+        parent = list(range(len(nodes)))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        by_root: Dict[str, int] = {}
+        by_fp: Dict[str, int] = {}
+        by_name: Dict[str, int] = {}
+
+        # Optional fast git fingerprint lookup only when a root exists on disk
+        git_fp_cache: Dict[str, str] = {}
+        for idx, n in enumerate(nodes):
+            fp = n["repo_fp"]
+            if not fp:
+                for r in n["roots"]:
+                    if r not in git_fp_cache:
+                        git_fp_cache[r] = detect_git_context(r).get("repo_fingerprint", "")
+                    if git_fp_cache[r]:
+                        fp = git_fp_cache[r]
+                        n["repo_fp"] = fp
+                        break
+
+            for r in n["roots"]:
+                if r in by_root:
+                    union(idx, by_root[r])
+                else:
+                    by_root[r] = idx
+
+            if fp:
+                if fp in by_fp:
+                    union(idx, by_fp[fp])
+                else:
+                    by_fp[fp] = idx
+
+            # Merge by matching name across apps (using codex_name / agy_name / name)
+            candidate_names = [
+                nm.strip().lower()
+                for nm in (n["name"], n["saved_codex_name"], n["saved_agy_name"])
+                if nm and nm.strip() and nm.strip().lower() not in ("downloads", "desktop", "documents")
+            ]
+            for nm_key in candidate_names:
+                if nm_key in by_name:
+                    union(idx, by_name[nm_key])
+                else:
+                    by_name[nm_key] = idx
+
+        clusters: Dict[int, List[Dict[str, Any]]] = {}
+        for idx, n in enumerate(nodes):
+            clusters.setdefault(find(idx), []).append(n)
+
+        # Pre-index sessions/threads/convs by normalized workspace path for O(1) aggregation
+        cx_by_ws: Dict[str, List[Dict[str, Any]]] = {}
+        for t in codex_threads:
+            ws = normalize_workspace_path(t.get("workspace_path"))
+            if ws:
+                cx_by_ws.setdefault(ws, []).append(t)
+
+        ag_by_ws: Dict[str, List[Dict[str, Any]]] = {}
+        for c in agy_convs:
+            ws = normalize_workspace_path(c.get("workspace_path"))
+            if ws:
+                ag_by_ws.setdefault(ws, []).append(c)
+
+        sh_by_ws: Dict[str, List[Dict[str, Any]]] = {}
+        sh_by_fp: Dict[str, List[Dict[str, Any]]] = {}
+        for s in shared_sessions:
+            ws = normalize_workspace_path(s.get("workspace_path"))
+            if ws:
+                sh_by_ws.setdefault(ws, []).append(s)
+            fp = str(s.get("repo_fingerprint") or "")
+            if fp:
+                sh_by_fp.setdefault(fp, []).append(s)
+
+        merged_projects: List[Dict[str, Any]] = []
+        for group in clusters.values():
+            all_roots: List[str] = []
+            codex_roots: List[str] = []
+            agy_roots: List[str] = []
+            codex_name = ""
+            agy_name = ""
+            codex_pid = ""
+            agy_pid = ""
+            repo_fp = ""
+            latest_ms = 0
+            apps_present: set[str] = set()
+
+            # Sort nodes by recency so most recent explicit names/IDs win
+            group_sorted = sorted(group, key=lambda x: x["updated_ms"], reverse=True)
+            for n in group_sorted:
+                latest_ms = max(latest_ms, n["updated_ms"])
+                if n["repo_fp"] and not repo_fp:
+                    repo_fp = n["repo_fp"]
+                for r in n["roots"]:
+                    if r not in all_roots:
+                        all_roots.append(r)
+                if n["app_kind"] == APP_CODEX:
+                    apps_present.add(APP_CODEX)
+                    if n["name"] and not codex_name:
+                        codex_name = n["name"]
+                    if n["project_id"] and not codex_pid:
+                        codex_pid = n["project_id"]
+                    for r in n["roots"]:
+                        if r not in codex_roots:
+                            codex_roots.append(r)
+                elif n["app_kind"] == APP_ANTIGRAVITY:
+                    apps_present.add(APP_ANTIGRAVITY)
+                    if n["name"] and not agy_name:
+                        agy_name = n["name"]
+                    if n["project_id"] and not agy_pid:
+                        agy_pid = n["project_id"]
+                    for r in n["roots"]:
+                        if r not in agy_roots:
+                            agy_roots.append(r)
+                else:
+                    for a in n["saved_apps"]:
+                        apps_present.add(a)
+                    if n["saved_codex_name"] and not codex_name:
+                        codex_name = n["saved_codex_name"]
+                    if n["saved_agy_name"] and not agy_name:
+                        agy_name = n["saved_agy_name"]
+                    if n["saved_codex_pid"] and not codex_pid:
+                        codex_pid = n["saved_codex_pid"]
+                    if n["saved_agy_pid"] and not agy_pid:
+                        agy_pid = n["saved_agy_pid"]
+
+            # Count deduplicated threads, conversations, and shared sessions across ALL merged roots
+            cx_seen: Dict[str, Dict[str, Any]] = {}
+            ag_seen: Dict[str, Dict[str, Any]] = {}
+            sh_seen: Dict[str, Dict[str, Any]] = {}
+            for r in all_roots:
+                for t in cx_by_ws.get(r, []):
+                    cx_seen[t["native_id"]] = t
+                for c in ag_by_ws.get(r, []):
+                    ag_seen[c["native_id"]] = c
+                for s in sh_by_ws.get(r, []):
+                    sh_seen[s["shared_id"]] = s
+            if repo_fp:
+                for s in sh_by_fp.get(repo_fp, []):
+                    sh_seen[s["shared_id"]] = s
+
+            for t in cx_seen.values():
+                latest_ms = max(latest_ms, int(t.get("updated_at_ms") or 0))
+                apps_present.add(APP_CODEX)
+            for c in ag_seen.values():
+                latest_ms = max(latest_ms, int(c.get("updated_at_ms") or 0))
+                apps_present.add(APP_ANTIGRAVITY)
+                if c.get("project_id") and c["project_id"] != "outside-of-project" and not agy_pid:
+                    agy_pid = str(c["project_id"])
+            for s in sh_seen.values():
+                latest_ms = max(latest_ms, int(s.get("updated_at_ms") or 0))
+                for a in s.get("contributing_apps") or []:
+                    apps_present.add(a)
+
+            cx_unbound = sum(1 for tid in cx_seen if (APP_CODEX, tid) not in bound_lookup)
+            ag_unbound = sum(1 for cid in ag_seen if (APP_ANTIGRAVITY, cid) not in bound_lookup)
+
+            # Display name rule requested by user:
+            # - Same name -> show single shared name
+            # - Same folder/repo with different Codex vs AGY names -> display BOTH distinctly!
+            if codex_name and agy_name and codex_name.strip().lower() != agy_name.strip().lower():
+                names_differ = True
+                display_name = f"{codex_name} / {agy_name}"
+            else:
+                names_differ = False
+                display_name = codex_name or agy_name or (all_roots[0].rstrip("/").split("/")[-1] if all_roots else "Project")
+
+            primary_ws = all_roots[0] if all_roots else ""
+            # Deterministic stable key for cross-device project sharing
+            if repo_fp:
+                pkey = f"repo:{repo_fp}"
+            elif display_name:
+                pkey = f"name:{(codex_name or agy_name or display_name).strip().lower()}"
+            else:
+                pkey = f"path:{primary_ws}"
+
+            contributing = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in apps_present]
+            merged_projects.append(
+                {
+                    "project_key": pkey,
+                    "name": display_name,
+                    "display_name": display_name,
+                    "codex_name": codex_name,
+                    "agy_name": agy_name,
+                    "names_differ": names_differ,
+                    "workspace_path": primary_ws,
+                    "workspace_paths": all_roots,
+                    "codex_roots": codex_roots,
+                    "agy_roots": agy_roots,
+                    "codex_project_id": codex_pid,
+                    "agy_project_id": agy_pid,
+                    "repo_fingerprint": repo_fp,
+                    "contributing_apps": contributing,
+                    "origin_badge": origin_icon_for_apps(contributing),
+                    "codex_count": len(cx_seen),
+                    "codex_unbound": cx_unbound,
+                    "antigravity_count": len(ag_seen),
+                    "antigravity_unbound": ag_unbound,
+                    "shared_count": len(sh_seen),
+                    "latest_updated_ms": latest_ms,
+                }
+            )
+
+        merged_projects.sort(key=lambda item: item["latest_updated_ms"], reverse=True)
+        return merged_projects[:limit]
+
+    def _find_merged_project(self, workspace_or_key: str) -> Optional[Dict[str, Any]]:
+        query = (workspace_or_key or "").strip()
+        if not query:
+            return None
+        norm_q = normalize_workspace_path(query)
+        q_low = query.lower()
+        for p in self.list_projects(limit=200):
+            if p["project_key"] == query or p["project_key"].lower() == q_low:
+                return p
+            if norm_q and norm_q in (p.get("workspace_paths") or []):
+                return p
+            if q_low in {
+                p["display_name"].lower(),
+                (p.get("codex_name") or "").lower(),
+                (p.get("agy_name") or "").lower(),
+            }:
+                return p
+        return None
 
     def sync_project(
         self,
-        workspace_path: str,
+        workspace_path: str = "",
         direction: str = "both",
         limit: int = 20,
         push_agy: bool = False,
         dry_run: bool = False,
         project_id: str = "",
+        project_key: str = "",
     ) -> Dict[str, Any]:
-        """Synchronize conversations belonging to the same project/workspace across Codex & Antigravity.
+        """Share and synchronize all conversations under a merged project across Codex & Antigravity.
 
-        - Antigravity-only chats -> mirrored into Codex with native bubbles & `🟣 <title>` icon.
-        - Codex-only chats       -> created idle (zero tokens!) in Antigravity's matching project with `🟢 <title>` icon.
-        - Already-paired chats   -> harvested, mirrored, and dynamically re-badged (`🟢`, `🟣`, or `🟢🟣` once both edit!).
+        Accepts either a `workspace_path`, a `project_key`, or a project display name.
+        When multiple local folders belong to the same merged project (same name or same Git repo),
+        syncs conversations across ALL linked roots, ensures the Codex Project exists via
+        `project/create`, creates idle zero-token Antigravity chats in the matching `projectId`,
+        and persists the shared project record for cross-device sync.
         """
-        norm_ws = normalize_workspace_path(workspace_path)
-        if not norm_ws:
-            return {"ok": False, "error": "workspace_path is required"}
         if direction not in ("both", "to_codex", "to_antigravity"):
             return {"ok": False, "error": f"Invalid direction: {direction}"}
 
-        resolved_pid = (project_id or "").strip() or self.agy.resolve_project_id(norm_ws)
-        codex_threads = self.codex.list_threads(workspace_path=norm_ws, limit=limit)
-        agy_convs = self.agy.list_conversations(workspace_path=norm_ws, limit=limit)
-        shared_list = self.store.list_shared_sessions(workspace_path=norm_ws, limit=max(limit * 2, 50))
+        merged = self._find_merged_project(project_key or workspace_path)
+        norm_ws = normalize_workspace_path(workspace_path) if workspace_path else ""
+        if merged:
+            all_roots = list(merged.get("workspace_paths") or [])
+            if norm_ws and norm_ws not in all_roots:
+                all_roots.insert(0, norm_ws)
+            primary_ws = norm_ws or merged.get("workspace_path") or (all_roots[0] if all_roots else "")
+            resolved_pid = (project_id or "").strip() or str(merged.get("agy_project_id") or "")
+            codex_pid = str(merged.get("codex_project_id") or "")
+            proj_display_name = str(merged.get("display_name") or "")
+            proj_codex_name = str(merged.get("codex_name") or merged.get("agy_name") or proj_display_name)
+            proj_agy_name = str(merged.get("agy_name") or merged.get("codex_name") or proj_display_name)
+            repo_fp = str(merged.get("repo_fingerprint") or "")
+            pkey = str(merged.get("project_key") or "")
+        else:
+            if not norm_ws:
+                return {"ok": False, "error": "workspace_path or project_key is required"}
+            all_roots = [norm_ws]
+            primary_ws = norm_ws
+            resolved_pid = (project_id or "").strip()
+            codex_pid = ""
+            proj_display_name = norm_ws.rstrip("/").split("/")[-1]
+            proj_codex_name = proj_display_name
+            proj_agy_name = proj_display_name
+            repo_fp = detect_git_context(norm_ws).get("repo_fingerprint", "")
+            pkey = f"repo:{repo_fp}" if repo_fp else f"name:{proj_display_name.lower()}"
+
+        if not resolved_pid:
+            for r in all_roots:
+                resolved_pid = self.agy.resolve_project_id(r)
+                if resolved_pid:
+                    break
+
+        # Gather deduplicated Codex threads, Antigravity conversations, and SharedSessions across ALL merged roots
+        cx_map: Dict[str, Dict[str, Any]] = {}
+        ag_map: Dict[str, Dict[str, Any]] = {}
+        sh_map: Dict[str, Dict[str, Any]] = {}
+        for r in all_roots:
+            for t in self.codex.list_threads(workspace_path=r, limit=limit):
+                cx_map[t["native_id"]] = t
+            for c in self.agy.list_conversations(workspace_path=r, limit=limit):
+                ag_map[c["native_id"]] = c
+            for s in self.store.list_shared_sessions(workspace_path=r, limit=max(limit * 2, 50)):
+                sh_map[s["shared_id"]] = s
+        if repo_fp:
+            for s in self.store.list_shared_sessions(repo_fingerprint=repo_fp, limit=max(limit * 2, 50)):
+                sh_map[s["shared_id"]] = s
+
+        codex_threads = sorted(cx_map.values(), key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)[:limit]
+        agy_convs = sorted(ag_map.values(), key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)[:limit]
+        shared_list = list(sh_map.values())
         my_did = self.store.device["device_id"]
 
         unbound_agy = [c for c in agy_convs if not self.store.find_binding(APP_ANTIGRAVITY, c["native_id"])]
@@ -467,8 +819,15 @@ class SyncEngine:
             return {
                 "ok": True,
                 "dry_run": True,
-                "workspace_path": norm_ws,
+                "project_key": pkey,
+                "display_name": proj_display_name,
+                "codex_name": (merged or {}).get("codex_name", ""),
+                "agy_name": (merged or {}).get("agy_name", ""),
+                "names_differ": bool((merged or {}).get("names_differ")),
+                "workspace_path": primary_ws,
+                "workspace_paths": all_roots,
                 "resolved_project_id": resolved_pid,
+                "codex_project_id": codex_pid,
                 "direction": direction,
                 "existing_shared": [
                     {
@@ -497,16 +856,23 @@ class SyncEngine:
                 ],
             }
 
+        # Ensure a real Codex Project exists when syncing into Codex
+        if direction in ("both", "to_codex") and not codex_pid and primary_ws and self.config.codex_bin:
+            ensured = self.codex.ensure_project(proj_codex_name or proj_display_name, all_roots)
+            if ensured.get("ok") and ensured.get("project_id"):
+                codex_pid = str(ensured["project_id"])
+
         refreshed_shared: List[Dict[str, Any]] = []
         synced_to_codex: List[Dict[str, Any]] = []
         synced_to_antigravity: List[Dict[str, Any]] = []
         errors: List[Dict[str, Any]] = []
 
-        # 1. Refresh already-shared sessions in this workspace (fill missing peer side + mirror + re-badge icons!)
+        # 1. Refresh already-shared sessions in this project (fill missing peer side + mirror + re-badge!)
         for s in shared_list:
             sid = str(s["shared_id"])
             self.harvest_all_bindings(sid)
             s_fresh = self.store.get_shared_session(sid) or s
+            s_ws = normalize_workspace_path(s_fresh.get("workspace_path")) or primary_ws
             local_bindings = [
                 b for b in s_fresh.get("bindings", [])
                 if not b.get("device_id") or b["device_id"] == my_did
@@ -519,10 +885,11 @@ class SyncEngine:
             if not has_local_cx and direction in ("both", "to_codex"):
                 all_ev = self.store.list_events(shared_id=sid, limit=200)
                 created_cx = self.codex.create_thread_with_context(
-                    cwd=norm_ws,
+                    cwd=s_ws,
                     title=badged_title,
                     mirror_events=all_ev if self.config.mirror_codex_native else None,
                     shared_id=sid,
+                    project_id=codex_pid or None,
                 )
                 if created_cx.get("ok") and created_cx.get("thread_id"):
                     tid = str(created_cx["thread_id"])
@@ -542,7 +909,7 @@ class SyncEngine:
                     title=badged_title,
                     prompt_text="",
                     project_id=resolved_pid,
-                    workspace_path=norm_ws,
+                    workspace_path=s_ws,
                     tags=["codex-agy-bridge", f"shared:{sid[:8]}"],
                 )
                 if created_ag.get("ok") and created_ag.get("conversation_id"):
@@ -569,15 +936,16 @@ class SyncEngine:
                 }
             )
 
-        # 2. Mirror unbound Antigravity conversations -> Codex (native bubbles + 🟣 icon)
+        # 2. Mirror unbound Antigravity conversations -> Codex (native bubbles + [AGY] badge)
         if direction in ("both", "to_codex"):
             for c in unbound_agy:
                 cid = str(c["native_id"])
+                c_ws = normalize_workspace_path(c.get("workspace_path")) or primary_ws
                 base_title = strip_origin_title_prefix(str(c.get("title") or "")) or f"Chat {short_id(cid)}"
                 bound = self.bind_sessions(
                     agy_conversation_id=cid,
                     title=base_title,
-                    workspace_path=norm_ws,
+                    workspace_path=c_ws,
                 )
                 sid = str(bound["shared_id"])
                 all_ev = self.store.list_events(shared_id=sid, limit=200)
@@ -585,10 +953,11 @@ class SyncEngine:
                 badged_title = format_badged_session_title(base_title, contributing)
 
                 created_cx = self.codex.create_thread_with_context(
-                    cwd=norm_ws,
+                    cwd=c_ws,
                     title=badged_title,
                     mirror_events=all_ev if self.config.mirror_codex_native else None,
                     shared_id=sid,
+                    project_id=codex_pid or None,
                 )
                 if created_cx.get("ok") and created_cx.get("thread_id"):
                     tid = str(created_cx["thread_id"])
@@ -616,15 +985,16 @@ class SyncEngine:
                         {"agy_id": cid, "shared_id": sid, "step": "to_codex", "error": created_cx.get("error")}
                     )
 
-        # 3. Mirror unbound Codex threads -> Antigravity (zero-token idle conversation in same project + 🟢 icon)
+        # 3. Mirror unbound Codex threads -> Antigravity (zero-token idle conversation in same project + [Codex] badge)
         if direction in ("both", "to_antigravity"):
             for t in unbound_codex:
                 tid = str(t["native_id"])
+                t_ws = normalize_workspace_path(t.get("workspace_path")) or primary_ws
                 base_title = strip_origin_title_prefix(str(t.get("title") or "")) or f"Thread {short_id(tid)}"
                 bound = self.bind_sessions(
                     codex_thread_id=tid,
                     title=base_title,
-                    workspace_path=norm_ws,
+                    workspace_path=t_ws,
                 )
                 sid = str(bound["shared_id"])
                 all_ev = self.store.list_events(shared_id=sid, limit=200)
@@ -635,7 +1005,7 @@ class SyncEngine:
                     title=badged_title,
                     prompt_text="",
                     project_id=resolved_pid,
-                    workspace_path=norm_ws,
+                    workspace_path=t_ws,
                     tags=["codex-agy-bridge", f"shared:{sid[:8]}", "origin:codex"],
                 )
                 if created_ag.get("ok") and created_ag.get("conversation_id"):
@@ -667,11 +1037,34 @@ class SyncEngine:
                         {"codex_id": tid, "shared_id": sid, "step": "to_antigravity", "error": created_ag.get("error")}
                     )
 
+        # Persist merged shared project for cross-device sharing (MBP <-> Mac mini)
+        apps_after = set((merged or {}).get("contributing_apps") or [])
+        if codex_pid or synced_to_codex or codex_threads:
+            apps_after.add(APP_CODEX)
+        if resolved_pid or synced_to_antigravity or agy_convs:
+            apps_after.add(APP_ANTIGRAVITY)
+        saved_proj = self.store.upsert_shared_project(
+            {
+                "project_key": pkey,
+                "display_name": proj_display_name,
+                "codex_name": proj_codex_name,
+                "agy_name": proj_agy_name,
+                "codex_project_id": codex_pid,
+                "agy_project_id": resolved_pid,
+                "workspace_paths": all_roots,
+                "repo_fingerprint": repo_fp,
+                "contributing_apps": [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in apps_after],
+            }
+        )
+
         self._trigger_remote_sync(auto_mirror=False)
         return {
             "ok": len(errors) == 0 or bool(synced_to_codex or synced_to_antigravity or refreshed_shared),
-            "workspace_path": norm_ws,
+            "project": saved_proj,
+            "workspace_path": primary_ws,
+            "workspace_paths": all_roots,
             "resolved_project_id": resolved_pid,
+            "codex_project_id": codex_pid,
             "direction": direction,
             "refreshed_shared": refreshed_shared,
             "synced_to_codex": synced_to_codex,

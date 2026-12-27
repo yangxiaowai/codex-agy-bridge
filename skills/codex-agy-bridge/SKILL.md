@@ -49,17 +49,21 @@ or left sidebar.
 - Call `bridge_mirror_now` anytime to force an immediate native in-chat mirror
   pass across local bindings.
 
-### 3.5 Sync All Conversations Under One Project (Dynamic `🟢` / `🟣` / `🟢🟣` Icons)
-- Call `bridge_list_projects` to discover all workspaces across Codex and
-  Antigravity (with unbound counts and resolved Antigravity `project_id`).
-- Call `bridge_sync_project` with `workspace_path` (try `dry_run: true` first to
-  preview) to sync conversations belonging to the same project:
-  - Antigravity-only chats mirror into Codex with `🟣 <title>` and native bubbles.
-  - Codex-only chats create zero-token idle conversations in Antigravity's
-    matching project with `🟢 <title>`.
+### 3.5 Share & Sync Merged Projects (Crisp Codex / AGY Icons)
+- Call `bridge_list_projects` to discover merged shared projects across Codex
+  and Antigravity (automatically merged by same folder path, same Git repo, or
+  same project name — showing both app names if the same folder has different
+  names, or a single shared name when identical).
+- Call `bridge_sync_project` with `project_key` or `workspace_path` (try
+  `dry_run: true` first to preview) to share the project and sync conversations:
+  - Ensures the Codex project exists via `project/create` and mirrors
+    Antigravity-only chats with `[AGY] <title>` and native bubbles.
+  - Creates zero-token idle Antigravity conversations in the matching
+    `projectId` for Codex-only chats with `[Codex] <title>`.
   - Whenever **both** Codex and Antigravity contribute edits to a shared
-    session, titles on **both** apps automatically upgrade to dual-icon
-    `🟢🟣 <title>`.
+    session, titles on **both** apps automatically upgrade to
+    `[Codex·AGY] <title>` (and the Console UI renders paired Codex + AGY mini
+    SVG icons).
 
 ### 4. Seamless Handoff & Concurrent Lock Control
 - Call `bridge_handoff` with `target_app` (`"codex"` or `"antigravity"`) and

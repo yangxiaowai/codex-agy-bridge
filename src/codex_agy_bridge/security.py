@@ -15,10 +15,13 @@ BRIDGE_MIRROR_MSG_PREFIX = "msg-bridge-sync-"
 BRIDGE_MARKER_RE = re.compile(r"<!--\s*codex-agy-bridge:(?:sync|handoff|mirror)\b[^>]*-->")
 BRIDGE_MIRROR_PUSH_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*-->")
 
-ORIGIN_ICON_CODEX = "🟢"
-ORIGIN_ICON_AGY = "🟣"
-ORIGIN_ICON_BOTH = "🟢🟣"
-_TITLE_PREFIX_RE = re.compile(r"^(?:[\s🟢🟣⇄↔️•·]+)+")
+ORIGIN_ICON_CODEX = "[Codex]"
+ORIGIN_ICON_AGY = "[AGY]"
+ORIGIN_ICON_BOTH = "[Codex·AGY]"
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:(?:\[(?:Codex·AGY|AGY·Codex|Codex\+AGY|Codex|AGY|CX·AG|CX|AG)\])|[\s🟢🟣⇄↔️•·])+",
+    re.IGNORECASE,
+)
 
 _SECRET_PATTERNS = (
     (re.compile(r"\b(sk-[A-Za-z0-9_-]{20,})\b"), "[REDACTED_OPENAI_KEY]"),
@@ -212,7 +215,7 @@ def strip_origin_title_prefix(title: str) -> str:
 
 
 def origin_icon_for_apps(apps: Any) -> str:
-    """Return 🟢 (Codex only), 🟣 (Antigravity only), 🟢🟣 (both edited), or ⇄ (empty)."""
+    """Return sleek typographic app badge for plain-text native titles: [Codex], [AGY], or [Codex·AGY]."""
     present = {str(a) for a in (apps or []) if a}
     has_cx = APP_CODEX in present
     has_ag = APP_ANTIGRAVITY in present
@@ -226,19 +229,19 @@ def origin_icon_for_apps(apps: Any) -> str:
 
 
 def format_badged_session_title(title: str, contributing_apps: Any, max_len: int = 140) -> str:
-    """Format a session title prefixed with its active origin icon(s): 🟢, 🟣, or 🟢🟣."""
+    """Format a native sidebar title prefixed with its active app micro-badge: [Codex], [AGY], or [Codex·AGY]."""
     base = strip_origin_title_prefix(title) or "Shared Session"
     icon = origin_icon_for_apps(contributing_apps)
     full = f"{icon} {base}"
     return full[:max_len]
 
 
-def _app_dot_and_label(app_kind: str) -> Tuple[str, str]:
+def _app_tag_and_label(app_kind: str) -> Tuple[str, str]:
     if app_kind == APP_CODEX:
-        return "🟢", "Codex"
+        return "[Codex]", "Codex"
     if app_kind == APP_ANTIGRAVITY:
-        return "🟣", "Antigravity"
-    return "⚪", str(app_kind or "Peer")
+        return "[AGY]", "Antigravity"
+    return f"[{app_kind or 'Peer'}]", str(app_kind or "Peer")
 
 
 def group_events_into_mirror_turns(
@@ -324,7 +327,7 @@ def format_codex_mirror_turn(turn: Dict[str, Any]) -> Tuple[Optional[str], Optio
     No raw HTML comments are embedded in the bubble text; anti-echo relies on the
     deterministic `bridge-sync-` turn/item/message IDs stored in Codex rollout & history DB.
     """
-    dot, label = _app_dot_and_label(turn.get("origin_app", ""))
+    tag, label = _app_tag_and_label(turn.get("origin_app", ""))
     dev = (turn.get("origin_device_name") or "").strip()
     nid = short_id(str(turn.get("origin_native_id") or ""))
     model = (turn.get("model") or "").strip()
@@ -342,7 +345,7 @@ def format_codex_mirror_turn(turn: Dict[str, Any]) -> Tuple[Optional[str], Optio
         hdr_parts.append(f"#{nid}")
         if ts_str:
             hdr_parts.append(ts_str)
-        u_header = f"{dot} [{' · '.join(hdr_parts)}]"
+        u_header = f"[{' · '.join(hdr_parts)}]"
         u_bodies = [
             strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
             for e in u_events
@@ -358,7 +361,7 @@ def format_codex_mirror_turn(turn: Dict[str, Any]) -> Tuple[Optional[str], Optio
     a_events = turn.get("assistant_events") or []
     t_events = turn.get("tool_events") or []
     if a_events or t_events:
-        meta_parts = [f"**{dot} {label}**"]
+        meta_parts = [f"**`{label}`**"]
         if dev:
             meta_parts.append(f"`@{dev}`")
         if model:
@@ -393,7 +396,7 @@ def format_codex_mirror_turn(turn: Dict[str, Any]) -> Tuple[Optional[str], Optio
                     cmds_s += f" (+{len(tool_lines) - 5} more)"
                 act_bits.append(f"Tools: {cmds_s}")
             if act_bits:
-                sections.append("> 🛠️ " + " | ".join(act_bits))
+                sections.append("> Activity: " + " | ".join(act_bits))
 
         a_bodies = [
             strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
@@ -420,12 +423,12 @@ def build_agy_mirror_push_trigger(shared_id: str, events: List[Dict[str, Any]]) 
     seq_end = events[-1]["seq"] if events else 0
     origins = []
     for ev in events:
-        dot, lbl = _app_dot_and_label(str(ev.get("origin_app") or ""))
+        _, lbl = _app_tag_and_label(str(ev.get("origin_app") or ""))
         dev = (ev.get("origin_device_name") or "").strip()
-        tag = f"{dot} {lbl}@{dev}" if dev else f"{dot} {lbl}"
+        tag = f"[{lbl}@{dev}]" if dev else f"[{lbl}]"
         if tag not in origins:
             origins.append(tag)
-    origin_str = " / ".join(origins) or "Peer"
+    origin_str = " / ".join(origins) or "[Peer]"
     marker = f"{BRIDGE_MIRROR_PUSH_PREFIX} shared_id={shared_id} seq={seq_start}..{seq_end} -->"
     return (
         f"⇄ Synced {len(events)} message(s) from {origin_str} (`shared #{short_id(shared_id)}`)\n"
@@ -446,9 +449,9 @@ def build_agy_user_markdown(
     seq_end = events[-1]["seq"]
     origins = []
     for ev in events:
-        dot, app_lbl = _app_dot_and_label(str(ev.get("origin_app") or ""))
+        _, app_lbl = _app_tag_and_label(str(ev.get("origin_app") or ""))
         dev = (ev.get("origin_device_name") or "").strip()
-        tag = f"{dot} {app_lbl} (`@{dev}`)" if dev else f"{dot} {app_lbl}"
+        tag = f"`{app_lbl}` (`@{dev}`)" if dev else f"`{app_lbl}`"
         if tag not in origins:
             origins.append(tag)
     origin_label = " / ".join(origins)
@@ -464,8 +467,8 @@ def build_agy_user_markdown(
 
     for ev in reversed(events):
         role = str(ev.get("role") or "assistant")
-        dot, _ = _app_dot_and_label(str(ev.get("origin_app") or ""))
-        role_badge = "👤 发送" if role == "user" else ("🤖 回复" if role == "assistant" else "🛠️ 工具活动")
+        _, app_lbl = _app_tag_and_label(str(ev.get("origin_app") or ""))
+        role_badge = "发送" if role == "user" else ("回复" if role == "assistant" else "工具活动")
         origin_hdr = format_origin_header(ev)
         body = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or ""))).strip()
         changed = ev.get("changed_files") or []
@@ -474,12 +477,12 @@ def build_agy_user_markdown(
         if len(body) > max_single:
             body = body[:max_single] + f"\n\n*…已截断（`seq #{ev['seq']}` 完整原文可用 `bridge_read_timeline` 查看）*"
 
-        card_lines = [f"**{dot} {origin_hdr}** · `{role_badge}`"]
+        card_lines = [f"**`{app_lbl}`** · {origin_hdr} · `{role_badge}`"]
         if changed:
             files_s = ", ".join(f"`{p}`" for p in changed[:10])
             if len(changed) > 10:
                 files_s += f" (+{len(changed) - 10} more)"
-            card_lines.append(f"> 📁 *Touched:* {files_s}")
+            card_lines.append(f"> *Files:* {files_s}")
 
         if role == "user":
             quoted = "\n".join(f"> {ln}" if ln.strip() else ">" for ln in body.splitlines())

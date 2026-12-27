@@ -43,6 +43,9 @@
               <button type="button" class="tab active" data-tab="shared" role="tab" aria-selected="true">
                 Shared <span class="count" id="cnt-shared">0</span>
               </button>
+              <button type="button" class="tab" data-tab="projects" role="tab" aria-selected="false">
+                Projects <span class="count" id="cnt-projects">0</span>
+              </button>
               <button type="button" class="tab" data-tab="codex" role="tab" aria-selected="false">
                 Codex <span class="count" id="cnt-codex">0</span>
               </button>
@@ -144,22 +147,22 @@
 
     <!-- Native Modal Dialog: Sync All Conversations in One Project -->
     <dialog id="project-sync-dialog" closedby="any" aria-labelledby="project-sync-title">
-      <h1 id="project-sync-title" class="dialog-title">Sync Project Conversations</h1>
+      <h1 id="project-sync-title" class="dialog-title">Share &amp; Sync Project</h1>
       <p class="dialog-desc">
-        Mirror conversations under the same project between Codex and Antigravity. Titles are
-        automatically tagged with origin icons: 🟢 Codex, 🟣 Antigravity, or 🟢🟣 when both apps edit.
+        Merge and sync conversations across Codex and Antigravity for a shared project. Projects
+        with the same folder or name merge automatically; titles carry [Codex], [AGY], or [Codex·AGY].
       </p>
       <form id="project-sync-form" method="dialog" class="dialog-form">
         <label class="field">
-          <span>Project / Workspace</span>
+          <span>Shared Project</span>
           <select id="project-sync-ws" autofocus></select>
         </label>
         <label class="field">
           <span>Direction</span>
           <select id="project-sync-dir">
-            <option value="both">Both ways (🟢 Codex ⇄ 🟣 Antigravity)</option>
-            <option value="to_codex">Antigravity → Codex only (🟣 bubbles)</option>
-            <option value="to_antigravity">Codex → Antigravity only (🟢 zero-token)</option>
+            <option value="both">Both ways (Codex ⇄ Antigravity)</option>
+            <option value="to_codex">Antigravity → Codex only (native bubbles)</option>
+            <option value="to_antigravity">Codex → Antigravity only (zero-token)</option>
           </select>
         </label>
         <label class="field">
@@ -168,7 +171,7 @@
         </label>
         <div class="dialog-footer">
           <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
-          <button type="submit" value="confirm" class="btn btn-primary">Sync Project</button>
+          <button type="submit" value="confirm" class="btn btn-primary">Share &amp; Sync</button>
         </div>
       </form>
     </dialog>

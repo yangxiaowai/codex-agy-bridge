@@ -174,12 +174,12 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertEqual(len(asst_items), 1)
         u_txt = user_items[0]["payload"]["item"]["content"][0]["text"]
         a_txt = asst_items[0]["payload"]["item"]["content"][0]["text"]
-        self.assertIn("🟣 [Antigravity · @MacBook Pro", u_txt)
+        self.assertIn("[Antigravity · @MacBook Pro", u_txt)
         self.assertIn("ORION-99", u_txt)
         self.assertNotIn("<USER_REQUEST>", u_txt)
         self.assertNotIn("<ADDITIONAL_METADATA>", u_txt)
         self.assertNotIn("<!--", u_txt)  # Clean visible bubbles without HTML comments!
-        self.assertIn("**🟣 Antigravity**", a_txt)
+        self.assertIn("**`Antigravity`**", a_txt)
         self.assertIn("src/parser.py", a_txt)
         self.assertNotIn("<!--", a_txt)
 
@@ -263,8 +263,8 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertIn("<peer_session_sync", sys_msg["systemMessage"])
         self.assertIn("Ed25519", sys_msg["systemMessage"])
         umd = sys_msg["metadata"]["user_markdown"]
-        self.assertIn("🟢", umd)
-        self.assertIn("Codex", umd)
+        self.assertIn("`Codex`", umd)
+        self.assertNotIn("🟢", umd)
         self.assertIn("detailed multi-paragraph Codex solution", umd)  # Full content preserved (> 220 chars)!
 
         # 2. Simulate new Codex turn + zero-token live push via Sidecar
@@ -416,7 +416,7 @@ class TestNativeChatMirror(unittest.TestCase):
                 and r["payload"]["item"]["type"] == "UserMessage"
             ]
             self.assertEqual(len(user_bubbles), 1)
-            self.assertIn("🟣 [Antigravity · @MacBook Pro", user_bubbles[0])
+            self.assertIn("[Antigravity · @MacBook Pro", user_bubbles[0])
             self.assertIn("switch cache to LRU", user_bubbles[0])
         finally:
             daemon.stop()
@@ -474,9 +474,9 @@ class TestRealCodexNativeProjectionE2E(unittest.TestCase):
             self.assertEqual(len(turns), 1)
             self.assertTrue(turns[0][0].startswith(BRIDGE_MIRROR_TURN_PREFIX))
             self.assertEqual([i[0] for i in items], ["userMessage", "agentMessage"])
-            self.assertIn("🟣 [Antigravity · @MacBook Pro", items[0][1])
+            self.assertIn("[Antigravity · @MacBook Pro", items[0][1])
             self.assertIn("ZENITH-2026", items[0][1])
-            self.assertIn("**🟣 Antigravity**", items[1][1])
+            self.assertIn("**`Antigravity`**", items[1][1])
             self.assertIn("15s ping/pong heartbeat", items[1][1])
 
             # Verify anti-echo: reading Codex thread back yields ZERO echoed events!
