@@ -176,6 +176,8 @@ class TestNativeChatMirror(unittest.TestCase):
         a_txt = asst_items[0]["payload"]["item"]["content"][0]["text"]
         self.assertIn("🟣 [Antigravity · @MacBook Pro", u_txt)
         self.assertIn("ORION-99", u_txt)
+        self.assertNotIn("<USER_REQUEST>", u_txt)
+        self.assertNotIn("<ADDITIONAL_METADATA>", u_txt)
         self.assertNotIn("<!--", u_txt)  # Clean visible bubbles without HTML comments!
         self.assertIn("**🟣 Antigravity**", a_txt)
         self.assertIn("src/parser.py", a_txt)
@@ -200,7 +202,12 @@ class TestNativeChatMirror(unittest.TestCase):
             self.cfg.agy_home,
             cid,
             [
-                {"step_index": 0, "type": "USER_INPUT", "content": "Remember codeword ORION-99 and fix parser.py", "created_at": "2026-12-27T05:00:00Z"},
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\nRemember codeword ORION-99 and fix parser.py\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T13:00:00+08:00.\n</ADDITIONAL_METADATA>",
+                    "created_at": "2026-12-27T05:00:00Z",
+                },
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Done! Noted ORION-99 and fixed edge case in src/parser.py.", "created_at": "2026-12-27T05:00:05Z"},
                 {"step_index": 2, "type": "USER_INPUT", "content": "Now write tests for parser.py", "created_at": "2026-12-27T05:02:00Z"},
                 {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Added test_parser.py with 5 cases.", "created_at": "2026-12-27T05:02:10Z"},

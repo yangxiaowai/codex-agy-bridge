@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import urllib.error
@@ -17,6 +18,19 @@ from typing import Any, Dict, List, Optional
 from . import APP_ANTIGRAVITY
 from .config import BridgeConfig, normalize_workspace_path
 from .security import has_bridge_marker, redact_secrets, strip_nul_and_surrogates
+
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_ADDITIONAL_METADATA_RE = re.compile(r"\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>\s*", re.DOTALL)
+
+
+def _clean_agy_user_input(raw: str) -> str:
+    """Strip Antigravity's internal <USER_REQUEST>/<ADDITIONAL_METADATA> envelope from transcript text."""
+    text = raw.strip()
+    m = _USER_REQUEST_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    cleaned = _ADDITIONAL_METADATA_RE.sub("", text).strip()
+    return cleaned
 
 
 def _iso_to_ms(value: Optional[str]) -> int:
@@ -410,7 +424,7 @@ class AgyAdapter:
 
                     if stype == "USER_INPUT":
                         flush_tools()
-                        content = str(obj.get("content") or "").strip()
+                        content = _clean_agy_user_input(str(obj.get("content") or ""))
                         if not content or has_bridge_marker(content):
                             continue
                         events.append(

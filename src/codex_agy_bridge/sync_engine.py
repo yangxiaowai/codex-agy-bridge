@@ -819,6 +819,7 @@ class SyncEngine:
                 synced_seq=all_events[-1]["seq"] if all_events else 0,
             )
             self._trigger_remote_sync(auto_mirror=False)
+            display_title = title if title.startswith("⇄") else f"⇄ {title}"
             return {
                 "ok": True,
                 "status": "created_and_synced",
@@ -828,7 +829,7 @@ class SyncEngine:
                 "delta_stats": stats,
                 "mirror": created.get("mirror"),
                 "resume_command": f"codex resume {tid}",
-                "hint": f"Created Codex thread '⇄ {title}' (#{short_id(tid)}) on {self.store.device['device_name']} with native mirrored chat bubbles.",
+                "hint": f"Created Codex thread '{display_title}' (#{short_id(tid)}) on {self.store.device['device_name']} with native mirrored chat bubbles.",
             }
 
         combined_prompt = (
