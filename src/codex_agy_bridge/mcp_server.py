@@ -236,8 +236,8 @@ def _tool_specs() -> List[Dict[str, Any]]:
                     },
                     "push_agy": {
                         "type": "boolean",
-                        "default": False,
-                        "description": "Also trigger zero-token Sidecar live push into newly synced Antigravity chats.",
+                        "default": True,
+                        "description": "Immediately hydrate newly synced Antigravity chats via zero-token Sidecar live push (default true).",
                     },
                     "dry_run": {
                         "type": "boolean",
@@ -352,16 +352,17 @@ class BridgeMCPServer:
             return self._ok_result("\n".join(lines), data)
 
         if name == "bridge_sync_project":
-            payload = {
+            payload: Dict[str, Any] = {
                 "workspace_path": str(args.get("workspace_path") or ""),
                 "project_key": str(args.get("project_key") or ""),
                 "direction": str(args.get("direction") or "both"),
                 "limit": int(args.get("limit") or 20),
-                "push_agy": bool(args.get("push_agy", False)),
                 "dry_run": bool(args.get("dry_run", False)),
                 "project_id": str(args.get("project_id") or ""),
             }
-            data = self.daemon.request("POST", "/api/sync_project", body=payload, timeout=60.0)
+            if "push_agy" in args and args["push_agy"] is not None:
+                payload["push_agy"] = bool(args["push_agy"])
+            data = self.daemon.request("POST", "/api/sync_project", body=payload, timeout=90.0)
             if not data:
                 data = self.engine.sync_project(**payload)
             if not data.get("ok"):
@@ -411,12 +412,16 @@ class BridgeMCPServer:
 
         if name == "bridge_mirror_now":
             sid = args.get("shared_id")
-            force_agy = bool(args.get("force_agy_push", False))
+            body: Dict[str, Any] = {"shared_id": sid}
+            force_agy: Optional[bool] = None
+            if "force_agy_push" in args and args["force_agy_push"] is not None:
+                force_agy = bool(args["force_agy_push"])
+                body["force_agy_push"] = force_agy
             data = self.daemon.request(
                 "POST",
                 "/api/mirror",
-                body={"shared_id": sid, "force_agy_push": force_agy},
-                timeout=15.0,
+                body=body,
+                timeout=60.0,
             )
             if not data:
                 if sid:

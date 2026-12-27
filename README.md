@@ -222,7 +222,7 @@ flowchart TB
 # Seamless handoff & direct native in-chat mirroring
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex -p "Review the latest diff"
 ./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]
-./bin/codex-agy-bridge mirror --agy-live-push on   # optional instant zero-token push into idle Antigravity chat
+./bin/codex-agy-bridge mirror --agy-live-push on|off   # toggle instant zero-token multi-turn hydration into Antigravity (default ON)
 
 # Multi-device sync controls
 ./bin/codex-agy-bridge device show

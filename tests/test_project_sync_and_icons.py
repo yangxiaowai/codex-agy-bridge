@@ -298,9 +298,9 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(created_codex[0]["title"], "[AGY] Zotero 论文下载")
         self.assertEqual(created_codex[0]["project_id"], "cx-proj-alpha")
         self.assertEqual(len(created_codex[0]["mirror_events"]), 2)
-        # Verify Codex -> AGY got [Codex] badge, ZERO-token empty prompt, and exact projectId!
+        # Verify Codex -> AGY got [Codex] badge, clean Turn-1 prompt for atomic multi-turn hydration, and exact projectId!
         self.assertEqual(created_agy[0]["title"], "[Codex] 设计主图 Fig.1")
-        self.assertEqual(created_agy[0]["prompt_text"], "")
+        self.assertEqual(created_agy[0]["prompt_text"], "画一张论文主图")
         self.assertEqual(created_agy[0]["project_id"], "proj-alpha-uuid")
 
         # Verify idempotency: running sync_project again creates ZERO duplicates!
@@ -424,6 +424,134 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
                 self.assertFalse(off_res["enabled"])
             finally:
                 daemon.stop()
+
+    def test_chronological_oldest_first_sync_and_immediate_agy_hydration(self) -> None:
+        """Verify sync_project creates/hydrates oldest->newest and self-heals empty AGY chats."""
+        from codex_agy_bridge.agy_adapter import _iso_to_ms
+        from codex_agy_bridge.security import is_bridge_mirror_push
+
+        # Go zero-date '0001-01-01 00:00:00+00:00' MUST normalize to 0 (not negative epoch)
+        self.assertEqual(_iso_to_ms("0001-01-01 00:00:00+00:00"), 0)
+
+        # Seed 3 Codex threads with distinct historical timestamps (5d ago, 2d ago, 1h ago)
+        self.cfg.codex_home.mkdir(parents=True, exist_ok=True)
+        self.cfg.agy_home.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.cfg.codex_home / "state_5.sqlite"))
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                created_at_ms INTEGER, updated_at_ms INTEGER,
+                recency_at INTEGER NOT NULL DEFAULT 0, recency_at_ms INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'vscode', thread_source TEXT,
+                originator TEXT DEFAULT 'Codex Desktop', model_provider TEXT DEFAULT 'openai',
+                model TEXT DEFAULT 'gpt-6.2', cwd TEXT NOT NULL,
+                title TEXT NOT NULL, name TEXT, preview TEXT DEFAULT '',
+                first_user_message TEXT DEFAULT '', archived INTEGER DEFAULT 0,
+                history_mode TEXT DEFAULT 'full', tokens_used INTEGER DEFAULT 0
+            )
+            """
+        )
+        t_5d = 1797930000000
+        t_2d = 1798190000000
+        t_1h = 1798359000000
+        sessions_dir = self.cfg.codex_home / "sessions" / "2026" / "12" / "27"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        for tid, title, ts_ms in (
+            ("cx-t-newest", "Newest Codex Task", t_1h),
+            ("cx-t-oldest", "Oldest Codex Task", t_5d),
+            ("cx-t-middle", "Middle Codex Task", t_2d),
+        ):
+            rpath = sessions_dir / f"rollout-{tid}.jsonl"
+            iso = f"2026-12-24T10:00:00.000Z" if ts_ms == t_5d else ("2026-12-26T10:00:00.000Z" if ts_ms == t_2d else "2026-12-27T08:00:00.000Z")
+            rpath.write_text(
+                "\n".join([
+                    json.dumps({"timestamp": iso, "ordinal": 0, "type": "session_meta", "payload": {"id": tid, "cwd": str(self.proj_a)}}),
+                    json.dumps({"timestamp": iso, "ordinal": 1, "type": "response_item", "payload": {"type": "message", "id": f"m-{tid}-u", "role": "user", "content": [{"type": "input_text", "text": f"Prompt for {title}"}]}}),
+                    json.dumps({"timestamp": iso, "ordinal": 2, "type": "response_item", "payload": {"type": "message", "id": f"m-{tid}-a", "role": "assistant", "content": [{"type": "output_text", "text": f"Reply for {title}"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sec = ts_ms // 1000
+            conn.execute(
+                "INSERT INTO threads(id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms, recency_at, recency_at_ms, cwd, title, name, preview) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, str(rpath), sec, sec, ts_ms, ts_ms, sec, ts_ms, str(self.proj_a), title, title, title),
+            )
+        conn.commit()
+        conn.close()
+
+        # Seed 3 Antigravity conversations with distinct historical timestamps (4d ago, 1d ago, 30m ago)
+        aconn = sqlite3.connect(str(self.cfg.agy_home / "conversation_summaries.db"))
+        aconn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT DEFAULT '', preview TEXT DEFAULT '',
+                step_count INTEGER DEFAULT 2, last_modified_time TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL, status TEXT DEFAULT 'CASCADE_RUN_STATUS_IDLE',
+                source TEXT DEFAULT '', project_id TEXT DEFAULT '', agent_name TEXT DEFAULT '',
+                parent_conversation_id TEXT DEFAULT '', nesting_depth INTEGER DEFAULT 0,
+                killed INTEGER DEFAULT 0, last_user_input_time TEXT NOT NULL
+            )
+            """
+        )
+        ws_json = json.dumps([f"file://{self.proj_a.resolve()}"])
+        for cid, title, iso in (
+            ("ag-t-newest", "Newest AGY Task", "2026-12-27 08:30:00+00:00"),
+            ("ag-t-oldest", "Oldest AGY Task", "2026-12-23 10:00:00+00:00"),
+            ("ag-t-middle", "Middle AGY Task", "2026-12-26 10:00:00+00:00"),
+        ):
+            aconn.execute(
+                "INSERT INTO conversation_summaries(conversation_id, title, preview, step_count, last_modified_time, workspace_uris, project_id, last_user_input_time) VALUES (?,?,?,?,?,?,?,?)",
+                (cid, title, title, 2, iso, ws_json, "proj-chron-uuid", iso),
+            )
+            _write_agy_transcript(self.cfg.agy_home, cid, [(f"Q {title}", f"A {title}")])
+        aconn.commit()
+        aconn.close()
+
+        self.cfg.agentapi_bin = "/fake/agentapi"
+        created_cx_order: list[str] = []
+        created_ag_records: list[tuple[str, str]] = []
+
+        def fake_cx(**kw):
+            created_cx_order.append(kw["title"])
+            return {"ok": True, "thread_id": f"cx-m-{len(created_cx_order)}"}
+
+        def fake_ag(**kw):
+            created_ag_records.append((kw["title"], kw.get("prompt_text", "")))
+            return {"ok": True, "conversation_id": f"ag-m-{len(created_ag_records)}"}
+
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.agy, "is_conversation_running", return_value=False),
+            mock.patch.object(self.engine.agy, "get_live_conversation", return_value={"state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-27T09:30:00Z"}}),
+            mock.patch.object(self.engine.agy, "wait_until_hydrated", return_value={"ok": True, "update_time": "2026-12-27T09:30:01Z"}),
+            mock.patch.object(self.engine.codex, "ensure_project", return_value={"ok": True, "project_id": "cx-p-chron"}),
+            mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_cx),
+            mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_ag),
+            mock.patch.object(self.engine.codex, "set_thread_name", return_value={"ok": True}),
+            mock.patch.object(self.engine.agy, "update_conversation_title", return_value=True),
+        ):
+            res = self.engine.sync_project(str(self.proj_a))
+
+        self.assertTrue(res["ok"])
+        # Default agy_live_push is True: ALL 3 synced Codex chats MUST be created atomically oldest -> newest
+        # with clean Turn-1 user prompts (no ugly Synced banner or raw HTML comment)!
+        self.assertEqual(
+            [t for t, _ in created_ag_records],
+            ["[Codex] Oldest Codex Task", "[Codex] Middle Codex Task", "[Codex] Newest Codex Task"],
+        )
+        self.assertEqual(
+            [p for _, p in created_ag_records],
+            ["Prompt for Oldest Codex Task", "Prompt for Middle Codex Task", "Prompt for Newest Codex Task"],
+        )
+        self.assertTrue(all("<!--" not in p for _, p in created_ag_records))
+
+        # AGY -> Codex creation MUST also be oldest -> newest!
+        self.assertEqual(
+            created_cx_order,
+            ["[AGY] Oldest AGY Task", "[AGY] Middle AGY Task", "[AGY] Newest AGY Task"],
+        )
 
 
 if __name__ == "__main__":

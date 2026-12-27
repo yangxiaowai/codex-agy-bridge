@@ -22,7 +22,13 @@ from typing import Any, Dict, Optional
 from . import APP_ANTIGRAVITY
 from .config import BridgeConfig
 from .daemon import DaemonClient
-from .security import is_bridge_mirror_push, short_id
+from .security import (
+    build_agy_inject_steps,
+    extract_mirror_push_shared_id,
+    hash_user_text,
+    is_bridge_mirror_push,
+    short_id,
+)
 from .sync_engine import SyncEngine
 
 
@@ -43,6 +49,15 @@ def process_agy_hook(
         return engine or SyncEngine(cfg)
 
     if event == "SessionStart":
+        # Let PreInvocation handle zero-token mirror pushes atomically (multi-turn inject + terminate)
+        last_in = str(payload.get("lastUserInput") or "")
+        if is_bridge_mirror_push(last_in):
+            return {}
+        eng_ss = _get_engine()
+        if eng_ss.store.peek_pending_agy_push(conv_id):
+            return {}
+        if last_in and eng_ss.store.peek_pending_agy_push_by_hash(hash_user_text(last_in)):
+            return {}
         req_body = {"app_kind": APP_ANTIGRAVITY, "native_id": conv_id}
         res = daemon.request("POST", "/api/hooks/passive_sync", body=req_body, timeout=3.0)
         if res is None:
@@ -104,27 +119,62 @@ def process_agy_hook(
             return {}
 
         # Zero-token live mirror push short-circuit (Sidecar `agentapi send-message --as-user`):
-        # renders full peer conversation cards + persists model memory, then terminates BEFORE LLM call!
+        # renders peer turns in TRUE native multi-turn conversation format (User bubble <-> Assistant reply)
+        # + persists full model memory, then terminates BEFORE calling the LLM!
+        # CRITICAL INVARIANT: A mirror push MUST ALWAYS fail-closed with terminationBehavior="terminate"
+        # so the synthetic sync trigger is NEVER sent to the LLM even on DB contention or timeout.
         last_input = str(payload.get("lastUserInput") or "")
-        if is_bridge_mirror_push(last_input):
-            req_body = {"app_kind": APP_ANTIGRAVITY, "native_id": conv_id}
-            res = daemon.request("POST", "/api/hooks/passive_sync", body=req_body, timeout=3.0)
-            if res is None:
-                res = _get_engine().prepare_passive_sync(APP_ANTIGRAVITY, conv_id)
-            if not res.get("bound"):
-                return {}
-            model_ctx = str(res.get("model_context") or "")
-            user_md = str(res.get("user_markdown") or "")
+        eng_for_push = _get_engine()
+        pending_push = eng_for_push.store.consume_pending_agy_push(conv_id)
+        if not pending_push and last_input:
+            pending_push = eng_for_push.store.consume_pending_agy_push_by_hash(hash_user_text(last_input))
+        is_legacy_marker = is_bridge_mirror_push(last_input)
+        if pending_push or is_legacy_marker:
+            marker_sid = (
+                str((pending_push or {}).get("shared_id") or "")
+                or extract_mirror_push_shared_id(last_input)
+            )
+            skip_first_user = bool((pending_push or {}).get("skip_first_user", False)) or (
+                "skip_first_user=1" in last_input
+            )
             steps = []
-            if model_ctx:
-                steps.append(
-                    {
-                        "systemMessage": {
-                            "systemMessage": model_ctx,
-                            "metadata": {"user_markdown": user_md} if user_md else {},
-                        }
-                    }
+            try:
+                # Read already-harvested events directly from local SQLite WAL (<10ms; skips redundant
+                # 2.4GB Codex DB re-scan and avoids HTTP timeout under heavy Auto-Sync load).
+                res = eng_for_push.prepare_passive_sync(
+                    APP_ANTIGRAVITY,
+                    conv_id,
+                    fallback_shared_id=marker_sid,
+                    skip_harvest=True,
+                    skip_remote=True,
                 )
+                if res.get("bound"):
+                    model_ctx = str(res.get("model_context") or "")
+                    delta_events = res.get("delta_events") or []
+                    sid = str(res.get("shared_id") or marker_sid)
+                    if delta_events and model_ctx:
+                        steps, mirrored_u_texts = build_agy_inject_steps(
+                            shared_id=sid,
+                            events=delta_events,
+                            model_context=model_ctx,
+                            skip_first_user=skip_first_user,
+                        )
+                        hashes = [hash_user_text(t) for t in mirrored_u_texts]
+                        if last_input:
+                            hashes.append(hash_user_text(last_input))
+                        eng_for_push.store.record_agy_mirrored_user_hashes(conv_id, hashes)
+                    elif model_ctx:
+                        user_md = str(res.get("user_markdown") or "")
+                        steps.append(
+                            {
+                                "systemMessage": {
+                                    "systemMessage": model_ctx,
+                                    "metadata": {"user_markdown": user_md} if user_md else {},
+                                }
+                            }
+                        )
+            except Exception:
+                pass
             return {"injectSteps": steps, "terminationBehavior": "terminate"}
 
         req_body = {
@@ -203,8 +253,12 @@ def main() -> None:
     try:
         out = process_agy_hook(payload)
     except Exception:
-        # Fail-open cleanly if unexpected local error occurs
-        out = {}
+        # Mirror-push triggers MUST fail-closed so they never reach the LLM; normal turns fail-open.
+        last_in = str(payload.get("lastUserInput") or "")
+        if str(payload.get("hookEventName") or "") == "PreInvocation" and is_bridge_mirror_push(last_in):
+            out = {"injectSteps": [], "terminationBehavior": "terminate"}
+        else:
+            out = {}
 
     sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
     sys.stdout.flush()

@@ -14,11 +14,13 @@ from .config import BridgeConfig, detect_git_context, normalize_workspace_path
 from .locks import LeaseLockManager, LockResult
 from .remote_sync import RemoteSyncCoordinator
 from .security import (
+    build_agy_clean_turn1_trigger,
     build_agy_mirror_push_trigger,
     build_agy_user_markdown,
     build_codex_status_message,
     build_model_delta_payload,
     format_badged_session_title,
+    hash_user_text,
     origin_icon_for_apps,
     short_id,
     strip_origin_title_prefix,
@@ -199,10 +201,22 @@ class SyncEngine:
         )
 
         if not resolved_sid or not self.store.get_shared_session(resolved_sid):
+            c_cands = [
+                int(m.get("created_at_ms") or 0)
+                for m in (agy_meta, codex_meta)
+                if m and int(m.get("created_at_ms") or 0) > 0
+            ]
+            u_cands = [
+                int(m.get("updated_at_ms") or 0)
+                for m in (agy_meta, codex_meta)
+                if m and int(m.get("updated_at_ms") or 0) > 0
+            ]
             created = self.store.create_shared_session(
                 title=inferred_title,
                 workspace_path=inferred_ws,
                 shared_id=resolved_sid,
+                created_at_ms=min(c_cands) if c_cands else None,
+                updated_at_ms=max(u_cands) if u_cands else None,
             )
             resolved_sid = created["shared_id"]
 
@@ -261,8 +275,11 @@ class SyncEngine:
         if app_kind == APP_CODEX:
             events = self.codex.read_thread_events(native_id)
         elif app_kind == APP_ANTIGRAVITY:
+            skip_hashes = self.store.get_agy_mirrored_user_hashes(native_id)
             events = self.agy.read_conversation_events(
-                native_id, explicit_transcript_path=explicit_transcript_path
+                native_id,
+                explicit_transcript_path=explicit_transcript_path,
+                skip_user_hashes=skip_hashes,
             )
         else:
             return 0
@@ -293,7 +310,8 @@ class SyncEngine:
             if b["app_kind"] == APP_CODEX:
                 all_events.extend(self.codex.read_thread_events(b["native_id"]))
             elif b["app_kind"] == APP_ANTIGRAVITY:
-                all_events.extend(self.agy.read_conversation_events(b["native_id"]))
+                skip_hashes = self.store.get_agy_mirrored_user_hashes(b["native_id"])
+                all_events.extend(self.agy.read_conversation_events(b["native_id"], skip_user_hashes=skip_hashes))
         self._stamp_local_event_metadata(shared_id, all_events)
         all_events.sort(key=lambda e: (int(e.get("created_at_ms") or 0), str(e.get("dedup_key") or "")))
         inserted, _ = self.store.append_events(shared_id, all_events, advance_origin_binding=True)
@@ -302,6 +320,45 @@ class SyncEngine:
     # ------------------------------------------------------------------
     # Dynamic Origin Icon Badges (🟢 Codex / 🟣 Antigravity / 🟢🟣 Both)
     # ------------------------------------------------------------------
+
+    def _canonical_session_timestamps(self, shared_id: str) -> Tuple[int, int]:
+        """Return canonical (created_at_ms, updated_at_ms) across events and authentic source metadata."""
+        ev_c, ev_u = self.store.get_session_time_bounds(shared_id)
+        if ev_c > 0 and ev_u > 0:
+            # Verify whether events already exist (prefer event timestamps over synthetic bridge-creation time)
+            has_events = bool(self.store.list_events(shared_id=shared_id, limit=1))
+            if has_events:
+                return self.store.sync_session_timestamps(shared_id, ev_c, ev_u)
+
+        # Fallback to authentic local source metadata (skipping empty step_count==0 AGY placeholders)
+        my_did = self.store.device["device_id"]
+        c_cands: List[int] = [ev_c] if ev_c > 0 else []
+        u_cands: List[int] = [ev_u] if ev_u > 0 else []
+        for b in self.store.get_bindings_for_shared(shared_id):
+            if b.get("device_id") and b["device_id"] != my_did:
+                continue
+            if b["app_kind"] == APP_CODEX and b.get("originator") != "codex-agy-bridge":
+                cm = self.codex.get_thread_meta(b["native_id"])
+                if cm:
+                    if int(cm.get("created_at_ms") or 0) > 0:
+                        c_cands.append(int(cm["created_at_ms"]))
+                    if int(cm.get("updated_at_ms") or 0) > 0:
+                        u_cands.append(int(cm["updated_at_ms"]))
+            elif b["app_kind"] == APP_ANTIGRAVITY:
+                am = self.agy.get_conversation_meta(b["native_id"])
+                if am and int(am.get("step_count") or 0) > 0:
+                    if int(am.get("created_at_ms") or 0) > 0:
+                        c_cands.append(int(am["created_at_ms"]))
+                    if int(am.get("updated_at_ms") or 0) > 0:
+                        u_cands.append(int(am["updated_at_ms"]))
+        eff_c = min(c_cands) if c_cands else 0
+        eff_u = max(u_cands) if u_cands else eff_c
+        return self.store.sync_session_timestamps(shared_id, eff_c, eff_u)
+
+    def _is_agy_conversation_empty(self, conversation_id: str) -> bool:
+        """Return True when an Antigravity conversation exists in summaries DB with 0 steps."""
+        meta = self.agy.get_conversation_meta(conversation_id)
+        return bool(meta is not None and int(meta.get("step_count") or 0) == 0)
 
     def sync_session_title_badges(
         self,
@@ -358,6 +415,10 @@ class SyncEngine:
                     res = self.codex.set_thread_name(native_id, badged_title)
                     if res.get("ok"):
                         self.store.set_meta(cache_key, badged_title)
+                        # thread/name/set bumps updated_at; re-align canonical timestamps so sorting stays accurate
+                        s_c, s_u = self._canonical_session_timestamps(shared_id)
+                        if s_c > 0 or s_u > 0:
+                            self.codex.sync_thread_timestamps(native_id, created_at_ms=s_c, updated_at_ms=s_u)
                     updated.append({"app_kind": APP_CODEX, "native_id": native_id, "title": badged_title, **res})
 
         return {
@@ -743,15 +804,85 @@ class SyncEngine:
                 return p
         return None
 
+    def _create_agy_peer_conversation(
+        self,
+        shared_id: str,
+        title: str,
+        project_id: str,
+        workspace_path: str,
+        events: List[Dict[str, Any]],
+        tags: List[str],
+        hydrate: bool = True,
+    ) -> Dict[str, Any]:
+        """Create a peer Antigravity conversation and optionally hydrate it atomically in multi-turn chat format.
+
+        When `hydrate=True` and `events` is non-empty (and LS credentials are present):
+        registers a short-lived hash-keyed mirror push in `bridge.sqlite` and passes Turn 1's
+        EXACT clean user message as `CreateConversation.prompt`. `PreInvocation` intercepts it
+        silently (<15ms, 0 LLM tokens) and injects alternating User <-> Assistant bubbles,
+        so the conversation opens immediately in native multi-turn chat format with ZERO
+        visible sync markers and ZERO duplicate round-trips!
+        """
+        if hydrate and events and self.agy.has_ls_credentials:
+            trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, events)
+            thash = hash_user_text(trigger)
+            self.store.register_pending_agy_push_by_hash(
+                text_hash=thash,
+                shared_id=shared_id,
+                skip_first_user=skip_first_user,
+            )
+            created_ag = self.agy.create_conversation(
+                title=title,
+                prompt_text=trigger,
+                project_id=project_id,
+                workspace_path=workspace_path,
+                tags=tags,
+            )
+            if created_ag.get("ok") and created_ag.get("conversation_id"):
+                cid = str(created_ag["conversation_id"])
+                self.store.record_agy_mirrored_user_hashes(cid, [thash])
+                wres = self.agy.wait_until_hydrated(cid, timeout_sec=4.5)
+                self.store.bind_native_session(
+                    shared_id=shared_id,
+                    app_kind=APP_ANTIGRAVITY,
+                    native_id=cid,
+                    originator="Antigravity App",
+                    synced_seq=events[-1]["seq"],
+                )
+                self.store.set_meta(f"title_badge:{APP_ANTIGRAVITY}:{cid}", title)
+                return {**created_ag, "hydrated": bool(wres.get("ok")), "wait": wres}
+            self.store.consume_pending_agy_push_by_hash(thash)
+            return created_ag
+
+        created_ag = self.agy.create_conversation(
+            title=title,
+            prompt_text="",
+            project_id=project_id,
+            workspace_path=workspace_path,
+            tags=tags,
+        )
+        if created_ag.get("ok") and created_ag.get("conversation_id"):
+            cid = str(created_ag["conversation_id"])
+            self.store.bind_native_session(
+                shared_id=shared_id,
+                app_kind=APP_ANTIGRAVITY,
+                native_id=cid,
+                originator="Antigravity App",
+                synced_seq=0,
+            )
+            self.store.set_meta(f"title_badge:{APP_ANTIGRAVITY}:{cid}", title)
+        return {**created_ag, "hydrated": False}
+
     def sync_project(
         self,
         workspace_path: str = "",
         direction: str = "both",
         limit: int = 20,
-        push_agy: bool = False,
+        push_agy: Optional[bool] = None,
         dry_run: bool = False,
         project_id: str = "",
         project_key: str = "",
+        since_ms: int = 0,
     ) -> Dict[str, Any]:
         """Share and synchronize all conversations under a merged project across Codex & Antigravity.
 
@@ -814,11 +945,43 @@ class SyncEngine:
 
         codex_threads = sorted(cx_map.values(), key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)[:limit]
         agy_convs = sorted(ag_map.values(), key=lambda x: int(x.get("updated_at_ms") or 0), reverse=True)[:limit]
-        shared_list = list(sh_map.values())
+        # Sort ASC (oldest first -> newest last) when creating/hydrating peer chats so both
+        # Antigravity and Codex preserve authentic chronological sidebar ordering!
+        shared_list = sorted(
+            sh_map.values(),
+            key=lambda s: int(self._canonical_session_timestamps(str(s["shared_id"]))[1] or s.get("updated_at_ms") or 0),
+        )
         my_did = self.store.device["device_id"]
+        effective_push_agy = self.config.agy_live_push if push_agy is None else bool(push_agy)
 
-        unbound_agy = [c for c in agy_convs if not self.store.find_binding(APP_ANTIGRAVITY, c["native_id"])]
-        unbound_codex = [t for t in codex_threads if not self.store.find_binding(APP_CODEX, t["native_id"])]
+        unbound_agy = sorted(
+            [
+                c for c in agy_convs
+                if not self.store.find_binding(APP_ANTIGRAVITY, c["native_id"])
+                and (since_ms <= 0 or int(c.get("updated_at_ms") or 0) >= since_ms)
+            ],
+            key=lambda x: int(x.get("updated_at_ms") or x.get("created_at_ms") or 0),
+        )
+        unbound_codex = sorted(
+            [
+                t for t in codex_threads
+                if not self.store.find_binding(APP_CODEX, t["native_id"])
+                and (since_ms <= 0 or int(t.get("updated_at_ms") or 0) >= since_ms)
+            ],
+            key=lambda x: int(x.get("updated_at_ms") or x.get("created_at_ms") or 0),
+        )
+
+        # Title-based lookup of unbound native chats in this project to prevent duplicate creations
+        unbound_agy_by_title: Dict[str, Dict[str, Any]] = {}
+        for c in unbound_agy:
+            k = strip_origin_title_prefix(str(c.get("title") or "")).strip().lower()
+            if k and k not in unbound_agy_by_title:
+                unbound_agy_by_title[k] = c
+        unbound_codex_by_title: Dict[str, Dict[str, Any]] = {}
+        for t in unbound_codex:
+            k = strip_origin_title_prefix(str(t.get("title") or "")).strip().lower()
+            if k and k not in unbound_codex_by_title:
+                unbound_codex_by_title[k] = t
 
         if dry_run:
             return {
@@ -889,12 +1052,15 @@ class SyncEngine:
 
             if not has_local_cx and direction in ("both", "to_codex"):
                 all_ev = self.store.list_events(shared_id=sid, limit=200)
+                s_c, s_u = self._canonical_session_timestamps(sid)
                 created_cx = self.codex.create_thread_with_context(
                     cwd=s_ws,
                     title=badged_title,
                     mirror_events=all_ev if self.config.mirror_codex_native else None,
                     shared_id=sid,
                     project_id=codex_pid or None,
+                    session_created_ms=s_c,
+                    session_updated_ms=s_u,
                 )
                 if created_cx.get("ok") and created_cx.get("thread_id"):
                     tid = str(created_cx["thread_id"])
@@ -910,27 +1076,20 @@ class SyncEngine:
                     errors.append({"shared_id": sid, "step": "create_missing_codex", "error": created_cx["error"]})
 
             if not has_local_ag and direction in ("both", "to_antigravity"):
-                created_ag = self.agy.create_conversation(
+                all_ev = self.store.list_events(shared_id=sid, limit=500)
+                created_ag = self._create_agy_peer_conversation(
+                    shared_id=sid,
                     title=badged_title,
-                    prompt_text="",
                     project_id=resolved_pid,
                     workspace_path=s_ws,
+                    events=all_ev,
                     tags=["codex-agy-bridge", f"shared:{sid[:8]}"],
+                    hydrate=effective_push_agy,
                 )
-                if created_ag.get("ok") and created_ag.get("conversation_id"):
-                    cid = str(created_ag["conversation_id"])
-                    self.store.bind_native_session(
-                        shared_id=sid,
-                        app_kind=APP_ANTIGRAVITY,
-                        native_id=cid,
-                        originator="Antigravity App",
-                        synced_seq=0,
-                    )
-                    self.store.set_meta(f"title_badge:{APP_ANTIGRAVITY}:{cid}", badged_title)
-                elif created_ag.get("error"):
+                if not (created_ag.get("ok") and created_ag.get("conversation_id")) and created_ag.get("error"):
                     errors.append({"shared_id": sid, "step": "create_missing_agy", "error": created_ag["error"]})
 
-            mres = self.mirror_to_local_peers(sid, force_agy_push=push_agy)
+            mres = self.mirror_to_local_peers(sid, force_agy_push=effective_push_agy)
             tsync = self.sync_session_title_badges(sid)
             refreshed_shared.append(
                 {
@@ -941,19 +1100,37 @@ class SyncEngine:
                 }
             )
 
-        # 2. Mirror unbound Antigravity conversations -> Codex (native bubbles + [AGY] badge)
+        # 2. Mirror unbound Antigravity conversations -> Codex (oldest first -> newest last, deduped by title!)
         if direction in ("both", "to_codex"):
             for c in unbound_agy:
                 cid = str(c["native_id"])
+                if self.store.find_binding(APP_ANTIGRAVITY, cid):
+                    continue
                 c_ws = normalize_workspace_path(c.get("workspace_path")) or primary_ws
                 base_title = strip_origin_title_prefix(str(c.get("title") or "")) or f"Chat {short_id(cid)}"
+                tkey = base_title.strip().lower()
+                # If an unbound Codex thread with the exact same stripped title already exists in this project, pair instead of duplicating!
+                existing_cx = unbound_codex_by_title.get(tkey)
+                if existing_cx and not self.store.find_binding(APP_CODEX, existing_cx["native_id"]):
+                    self.bind_sessions(
+                        codex_thread_id=existing_cx["native_id"],
+                        agy_conversation_id=cid,
+                        title=base_title,
+                        workspace_path=c_ws,
+                    )
+                    continue
                 bound = self.bind_sessions(
                     agy_conversation_id=cid,
                     title=base_title,
                     workspace_path=c_ws,
                 )
                 sid = str(bound["shared_id"])
-                all_ev = self.store.list_events(shared_id=sid, limit=200)
+                all_ev = self.store.list_events(shared_id=sid, limit=500)
+                s_c, s_u = self._canonical_session_timestamps(sid)
+                if s_c <= 0:
+                    s_c = int(c.get("created_at_ms") or c.get("updated_at_ms") or 0)
+                if s_u <= 0:
+                    s_u = int(c.get("updated_at_ms") or s_c)
                 contributing = self.store.get_contributing_apps(sid) or [APP_ANTIGRAVITY]
                 badged_title = format_badged_session_title(base_title, contributing)
 
@@ -963,6 +1140,8 @@ class SyncEngine:
                     mirror_events=all_ev if self.config.mirror_codex_native else None,
                     shared_id=sid,
                     project_id=codex_pid or None,
+                    session_created_ms=s_c,
+                    session_updated_ms=s_u,
                 )
                 if created_cx.get("ok") and created_cx.get("thread_id"):
                     tid = str(created_cx["thread_id"])
@@ -983,6 +1162,7 @@ class SyncEngine:
                             "origin_badge": origin_icon_for_apps(contributing),
                             "title": badged_title,
                             "events": len(all_ev),
+                            "updated_at_ms": s_u,
                         }
                     )
                 else:
@@ -990,42 +1170,48 @@ class SyncEngine:
                         {"agy_id": cid, "shared_id": sid, "step": "to_codex", "error": created_cx.get("error")}
                     )
 
-        # 3. Mirror unbound Codex threads -> Antigravity (zero-token idle conversation in same project + [Codex] badge)
+        # 3. Mirror unbound Codex threads -> Antigravity (oldest first -> newest last, atomic multi-turn chat format!)
         if direction in ("both", "to_antigravity"):
             for t in unbound_codex:
                 tid = str(t["native_id"])
+                if self.store.find_binding(APP_CODEX, tid):
+                    continue
                 t_ws = normalize_workspace_path(t.get("workspace_path")) or primary_ws
                 base_title = strip_origin_title_prefix(str(t.get("title") or "")) or f"Thread {short_id(tid)}"
+                tkey = base_title.strip().lower()
+                # If an unbound Antigravity chat with the exact same stripped title already exists in this project, pair instead of duplicating!
+                existing_ag = unbound_agy_by_title.get(tkey)
+                if existing_ag and not self.store.find_binding(APP_ANTIGRAVITY, existing_ag["native_id"]):
+                    self.bind_sessions(
+                        codex_thread_id=tid,
+                        agy_conversation_id=existing_ag["native_id"],
+                        title=base_title,
+                        workspace_path=t_ws,
+                    )
+                    continue
                 bound = self.bind_sessions(
                     codex_thread_id=tid,
                     title=base_title,
                     workspace_path=t_ws,
                 )
                 sid = str(bound["shared_id"])
-                all_ev = self.store.list_events(shared_id=sid, limit=200)
+                all_ev = self.store.list_events(shared_id=sid, limit=500)
+                _, s_u = self._canonical_session_timestamps(sid)
                 contributing = self.store.get_contributing_apps(sid) or [APP_CODEX]
                 badged_title = format_badged_session_title(base_title, contributing)
 
-                created_ag = self.agy.create_conversation(
+                created_ag = self._create_agy_peer_conversation(
+                    shared_id=sid,
                     title=badged_title,
-                    prompt_text="",
                     project_id=resolved_pid,
                     workspace_path=t_ws,
+                    events=all_ev,
                     tags=["codex-agy-bridge", f"shared:{sid[:8]}", "origin:codex"],
+                    hydrate=effective_push_agy,
                 )
                 if created_ag.get("ok") and created_ag.get("conversation_id"):
                     cid = str(created_ag["conversation_id"])
-                    self.store.bind_native_session(
-                        shared_id=sid,
-                        app_kind=APP_ANTIGRAVITY,
-                        native_id=cid,
-                        originator="Antigravity App",
-                        synced_seq=0,
-                    )
-                    self.store.set_meta(f"title_badge:{APP_ANTIGRAVITY}:{cid}", badged_title)
                     self.sync_session_title_badges(sid, force=True)
-                    if push_agy or self.config.agy_live_push:
-                        self.mirror_to_local_peers(sid, exclude_origin=(APP_CODEX, tid), force_agy_push=push_agy)
                     synced_to_antigravity.append(
                         {
                             "shared_id": sid,
@@ -1035,6 +1221,8 @@ class SyncEngine:
                             "title": badged_title,
                             "events": len(all_ev),
                             "project_id": resolved_pid,
+                            "hydrated": bool(created_ag.get("hydrated")),
+                            "updated_at_ms": s_u,
                         }
                     )
                 else:
@@ -1132,7 +1320,7 @@ class SyncEngine:
         self,
         max_projects: Optional[int] = None,
         max_per_project: Optional[int] = None,
-        push_agy: bool = False,
+        push_agy: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Run one idempotent, zero-token auto-sync sweep across all active projects & sessions.
 
@@ -1192,12 +1380,19 @@ class SyncEngine:
                     continue
 
                 synced_project_budget += 1
+                effective_push = self.config.agy_live_push if push_agy is None else bool(push_agy)
+                # Background Auto-Sync keeps ALL already-shared sessions synced, and only creates
+                # new peer chats for recent conversations (default last 24h) so it never floods
+                # sidebars with months-old historical conversations. (Manual sync_project has since_ms=0.)
+                recent_hours = float(rcfg.auto_sync_recent_hours)
+                since_ms = int(now_ms() - recent_hours * 3600 * 1000) if recent_hours > 0 else 0
                 sres = self.sync_project(
                     project_key=p["project_key"],
                     workspace_path=p.get("workspace_path") or "",
                     direction="both",
                     limit=per_proj_cap,
-                    push_agy=push_agy or self.config.agy_live_push,
+                    push_agy=effective_push,
+                    since_ms=since_ms,
                 )
                 sm = sres.get("summary") or {}
                 to_cx = int(sm.get("to_codex") or 0)
@@ -1211,7 +1406,8 @@ class SyncEngine:
                 total_refreshed += ref
                 total_errors += errs
 
-            mirror_res = self.mirror_all_pending_local_peers(force_agy_push=push_agy)
+            effective_push = self.config.agy_live_push if push_agy is None else bool(push_agy)
+            mirror_res = self.mirror_all_pending_local_peers(force_agy_push=effective_push)
             for s in self.store.list_shared_sessions(limit=100):
                 self.sync_session_title_badges(s["shared_id"])
 
@@ -1246,19 +1442,18 @@ class SyncEngine:
         self,
         shared_id: str,
         exclude_origin: Optional[Tuple[str, str]] = None,
-        force_agy_push: bool = False,
+        force_agy_push: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Push unsynced peer events directly into local native conversations.
+        """Push unsynced peer events directly into local native conversations & align timestamps.
 
         - Codex bindings (default ON when idle): appends structured peer turns into
-          `rollout-*.jsonl` and refreshes `thread_history_1.sqlite` via `thread/resume`
-          so Antigravity & remote-Codex turns appear as real native chat bubbles with
-          origin badges AND full model memory (advancing `synced_seq` to prevent double
-          context injection on the next prompt).
-        - Antigravity bindings (opt-in `agy_live_push` or explicit `force_agy_push`):
-          sends a zero-token mirror trigger via Sidecar `agentapi send-message --as-user`
-          which `PreInvocation` intercepts to render full native chat cards + model memory
-          and terminates before calling the LLM.
+          `rollout-*.jsonl`, refreshes `thread_history_1.sqlite` via `thread/resume`, and aligns
+          `state_5.sqlite` sort timestamps (`created_at`/`updated_at`/`recency_at`) with canonical
+          activity timestamps so Codex Desktop sorts chronologically across all sort keys.
+        - Antigravity bindings (default ON via `agy_live_push`): sends a zero-token mirror trigger
+          via Sidecar `agentapi send-message --as-user` which `PreInvocation` intercepts to render
+          full native chat cards + model memory and terminates before calling the LLM, then waits
+          briefly for `RUN_STATE_IDLE` so sequential hydrations preserve exact chronological order.
         """
         bindings = self.store.get_bindings_for_shared(shared_id)
         if not bindings:
@@ -1266,6 +1461,8 @@ class SyncEngine:
 
         my_did = self.store.device["device_id"]
         results: List[Dict[str, Any]] = []
+        s_created_ms, s_updated_ms = self._canonical_session_timestamps(shared_id)
+        allow_agy_push = self.config.agy_live_push if force_agy_push is None else bool(force_agy_push)
 
         for b in bindings:
             app_kind = str(b["app_kind"])
@@ -1276,32 +1473,52 @@ class SyncEngine:
                 continue
 
             synced_seq = int(b.get("synced_seq") or 0)
+            # Self-heal empty Antigravity placeholder conversations whose synced_seq drifted ahead
+            if app_kind == APP_ANTIGRAVITY and synced_seq > 0 and self._is_agy_conversation_empty(native_id):
+                synced_seq = 0
             delta_events = self.store.list_events(
                 shared_id=shared_id,
                 after_seq=synced_seq,
                 exclude_origin=(app_kind, native_id),
-                limit=200,
+                limit=500,
             )
-            if not delta_events:
-                continue
 
             if app_kind == APP_CODEX and self.config.mirror_codex_native:
-                mres = self.codex.mirror_events_to_rollout(
-                    thread_id=native_id,
-                    shared_id=shared_id,
-                    events=delta_events,
-                    refresh_projection=True,
-                )
-                if mres.get("ok") and int(mres.get("mirrored_seq") or 0) > 0:
-                    # Native rollout now carries both visible bubbles & response_item model memory
-                    self.store.update_binding_cursors(
-                        APP_CODEX,
-                        native_id,
-                        synced_seq=int(mres["mirrored_seq"]),
+                if delta_events:
+                    mres = self.codex.mirror_events_to_rollout(
+                        thread_id=native_id,
+                        shared_id=shared_id,
+                        events=delta_events,
+                        refresh_projection=True,
+                        session_created_ms=s_created_ms,
+                        session_updated_ms=s_updated_ms,
+                        sync_timestamps=True,
                     )
-                results.append({"app_kind": APP_CODEX, "native_id": native_id, **mres})
+                    if mres.get("ok") and int(mres.get("mirrored_seq") or 0) > 0:
+                        self.store.update_binding_cursors(
+                            APP_CODEX,
+                            native_id,
+                            synced_seq=int(mres["mirrored_seq"]),
+                        )
+                    results.append({"app_kind": APP_CODEX, "native_id": native_id, **mres})
+                elif s_created_ms > 0 or s_updated_ms > 0:
+                    # Keep historical timestamps synchronized on existing bridge-created Codex threads
+                    ts_res = self.codex.sync_thread_timestamps(
+                        native_id,
+                        created_at_ms=s_created_ms,
+                        updated_at_ms=s_updated_ms,
+                    )
+                    if ts_res.get("updated"):
+                        results.append(
+                            {
+                                "app_kind": APP_CODEX,
+                                "native_id": native_id,
+                                "mode": "timestamp_align",
+                                **ts_res,
+                            }
+                        )
 
-            elif app_kind == APP_ANTIGRAVITY and (self.config.agy_live_push or force_agy_push):
+            elif app_kind == APP_ANTIGRAVITY and delta_events and allow_agy_push:
                 if not self.agy.has_ls_credentials or not self.config.agentapi_bin:
                     results.append(
                         {
@@ -1324,34 +1541,70 @@ class SyncEngine:
                         }
                     )
                     continue
-                trigger = build_agy_mirror_push_trigger(shared_id, delta_events)
+                prev_live = self.agy.get_live_conversation(native_id) or {}
+                prev_ut = str((prev_live.get("state") or {}).get("updateTime") or "")
+                trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, delta_events)
+                self.store.register_pending_agy_push(
+                    conversation_id=native_id,
+                    shared_id=shared_id,
+                    skip_first_user=skip_first_user,
+                    first_user_text=trigger,
+                )
+                self.store.record_agy_mirrored_user_hashes(native_id, [hash_user_text(trigger)])
                 send_res = self.agy.send_message_as_user(native_id, trigger)
+                wait_res: Dict[str, Any] = {}
+                if send_res.get("ok"):
+                    wait_res = self.agy.wait_until_hydrated(native_id, prev_update_time=prev_ut, timeout_sec=4.0)
+                else:
+                    self.store.consume_pending_agy_push(native_id)
                 results.append(
                     {
                         "app_kind": APP_ANTIGRAVITY,
                         "native_id": native_id,
                         "mode": "live_push",
                         "events": len(delta_events),
+                        "hydrated": wait_res,
                         **send_res,
                     }
                 )
 
         return {"ok": True, "shared_id": shared_id, "mirrored": results}
 
-    def mirror_all_pending_local_peers(self, force_agy_push: bool = False) -> Dict[str, Any]:
-        """Scan shared sessions with local bindings behind peer events and mirror them natively."""
+    def mirror_all_pending_local_peers(self, force_agy_push: Optional[bool] = None) -> Dict[str, Any]:
+        """Scan shared sessions needing local mirroring, empty-AGY hydration, or Codex timestamp sync (oldest first!)."""
         my_did = self.store.device["device_id"]
-        sessions = self.store.list_shared_sessions(limit=100)
-        per_session: List[Dict[str, Any]] = []
+        sessions = self.store.list_shared_sessions(limit=200)
+        # Reconcile canonical timestamps and sort ASC (oldest first -> newest last) so Antigravity
+        # hydration stamps updateTime in strict chronological order!
+        ordered: List[Tuple[int, Dict[str, Any]]] = []
         for s in sessions:
-            sid = s["shared_id"]
-            has_pending = any(
-                (not b.get("device_id") or b["device_id"] == my_did)
-                and self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"]) > 0
-                for b in s.get("bindings", [])
-            )
-            if has_pending:
-                per_session.append(self.mirror_to_local_peers(sid, force_agy_push=force_agy_push))
+            sid = str(s["shared_id"])
+            _, s_u = self._canonical_session_timestamps(sid)
+            ordered.append((int(s_u or s.get("updated_at_ms") or 0), s))
+        ordered.sort(key=lambda pair: pair[0])
+
+        per_session: List[Dict[str, Any]] = []
+        for s_u, s in ordered:
+            sid = str(s["shared_id"])
+            needs_work = False
+            for b in s.get("bindings", []):
+                if b.get("device_id") and b["device_id"] != my_did:
+                    continue
+                if self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"]) > 0:
+                    needs_work = True
+                    break
+                if b["app_kind"] == APP_ANTIGRAVITY and int(s.get("latest_seq") or 0) > 0 and self._is_agy_conversation_empty(b["native_id"]):
+                    needs_work = True
+                    break
+                if b["app_kind"] == APP_CODEX and s_u > 0 and self.config.mirror_codex_native:
+                    cm = self.codex.get_thread_meta(b["native_id"])
+                    if cm and abs(int(cm.get("updated_at_ms") or 0) - s_u) > 5000:
+                        needs_work = True
+                        break
+            if needs_work:
+                res = self.mirror_to_local_peers(sid, force_agy_push=force_agy_push)
+                if res.get("mirrored"):
+                    per_session.append(res)
         return {"ok": True, "sessions_checked": len(sessions), "results": per_session}
 
     def prepare_passive_sync(
@@ -1359,33 +1612,49 @@ class SyncEngine:
         app_kind: str,
         native_id: str,
         advance_cursor: bool = True,
+        fallback_shared_id: str = "",
+        skip_harvest: bool = False,
+        skip_remote: bool = False,
     ) -> Dict[str, Any]:
         """Compute unsynced peer delta without acquiring a turn write lock.
 
         Used by Antigravity `SessionStart` and zero-token `PreInvocation` mirror pushes.
         """
         binding = self.store.find_binding(app_kind, native_id)
+        if not binding and fallback_shared_id and self.store.get_shared_session(fallback_shared_id):
+            self.store.bind_native_session(
+                shared_id=fallback_shared_id,
+                app_kind=app_kind,
+                native_id=native_id,
+                originator="Antigravity App" if app_kind == APP_ANTIGRAVITY else "Codex",
+                synced_seq=0,
+            )
+            binding = self.store.find_binding(app_kind, native_id)
         if not binding:
             return {"bound": False, "shared_id": None, "delta_events": []}
 
         shared_id = str(binding["shared_id"])
-        self._trigger_remote_sync(auto_mirror=False)
+        if not skip_remote:
+            self._trigger_remote_sync(auto_mirror=False)
 
-        my_did = self.store.device["device_id"]
-        for peer in self.store.get_bindings_for_shared(shared_id):
-            if peer["app_kind"] == app_kind and peer["native_id"] == native_id:
-                continue
-            if peer.get("device_id") and peer["device_id"] != my_did:
-                continue
-            self.harvest_native(shared_id, peer["app_kind"], peer["native_id"])
+        if not skip_harvest:
+            my_did = self.store.device["device_id"]
+            for peer in self.store.get_bindings_for_shared(shared_id):
+                if peer["app_kind"] == app_kind and peer["native_id"] == native_id:
+                    continue
+                if peer.get("device_id") and peer["device_id"] != my_did:
+                    continue
+                self.harvest_native(shared_id, peer["app_kind"], peer["native_id"])
 
         binding = self.store.find_binding(app_kind, native_id) or binding
         synced_seq = int(binding.get("synced_seq") or 0)
+        if app_kind == APP_ANTIGRAVITY and synced_seq > 0 and self._is_agy_conversation_empty(native_id):
+            synced_seq = 0
         delta_events = self.store.list_events(
             shared_id=shared_id,
             after_seq=synced_seq,
             exclude_origin=(app_kind, native_id),
-            limit=200,
+            limit=500,
         )
 
         model_context = ""
@@ -1717,6 +1986,7 @@ class SyncEngine:
         badged_title = format_badged_session_title(base_title, contributing)
 
         if target_app == APP_CODEX:
+            s_c, s_u = self._canonical_session_timestamps(shared_id)
             if existing_local_target:
                 tid = existing_local_target["native_id"]
                 mirror_res: Optional[Dict[str, Any]] = None
@@ -1726,6 +1996,9 @@ class SyncEngine:
                         shared_id=shared_id,
                         events=all_events,
                         refresh_projection=True,
+                        session_created_ms=s_c,
+                        session_updated_ms=s_u,
+                        sync_timestamps=True,
                     )
                     if mirror_res.get("ok") and int(mirror_res.get("mirrored_seq") or 0) > 0:
                         self.store.update_binding_cursors(
@@ -1761,6 +2034,8 @@ class SyncEngine:
                 first_prompt=prompt,
                 mirror_events=all_events if self.config.mirror_codex_native else None,
                 shared_id=shared_id,
+                session_created_ms=s_c,
+                session_updated_ms=s_u,
             )
             if not created.get("ok"):
                 return {"ok": False, "shared_id": shared_id, "error": created.get("error")}
@@ -1807,6 +2082,8 @@ class SyncEngine:
                         "delta_stats": stats,
                         "hint": f"Dispatched prompt to Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']}.",
                     }
+            elif self.config.agy_live_push and (all_events or self._is_agy_conversation_empty(cid)):
+                self.mirror_to_local_peers(shared_id, force_agy_push=True)
             return {
                 "ok": True,
                 "status": "ready_in_existing",
@@ -1818,36 +2095,59 @@ class SyncEngine:
                 "hint": f"Open Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']} and send your next message.",
             }
 
-        # When prompt is empty, creates an idle zero-token Antigravity conversation in the matching project!
-        created_agy = self.agy.create_conversation(
-            title=badged_title,
-            prompt_text=combined_prompt,
-            workspace_path=ws,
-            tags=["codex-agy-bridge", f"shared:{shared_id[:8]}"],
-        )
-        if created_agy.get("ok") and created_agy.get("conversation_id"):
-            cid = str(created_agy["conversation_id"])
-            self.store.bind_native_session(
+        # Create an Antigravity conversation in the matching project (atomic multi-turn hydration when prompt is empty!)
+        if not combined_prompt:
+            created_agy = self._create_agy_peer_conversation(
                 shared_id=shared_id,
-                app_kind=APP_ANTIGRAVITY,
-                native_id=cid,
-                originator="Antigravity App",
-                synced_seq=(all_events[-1]["seq"] if (all_events and combined_prompt) else 0),
+                title=badged_title,
+                project_id="",
+                workspace_path=ws,
+                events=all_events,
+                tags=["codex-agy-bridge", f"shared:{shared_id[:8]}"],
+                hydrate=self.config.agy_live_push,
             )
-            self.store.set_meta(f"title_badge:{APP_ANTIGRAVITY}:{cid}", badged_title)
-            self.sync_session_title_badges(shared_id, force=True)
-            if not combined_prompt and self.config.agy_live_push:
-                self.mirror_to_local_peers(shared_id)
-            self._trigger_remote_sync(auto_mirror=False)
-            return {
-                "ok": True,
-                "status": "created_and_synced",
-                "shared_id": shared_id,
-                "target_app": APP_ANTIGRAVITY,
-                "target_native_id": cid,
-                "delta_stats": stats,
-                "hint": f"Created Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']}.",
-            }
+            if created_agy.get("ok") and created_agy.get("conversation_id"):
+                cid = str(created_agy["conversation_id"])
+                self.sync_session_title_badges(shared_id, force=True)
+                self._trigger_remote_sync(auto_mirror=False)
+                return {
+                    "ok": True,
+                    "status": "created_and_synced",
+                    "shared_id": shared_id,
+                    "target_app": APP_ANTIGRAVITY,
+                    "target_native_id": cid,
+                    "delta_stats": stats,
+                    "hydrated": bool(created_agy.get("hydrated")),
+                    "hint": f"Created Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']}.",
+                }
+        else:
+            created_agy = self.agy.create_conversation(
+                title=badged_title,
+                prompt_text=combined_prompt,
+                workspace_path=ws,
+                tags=["codex-agy-bridge", f"shared:{shared_id[:8]}"],
+            )
+            if created_agy.get("ok") and created_agy.get("conversation_id"):
+                cid = str(created_agy["conversation_id"])
+                self.store.bind_native_session(
+                    shared_id=shared_id,
+                    app_kind=APP_ANTIGRAVITY,
+                    native_id=cid,
+                    originator="Antigravity App",
+                    synced_seq=(all_events[-1]["seq"] if all_events else 0),
+                )
+                self.store.set_meta(f"title_badge:{APP_ANTIGRAVITY}:{cid}", badged_title)
+                self.sync_session_title_badges(shared_id, force=True)
+                self._trigger_remote_sync(auto_mirror=False)
+                return {
+                    "ok": True,
+                    "status": "created_and_synced",
+                    "shared_id": shared_id,
+                    "target_app": APP_ANTIGRAVITY,
+                    "target_native_id": cid,
+                    "delta_stats": stats,
+                    "hint": f"Created Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']}.",
+                }
 
         return {
             "ok": True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,6 +15,7 @@ BRIDGE_MIRROR_TURN_PREFIX = "bridge-sync-"
 BRIDGE_MIRROR_MSG_PREFIX = "msg-bridge-sync-"
 BRIDGE_MARKER_RE = re.compile(r"<!--\s*codex-agy-bridge:(?:sync|handoff|mirror)\b[^>]*-->")
 BRIDGE_MIRROR_PUSH_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*-->")
+BRIDGE_MIRROR_SID_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*\bshared_id=([A-Za-z0-9_-]+)")
 
 ORIGIN_ICON_CODEX = "[Codex]"
 ORIGIN_ICON_AGY = "[AGY]"
@@ -54,6 +56,13 @@ def is_bridge_mirror_push(text: Optional[str]) -> bool:
     return bool(BRIDGE_MIRROR_PUSH_RE.search(text))
 
 
+def extract_mirror_push_shared_id(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    m = BRIDGE_MIRROR_SID_RE.search(text)
+    return m.group(1).strip() if m else ""
+
+
 def is_bridge_mirror_id(value: Optional[str]) -> bool:
     if not value:
         return False
@@ -90,9 +99,32 @@ def app_badge(app_kind: str, client_name: Optional[str] = None) -> str:
 
 
 def format_timestamp(ts_ms: int) -> str:
+    if not ts_ms or ts_ms <= 0:
+        return ""
     try:
         dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0)
+        if dt.year <= 1970:
+            return ""
         return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+def format_time_range(events: List[Dict[str, Any]]) -> str:
+    """Format compact original time span (YYYY-MM-DD HH:MM ~ HH:MM) across events."""
+    ts_list = [int(e.get("created_at_ms") or 0) for e in events if int(e.get("created_at_ms") or 0) > 0]
+    if not ts_list:
+        return ""
+    try:
+        d_start = datetime.datetime.fromtimestamp(min(ts_list) / 1000.0)
+        d_end = datetime.datetime.fromtimestamp(max(ts_list) / 1000.0)
+        if d_start.year <= 1970:
+            return ""
+        s_str = d_start.strftime("%Y-%m-%d %H:%M")
+        if d_start.date() == d_end.date():
+            e_str = d_end.strftime("%H:%M")
+            return s_str if s_str.endswith(e_str) else f"{s_str} ~ {e_str}"
+        return f"{s_str} ~ {d_end.strftime('%Y-%m-%d %H:%M')}"
     except (OSError, ValueError, OverflowError):
         return ""
 
@@ -413,6 +445,200 @@ def format_codex_mirror_turn(turn: Dict[str, Any]) -> Tuple[Optional[str], Optio
     return user_text, asst_text
 
 
+def hash_user_text(text: str) -> str:
+    """Stable SHA-256 fingerprint of normalized user message text for invisible anti-echo."""
+    norm = " ".join(strip_nul_and_surrogates(text or "").split()).strip()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24] if norm else ""
+
+
+def build_agy_clean_turn1_trigger(shared_id: str, events: List[Dict[str, Any]]) -> Tuple[str, bool]:
+    """Return (clean_first_user_text, skip_first_user_in_inject_steps) for multi-turn AGY hydration.
+
+    When the first peer turn has a real user message, we send that EXACT clean user message
+    as step 0 (no ugly 'Synced N messages' wrapper and no raw HTML comments!), while registering
+    `pending_agy_push` in bridge.sqlite so PreInvocation intercepts it silently at zero tokens
+    and injects the alternating assistant replies + subsequent user/assistant turns.
+    """
+    turns = group_events_into_mirror_turns(shared_id, events)
+    if turns:
+        first = turns[0]
+        u_bodies = [
+            strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
+            for e in (first.get("user_events") or [])
+        ]
+        u_text = "\n\n".join(b for b in u_bodies if b)
+        if u_text:
+            if len(u_text) > 6000:
+                u_text = u_text[:6000] + "\n..."
+            return u_text, True
+    # Fallback when synced delta contains only assistant/tool replies with no user message
+    _, lbl = _app_tag_and_label(str((events[0] if events else {}).get("origin_app") or ""))
+    ts = format_time_range(events)
+    suffix = f" ({ts})" if ts else ""
+    return f"[{lbl} 同步记录{suffix}]", False
+
+
+def _format_agy_turn_assistant_md(turn: Dict[str, Any], omit_note: str = "") -> str:
+    """Format a single peer turn's assistant response (+ optional tool/file summary) as clean chat reply."""
+    _, label = _app_tag_and_label(str(turn.get("origin_app") or ""))
+    dev = (turn.get("origin_device_name") or "").strip()
+    model = (turn.get("model") or "").strip()
+    ts_str = format_timestamp(int(turn.get("completed_at_ms") or turn.get("started_at_ms") or 0))
+    git_branch = (turn.get("git_branch") or "").strip()
+    git_sha = (turn.get("git_sha") or "").strip()
+
+    meta_parts = [f"**`{label}`**"]
+    if dev:
+        meta_parts.append(f"`@{dev}`")
+    if model:
+        meta_parts.append(f"`{model}`")
+    if git_branch or git_sha:
+        g = f"{git_branch}@{git_sha}" if (git_branch and git_sha) else (git_branch or git_sha)
+        meta_parts.append(f"`git:{g}`")
+    if ts_str:
+        meta_parts.append(f"`{ts_str}`")
+    header = " · ".join(meta_parts)
+
+    sections: List[str] = []
+    if omit_note:
+        sections.append(omit_note)
+    sections.append(header)
+
+    t_events = turn.get("tool_events") or []
+    if t_events:
+        touched: List[str] = []
+        tool_lines: List[str] = []
+        for te in t_events:
+            for p in te.get("changed_files") or []:
+                if str(p) not in touched:
+                    touched.append(str(p))
+            for ln in strip_nul_and_surrogates(redact_secrets(str(te.get("content_md") or ""))).splitlines():
+                ln = ln.strip()
+                if ln:
+                    tool_lines.append(ln)
+        act_bits: List[str] = []
+        if touched:
+            files_s = ", ".join(f"`{p}`" for p in touched[:8])
+            if len(touched) > 8:
+                files_s += f" (+{len(touched) - 8} more)"
+            act_bits.append(f"Files: {files_s}")
+        if tool_lines:
+            cmds_s = " · ".join(f"`{c[:90]}`" for c in tool_lines[:5])
+            if len(tool_lines) > 5:
+                cmds_s += f" (+{len(tool_lines) - 5} more)"
+            act_bits.append(f"Tools: {cmds_s}")
+        if act_bits:
+            sections.append("> " + " | ".join(act_bits))
+
+    a_bodies = [
+        strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
+        for e in (turn.get("assistant_events") or [])
+    ]
+    a_body = "\n\n".join(b for b in a_bodies if b)
+    if a_body:
+        if len(a_body) > 12000:
+            a_body = a_body[:12000] + "\n\n*…已截断（完整内容可用 `bridge_read_timeline` 查看）*"
+        sections.append(a_body)
+    elif len(sections) == (2 if omit_note else 1):
+        return ""
+
+    return "\n\n".join(sections)
+
+
+def build_agy_inject_steps(
+    shared_id: str,
+    events: List[Dict[str, Any]],
+    model_context: str,
+    skip_first_user: bool = False,
+    max_turns: int = 30,
+    char_budget: int = 64000,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Build native alternating multi-turn Antigravity injectSteps (User bubble <-> Assistant reply).
+
+    Returns (inject_steps, mirrored_user_texts):
+    - Each user turn becomes a real Antigravity `{"userMessage": "..."}` chat bubble
+      (except Turn 1 when `skip_first_user=True`, since step 0 already IS Turn 1's clean user message!).
+    - Each assistant reply becomes an inline `{"systemMessage": {"systemMessage": ..., "metadata": {"user_markdown": ...}}}`.
+    - Full `<peer_session_sync>` model memory is attached ONCE to the first `systemMessage` step;
+      subsequent turns set `"systemMessage": ""` so the model pays zero duplicate context tokens.
+    """
+    if not events:
+        return [], []
+
+    turns = group_events_into_mirror_turns(shared_id, events)
+    if not turns:
+        return [], []
+
+    # Respect budget & turn cap by keeping the newest turns, while keeping Turn 1 if skip_first_user
+    omitted_turns = 0
+    if len(turns) > max_turns:
+        if skip_first_user:
+            omitted_turns = len(turns) - max_turns
+            turns = [turns[0]] + turns[-(max_turns - 1):]
+        else:
+            omitted_turns = len(turns) - max_turns
+            turns = turns[-max_turns:]
+
+    # Build rendered pairs and trim oldest middle turns if total markdown exceeds char_budget
+    rendered_pairs: List[Tuple[str, str]] = []
+    for idx, turn in enumerate(turns):
+        u_bodies = [
+            strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
+            for e in (turn.get("user_events") or [])
+        ]
+        u_text = "\n\n".join(b for b in u_bodies if b)
+        if len(u_text) > 6000:
+            u_text = u_text[:6000] + "\n..."
+        omit_note = (
+            f"*…已省略更早的 {omitted_turns} 轮对话，可在右侧 Session Bridge 或 `bridge_read_timeline` 查看完整历史*"
+            if (omitted_turns > 0 and idx == (1 if skip_first_user else 0))
+            else ""
+        )
+        a_md = _format_agy_turn_assistant_md(turn, omit_note=omit_note)
+        rendered_pairs.append((u_text, a_md))
+
+    # Enforce total UI char budget cleanly
+    total_chars = sum(len(u) + len(a) for u, a in rendered_pairs)
+    while total_chars > char_budget and len(rendered_pairs) > 2:
+        drop_idx = 1 if skip_first_user else 0
+        u_drop, a_drop = rendered_pairs.pop(drop_idx)
+        total_chars -= len(u_drop) + len(a_drop)
+        omitted_turns += 1
+
+    steps: List[Dict[str, Any]] = []
+    mirrored_user_texts: List[str] = []
+    model_attached = False
+
+    for idx, (u_text, a_md) in enumerate(rendered_pairs):
+        if u_text:
+            mirrored_user_texts.append(u_text)
+            if not (idx == 0 and skip_first_user):
+                steps.append({"userMessage": u_text})
+        if a_md:
+            sys_txt = model_context if not model_attached else ""
+            model_attached = True
+            steps.append(
+                {
+                    "systemMessage": {
+                        "systemMessage": sys_txt,
+                        "metadata": {"user_markdown": a_md},
+                    }
+                }
+            )
+
+    if not model_attached and model_context:
+        steps.append(
+            {
+                "systemMessage": {
+                    "systemMessage": model_context,
+                    "metadata": {"user_markdown": "*（已同步对端会话上下文，可直接继续对话）*"},
+                }
+            }
+        )
+
+    return steps, mirrored_user_texts
+
+
 def build_agy_mirror_push_trigger(shared_id: str, events: List[Dict[str, Any]]) -> str:
     """Build a compact zero-token live-push trigger sent via Sidecar `agentapi send-message --as-user`.
 
@@ -425,13 +651,15 @@ def build_agy_mirror_push_trigger(shared_id: str, events: List[Dict[str, Any]]) 
     for ev in events:
         _, lbl = _app_tag_and_label(str(ev.get("origin_app") or ""))
         dev = (ev.get("origin_device_name") or "").strip()
-        tag = f"[{lbl}@{dev}]" if dev else f"[{lbl}]"
+        tag = f"{lbl} (@{dev})" if dev else lbl
         if tag not in origins:
             origins.append(tag)
-    origin_str = " / ".join(origins) or "[Peer]"
+    origin_str = " / ".join(origins) or "Peer"
+    time_span = format_time_range(events)
+    time_part = f" · 原会话时间 {time_span}" if time_span else ""
     marker = f"{BRIDGE_MIRROR_PUSH_PREFIX} shared_id={shared_id} seq={seq_start}..{seq_end} -->"
     return (
-        f"⇄ Synced {len(events)} message(s) from {origin_str} (`shared #{short_id(shared_id)}`)\n"
+        f"⇄ 同步自 {origin_str}{time_part} · 共 {len(events)} 条记录 (`#{short_id(shared_id)}`)\n"
         f"{marker}"
     )
 
@@ -439,7 +667,7 @@ def build_agy_mirror_push_trigger(shared_id: str, events: List[Dict[str, Any]]) 
 def build_agy_user_markdown(
     shared_id: str,
     events: List[Dict[str, Any]],
-    char_budget: int = 24000,
+    char_budget: int = 48000,
 ) -> str:
     """Build rich, full-content inline Markdown cards rendered directly in Antigravity's native chat canvas."""
     if not events:
@@ -455,25 +683,27 @@ def build_agy_user_markdown(
         if tag not in origins:
             origins.append(tag)
     origin_label = " / ".join(origins)
+    time_span = format_time_range(events)
+    time_badge = f" · 原会话时间 `{time_span}`" if time_span else ""
 
     header = (
         f"---\n"
-        f"### ⇄ 会话同步 · 来自 {origin_label} · 共享会话 `{short_id(shared_id)}` (`seq #{seq_start}..#{seq_end}`, 共 {len(events)} 条)\n"
+        f"### ⇄ 会话同步 · 来自 {origin_label}{time_badge} · 共享会话 `{short_id(shared_id)}` (`seq #{seq_start}..#{seq_end}`, 共 {len(events)} 条)\n"
     )
     footer = "\n---"
 
-    available = max(4000, char_budget - len(header) - len(footer))
+    available = max(6000, char_budget - len(header) - len(footer))
     blocks: List[str] = []
 
     for ev in reversed(events):
         role = str(ev.get("role") or "assistant")
         _, app_lbl = _app_tag_and_label(str(ev.get("origin_app") or ""))
-        role_badge = "发送" if role == "user" else ("回复" if role == "assistant" else "工具活动")
+        role_badge = "用户发送" if role == "user" else ("助手回复" if role == "assistant" else "工具活动")
         origin_hdr = format_origin_header(ev)
         body = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or ""))).strip()
         changed = ev.get("changed_files") or []
 
-        max_single = 2000 if role == "tool_summary" else 6000
+        max_single = 2500 if role == "tool_summary" else 10000
         if len(body) > max_single:
             body = body[:max_single] + f"\n\n*…已截断（`seq #{ev['seq']}` 完整原文可用 `bridge_read_timeline` 查看）*"
 

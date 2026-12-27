@@ -152,7 +152,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sp.add_argument("target", nargs="?", default=None, help="Project folder path, name, or project_key (defaults to cwd)")
     p_sp.add_argument("--direction", choices=["both", "to_codex", "to_antigravity"], default="both")
     p_sp.add_argument("--limit", type=int, default=20, help="Max recent conversations per app (default 20)")
-    p_sp.add_argument("--push-agy", action="store_true", help="Also push zero-token live cards into idle Antigravity chats")
+    p_sp.add_argument("--push-agy", dest="push_agy", action="store_true", default=None, help="Hydrate newly synced Antigravity chats via zero-token live push (default ON)")
+    p_sp.add_argument("--no-push-agy", dest="push_agy", action="store_false", help="Skip immediate Sidecar hydration for newly synced Antigravity chats")
     p_sp.add_argument("--project-id", default="", help="Optional explicit Antigravity projectId")
     p_sp.add_argument("--dry-run", action="store_true", help="Preview conversations to sync without mutating anything")
     p_sp.add_argument("--json", action="store_true")
@@ -490,16 +491,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "sync-project":
         raw_target = args.target or os.getcwd()
         is_path = os.path.sep in raw_target or raw_target.startswith(("~", "."))
-        req_body = {
+        req_body: dict = {
             "workspace_path": raw_target if is_path else "",
             "project_key": "" if is_path else raw_target,
             "direction": args.direction,
             "limit": args.limit,
-            "push_agy": args.push_agy,
             "dry_run": args.dry_run,
             "project_id": args.project_id,
         }
-        daemon_res = DaemonClient(config).request("POST", "/api/sync_project", body=req_body, timeout=60.0)
+        if args.push_agy is not None:
+            req_body["push_agy"] = args.push_agy
+        daemon_res = DaemonClient(config).request("POST", "/api/sync_project", body=req_body, timeout=90.0)
         res = daemon_res or engine.sync_project(**req_body)
         if args.json or args.dry_run:
             _print_json(res)
@@ -570,18 +572,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 0
 
+        mirror_body: dict = {"shared_id": args.shared_id}
+        force_agy: Optional[bool] = True if args.push_agy else None
+        if force_agy is not None:
+            mirror_body["force_agy_push"] = force_agy
         daemon_res = DaemonClient(config).request(
             "POST",
             "/api/mirror",
-            body={"shared_id": args.shared_id, "force_agy_push": args.push_agy},
-            timeout=15.0,
+            body=mirror_body,
+            timeout=60.0,
         )
         if daemon_res:
             res = daemon_res
         elif args.shared_id:
-            res = engine.mirror_to_local_peers(args.shared_id, force_agy_push=args.push_agy)
+            res = engine.mirror_to_local_peers(args.shared_id, force_agy_push=force_agy)
         else:
-            res = engine.mirror_all_pending_local_peers(force_agy_push=args.push_agy)
+            res = engine.mirror_all_pending_local_peers(force_agy_push=force_agy)
         _print_json(res)
         return 0 if res.get("ok") else 1
 

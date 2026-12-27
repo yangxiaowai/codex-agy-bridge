@@ -149,11 +149,12 @@ class RemoteSyncConfig:
     sync_interval_sec: float = 5.0
     offline_lock_policy: str = "local_fallback"  # "local_fallback" | "fail_closed"
     mirror_codex_native: bool = True
-    agy_live_push: bool = False
+    agy_live_push: bool = True
     auto_sync: bool = False
     auto_sync_interval_sec: float = 20.0
     auto_sync_max_projects: int = 12
     auto_sync_max_per_project: int = 15
+    auto_sync_recent_hours: float = 24.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -172,6 +173,7 @@ class RemoteSyncConfig:
             "auto_sync_interval_sec": self.auto_sync_interval_sec,
             "auto_sync_max_projects": self.auto_sync_max_projects,
             "auto_sync_max_per_project": self.auto_sync_max_per_project,
+            "auto_sync_recent_hours": self.auto_sync_recent_hours,
         }
 
     @classmethod
@@ -187,11 +189,12 @@ class RemoteSyncConfig:
             sync_interval_sec=float(data.get("sync_interval_sec") or 5.0),
             offline_lock_policy=str(data.get("offline_lock_policy") or "local_fallback"),
             mirror_codex_native=bool(data.get("mirror_codex_native", True)),
-            agy_live_push=bool(data.get("agy_live_push", False)),
+            agy_live_push=bool(data.get("agy_live_push", True)),
             auto_sync=bool(data.get("auto_sync", False)),
             auto_sync_interval_sec=max(5.0, float(data.get("auto_sync_interval_sec") or 20.0)),
             auto_sync_max_projects=max(1, int(data.get("auto_sync_max_projects") or 12)),
             auto_sync_max_per_project=max(1, int(data.get("auto_sync_max_per_project") or 15)),
+            auto_sync_recent_hours=max(0.0, float(data.get("auto_sync_recent_hours", 24.0))),
         )
 
 

@@ -702,12 +702,211 @@ class CodexAdapter:
                     return match
         return None
 
+    @staticmethod
+    def _rollout_has_native_turns(rpath: Path) -> bool:
+        """Return True if the rollout contains any user/assistant message NOT created by bridge mirroring."""
+        try:
+            with open(rpath, "r", encoding="utf-8", errors="replace") as rf:
+                for raw_line in rf:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("type") != "response_item":
+                        continue
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict) or payload.get("type") != "message":
+                        continue
+                    role = payload.get("role")
+                    if role not in ("user", "assistant"):
+                        continue
+                    if is_bridge_mirror_id(payload.get("id")):
+                        continue
+                    text = CodexAdapter._extract_responses_api_text(payload.get("content"))
+                    if text and not text.startswith("<environment_context>") and not text.startswith("<permissions"):
+                        return True
+        except OSError:
+            return False
+        return False
+
+    def _sync_rollout_timestamps(
+        self,
+        rpath: Path,
+        created_at_ms: int = 0,
+        updated_at_ms: int = 0,
+        has_native_turns: bool = False,
+    ) -> None:
+        """Align rollout session_meta timestamp (for bridge-only threads) and file mtime."""
+        if not rpath.is_file():
+            return
+        if not has_native_turns and created_at_ms > 0:
+            try:
+                raw_text = rpath.read_text(encoding="utf-8", errors="replace")
+                lines = raw_text.splitlines()
+                if lines:
+                    first = json.loads(lines[0])
+                    if isinstance(first, dict) and first.get("type") == "session_meta":
+                        iso_created = _ms_to_iso_z(created_at_ms)
+                        changed = False
+                        if first.get("timestamp") != iso_created:
+                            first["timestamp"] = iso_created
+                            changed = True
+                        payload = first.get("payload")
+                        if isinstance(payload, dict) and payload.get("timestamp") != iso_created:
+                            payload["timestamp"] = iso_created
+                            changed = True
+                        if changed:
+                            lines[0] = json.dumps(first, ensure_ascii=False)
+                            tmp = rpath.with_suffix(rpath.suffix + ".ts.tmp")
+                            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                            os.replace(tmp, rpath)
+            except Exception:
+                pass
+        if updated_at_ms > 0:
+            try:
+                sec = updated_at_ms / 1000.0
+                os.utime(rpath, (sec, sec))
+            except OSError:
+                pass
+
+    def sync_thread_timestamps(
+        self,
+        thread_id: str,
+        created_at_ms: int = 0,
+        updated_at_ms: int = 0,
+    ) -> Dict[str, Any]:
+        """Synchronize an idle Codex thread's rollout mtime + state_5.sqlite sort timestamps.
+
+        Aligns `created_at`/`updated_at`/`recency_at` (and `*_ms` columns) with the canonical
+        shared conversation activity timestamps so Codex Desktop displays authentic ages and
+        interleaves synced `[AGY]` threads in exact chronological order across all sort keys
+        (`updated_at`, `created_at`, `recency_at`). Strictly refuses while writer-locked.
+        """
+        if not thread_id or (created_at_ms <= 0 and updated_at_ms <= 0):
+            return {"ok": True, "updated": False, "reason": "no_timestamps"}
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {
+                "ok": False,
+                "locked": True,
+                "updated": False,
+                "reason": "Codex thread writer lock is active",
+            }
+
+        eff_c = int(created_at_ms or updated_at_ms)
+        eff_u = max(eff_c, int(updated_at_ms or created_at_ms))
+
+        rpath = self.resolve_rollout_path(thread_id)
+        if rpath is not None:
+            self.config.ensure_dirs()
+            side_lock_path = self.config.locks_dir / f"codex-rollout-{thread_id}.lock"
+            lock_fd = os.open(str(side_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                if self.is_thread_writer_locked(thread_id) is True:
+                    return {"ok": False, "locked": True, "updated": False, "reason": "writer lock became active"}
+                has_native = self._rollout_has_native_turns(rpath)
+                self._sync_rollout_timestamps(
+                    rpath,
+                    created_at_ms=eff_c,
+                    updated_at_ms=eff_u,
+                    has_native_turns=has_native,
+                )
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+        db_path = self.config.codex_state_db
+        if not db_path.exists():
+            return {"ok": True, "updated": False, "created_at_ms": eff_c, "updated_at_ms": eff_u}
+
+        db_updated = False
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if "id" not in cols:
+                return {"ok": True, "updated": False}
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if not row:
+                conn.execute("ROLLBACK")
+                return {"ok": True, "updated": False, "reason": "thread_not_found"}
+
+            cur_c = int(row["created_at_ms"] or (int(row["created_at"] or 0) * 1000)) if "created_at_ms" in cols else int(row["created_at"] or 0) * 1000
+            cur_u = int(row["updated_at_ms"] or (int(row["updated_at"] or 0) * 1000)) if "updated_at_ms" in cols else int(row["updated_at"] or 0) * 1000
+            cur_r = int(row["recency_at_ms"] or (int(row["recency_at"] or 0) * 1000)) if "recency_at_ms" in cols else cur_u
+
+            # Only write if any sort column drifts by > 2s
+            drift = (
+                abs(cur_c - eff_c) > 2000
+                or abs(cur_u - eff_u) > 2000
+                or abs(cur_r - eff_u) > 2000
+            )
+            if drift:
+                set_clauses: List[str] = []
+                params: List[Any] = []
+                c_sec = eff_c // 1000
+                u_sec = eff_u // 1000
+                for col_name, val in (
+                    ("created_at", c_sec),
+                    ("created_at_ms", eff_c),
+                    ("updated_at", u_sec),
+                    ("updated_at_ms", eff_u),
+                    ("recency_at", u_sec),
+                    ("recency_at_ms", eff_u),
+                ):
+                    if col_name in cols:
+                        set_clauses.append(f"{col_name} = ?")
+                        params.append(val)
+                if set_clauses:
+                    params.append(thread_id)
+                    conn.execute(
+                        f"UPDATE threads SET {', '.join(set_clauses)} WHERE id = ?",
+                        params,
+                    )
+                    db_updated = True
+            conn.execute("COMMIT")
+        except sqlite3.Error as exc:
+            if conn is not None:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            return {"ok": False, "updated": False, "error": str(exc)}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+        return {
+            "ok": True,
+            "updated": db_updated,
+            "created_at_ms": eff_c,
+            "updated_at_ms": eff_u,
+        }
+
     def mirror_events_to_rollout(
         self,
         thread_id: str,
         shared_id: str,
         events: List[Dict[str, Any]],
         refresh_projection: bool = True,
+        session_created_ms: int = 0,
+        session_updated_ms: int = 0,
+        sync_timestamps: bool = True,
     ) -> Dict[str, Any]:
         """Mirror peer conversation turns directly into Codex's rollout JSONL and refresh UI projection.
 
@@ -903,6 +1102,20 @@ class CodexAdapter:
                         os.fsync(wf.fileno())
                     except OSError:
                         pass
+            if sync_timestamps:
+                ev_ts = [int(e.get("created_at_ms") or 0) for e in events if int(e.get("created_at_ms") or 0) > 0]
+                c_cands = [v for v in (session_created_ms, min(ev_ts) if ev_ts else 0) if v > 0]
+                u_cands = [v for v in (session_updated_ms, max(ev_ts) if ev_ts else 0) if v > 0]
+                eff_c = min(c_cands) if c_cands else 0
+                eff_u = max(u_cands) if u_cands else eff_c
+                if eff_c > 0 or eff_u > 0:
+                    has_native = self._rollout_has_native_turns(rpath)
+                    self._sync_rollout_timestamps(
+                        rpath,
+                        created_at_ms=eff_c,
+                        updated_at_ms=eff_u,
+                        has_native_turns=has_native,
+                    )
         except OSError as exc:
             return {"ok": False, "thread_id": thread_id, "mirrored_turns": 0, "error": str(exc)}
         finally:
@@ -927,6 +1140,20 @@ class CodexAdapter:
             else:
                 projected = True
 
+        ts_sync: Optional[Dict[str, Any]] = None
+        if sync_timestamps:
+            ev_ts = [int(e.get("created_at_ms") or 0) for e in events if int(e.get("created_at_ms") or 0) > 0]
+            c_cands = [v for v in (session_created_ms, min(ev_ts) if ev_ts else 0) if v > 0]
+            u_cands = [v for v in (session_updated_ms, max(ev_ts) if ev_ts else 0) if v > 0]
+            eff_c = min(c_cands) if c_cands else 0
+            eff_u = max(u_cands) if u_cands else eff_c
+            if eff_c > 0 or eff_u > 0:
+                ts_sync = self.sync_thread_timestamps(
+                    thread_id,
+                    created_at_ms=eff_c,
+                    updated_at_ms=eff_u,
+                )
+
         out: Dict[str, Any] = {
             "ok": True,
             "thread_id": thread_id,
@@ -934,6 +1161,8 @@ class CodexAdapter:
             "mirrored_seq": max_mirrored_seq,
             "projected": projected,
         }
+        if ts_sync is not None:
+            out["timestamps"] = ts_sync
         if projection_warning:
             out["projection_warning"] = projection_warning
         return out
@@ -947,6 +1176,8 @@ class CodexAdapter:
         mirror_events: Optional[List[Dict[str, Any]]] = None,
         shared_id: str = "",
         project_id: Optional[str] = None,
+        session_created_ms: int = 0,
+        session_updated_ms: int = 0,
     ) -> Dict[str, Any]:
         """Create a persistent Codex thread with native mirrored turns (preferred) or injected context."""
         if not self.config.codex_bin:
@@ -1123,6 +1354,9 @@ class CodexAdapter:
                 shared_id=shared_id or thread_id,
                 events=mirror_events,
                 refresh_projection=True,
+                session_created_ms=session_created_ms,
+                session_updated_ms=session_updated_ms,
+                sync_timestamps=True,
             )
             if not mirror_res.get("ok") and initial_context_text:
                 # Graceful fallback to inject_items if rollout wasn't available
@@ -1133,6 +1367,12 @@ class CodexAdapter:
                 q_res = self.queue_message(thread_id, first_prompt)
                 if not q_res.get("ok"):
                     warnings.append(f"queue first_prompt: {q_res.get('error')}")
+        elif thread_id and (session_created_ms > 0 or session_updated_ms > 0):
+            self.sync_thread_timestamps(
+                thread_id,
+                created_at_ms=session_created_ms,
+                updated_at_ms=session_updated_ms,
+            )
 
         out: Dict[str, Any] = {
             "ok": True,

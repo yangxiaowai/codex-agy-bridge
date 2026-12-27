@@ -153,8 +153,8 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge projects                                         # 查看自动合并后的共享项目列表（支持同目录异名/同名合并）
 ./bin/codex-agy-bridge sync-project [项目路径或名称] [--dry-run]          # 一键共享项目并同步旗下会话，自动打 [Codex]/[AGY]/[Codex·AGY] 微标
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并原生镜像对话气泡到对端
-./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]    # 立即触发本地原生会话镜像
-./bin/codex-agy-bridge mirror --agy-live-push on                        # 可选：开启 Antigravity 空闲零 Token 实时推送
+./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]    # 立即触发本地原生会话镜像与时间戳对齐
+./bin/codex-agy-bridge mirror --agy-live-push on|off                    # 开关 Antigravity 零 Token 即时内容填充（默认已开启）
 ./bin/codex-agy-bridge remote status / sync                             # 查看多机状态或立即同步
 ./bin/codex-agy-bridge serve --open                                     # 打开独立伴生 Web 控制台
 ./bin/codex-agy-bridge uninstall [--purge]                              # 干净卸载

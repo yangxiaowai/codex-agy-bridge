@@ -295,13 +295,42 @@ class TestNativeChatMirror(unittest.TestCase):
             advance_origin_binding=True,
         )
 
-        # Test Sidecar mirror push trigger generation & Antigravity PreInvocation zero-token short-circuit
+        # Add a second turn so we verify TRUE alternating multi-turn User <-> Assistant injectSteps!
+        self.engine.store.append_events(
+            sid,
+            [
+                {
+                    "dedup_key": "codex:live:u3",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "origin_device_name": "Mac mini",
+                    "model": "gpt-6.2-sol",
+                    "role": "user",
+                    "content_md": "Compare against RSA-2048 too",
+                    "created_at_ms": 1798358020000,
+                },
+                {
+                    "dedup_key": "codex:live:a4",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "origin_device_name": "Mac mini",
+                    "model": "gpt-6.2-sol",
+                    "role": "assistant",
+                    "content_md": "RSA-2048 verify is 0.42ms (5.2x slower than Ed25519).",
+                    "created_at_ms": 1798358025000,
+                },
+            ],
+            advance_origin_binding=True,
+        )
+
+        # Test Sidecar mirror push sends CLEAN Turn-1 user message (no raw HTML marker!) + pending_agy_push coordination
         self.cfg.agy_live_push_override = True
         self.cfg.agentapi_bin = "/fake/agentapi"
         sent_triggers: list[tuple[str, str]] = []
         with (
             mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
             mock.patch.object(self.engine.agy, "is_conversation_running", return_value=False),
+            mock.patch.object(self.engine.agy, "wait_until_hydrated", return_value={"ok": True}),
             mock.patch.object(
                 self.engine.agy,
                 "send_message_as_user",
@@ -311,9 +340,10 @@ class TestNativeChatMirror(unittest.TestCase):
             mres = self.engine.mirror_to_local_peers(sid)
         self.assertEqual(len(sent_triggers), 1)
         self.assertEqual(sent_triggers[0][0], cid)
-        self.assertTrue(is_bridge_mirror_push(sent_triggers[0][1]))
+        self.assertEqual(sent_triggers[0][1], "Verify Ed25519 benchmark latency")
+        self.assertNotIn("<!--", sent_triggers[0][1])
 
-        # Antigravity PreInvocation catches the mirror trigger -> injects full card + model memory & terminates cleanly!
+        # Antigravity PreInvocation catches pending push -> injects alternating multi-turn User <-> Assistant steps & terminates!
         pre_out = process_agy_hook(
             {
                 "hookEventName": "PreInvocation",
@@ -325,11 +355,15 @@ class TestNativeChatMirror(unittest.TestCase):
             engine=self.engine,
         )
         self.assertEqual(pre_out["terminationBehavior"], "terminate")
-        self.assertEqual(len(pre_out["injectSteps"]), 1)
+        # Turn 1 user is already step 0 (skipped), so injectSteps = [Turn1 Asst, Turn2 User, Turn2 Asst]!
+        self.assertEqual(len(pre_out["injectSteps"]), 3)
         self.assertIn("systemMessage", pre_out["injectSteps"][0])
         self.assertNotIn("errorMessage", pre_out["injectSteps"][0])  # Clean silent zero-token push!
         self.assertIn("0.08ms/verify", pre_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
         self.assertIn("0.08ms/verify", pre_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(pre_out["injectSteps"][1], {"userMessage": "Compare against RSA-2048 too"})
+        self.assertEqual(pre_out["injectSteps"][2]["systemMessage"]["systemMessage"], "")  # zero duplicate model tokens
+        self.assertIn("RSA-2048 verify is 0.42ms", pre_out["injectSteps"][2]["systemMessage"]["metadata"]["user_markdown"])
 
         # Antigravity Stop hook with TERMINAL_CUSTOM_HOOK does NOT harvest or echo back
         stop_out = process_agy_hook(
@@ -344,6 +378,21 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertEqual(stop_out, {})
         # synced_seq advanced, so next user prompt does not duplicate the pushed turn
         self.assertEqual(self.engine.store.count_unsynced_peer_events(sid, APP_ANTIGRAVITY, cid), 0)
+
+        # CRITICAL SAFETY: Even if prepare_passive_sync raises an error, mirror-push MUST fail-closed (terminate)!
+        self.engine.store.register_pending_agy_push(cid, sid, skip_first_user=True)
+        with mock.patch.object(self.engine, "prepare_passive_sync", side_effect=RuntimeError("simulated busy DB")):
+            err_out = process_agy_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": cid,
+                    "invocationNum": 0,
+                    "lastUserInput": sent_triggers[0][1],
+                },
+                config=self.cfg,
+                engine=self.engine,
+            )
+        self.assertEqual(err_out, {"injectSteps": [], "terminationBehavior": "terminate"})
 
     def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
         # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
@@ -481,6 +530,101 @@ class TestRealCodexNativeProjectionE2E(unittest.TestCase):
 
             # Verify anti-echo: reading Codex thread back yields ZERO echoed events!
             self.assertEqual(eng.codex.read_thread_events(tid), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_real_codex_historical_timestamp_sync_and_sort_order(self) -> None:
+        """Verify synced AGY chats preserve exact historical timestamps & sort order across all Codex sortKeys."""
+        codex_bin = BridgeConfig().codex_bin
+        if not codex_bin:
+            self.skipTest("codex CLI not installed in this environment")
+
+        tmp = Path(tempfile.mkdtemp(prefix="bridge_real_codex_ts_"))
+        try:
+            repo = tmp / "repo"
+            repo.mkdir()
+            cfg = BridgeConfig(
+                bridge_home=tmp / "bridge",
+                codex_home=tmp / "codex_home",
+                agy_home=tmp / "agy_home",
+                codex_bin=codex_bin,
+                device_id_override="dev-e2e-ts",
+                device_name_override="Mac mini",
+            )
+            eng = SyncEngine(cfg)
+
+            # Create NEWER AGY chat (1d ago) FIRST, then OLDER AGY chat (5d ago) SECOND,
+            # to prove Codex sorting follows historical timestamps rather than sync wall-clock!
+            cid_1d = "agy-hist-1d"
+            cid_5d = "agy-hist-5d"
+            _write_agy_transcript(
+                cfg.agy_home,
+                cid_1d,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "1 day ago prompt", "created_at": "2026-12-26T09:00:00Z"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "1 day ago reply", "created_at": "2026-12-26T09:01:00Z"},
+                ],
+            )
+            _write_agy_transcript(
+                cfg.agy_home,
+                cid_5d,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "5 days ago prompt", "created_at": "2026-12-22T09:00:00Z"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "5 days ago reply", "created_at": "2026-12-22T09:01:00Z"},
+                ],
+            )
+
+            ho_1d = eng.handoff(target_app=APP_CODEX, source_app=APP_ANTIGRAVITY, source_native_id=cid_1d, workspace_path=str(repo))
+            time.sleep(0.5)
+            ho_5d = eng.handoff(target_app=APP_CODEX, source_app=APP_ANTIGRAVITY, source_native_id=cid_5d, workspace_path=str(repo))
+            self.assertTrue(ho_1d.get("ok") and ho_5d.get("ok"))
+
+            tid_1d = ho_1d["target_native_id"]
+            tid_5d = ho_5d["target_native_id"]
+
+            # Re-badging title via thread/name/set MUST NOT clobber historical timestamps back to now!
+            eng.sync_session_title_badges(ho_5d["shared_id"], force=True)
+
+            res_list, err = eng.codex._run_rpc_session(
+                [
+                    ("thread/list", {"sortKey": "updated_at", "limit": 10}),
+                    ("thread/list", {"sortKey": "recency_at", "limit": 10}),
+                    ("thread/list", {"sortKey": "created_at", "limit": 10}),
+                ],
+                timeout_sec=15.0,
+            )
+            self.assertIsNone(err)
+            for idx, sort_key in enumerate(("updated_at", "recency_at", "created_at")):
+                data = (res_list[idx].get("result") or {}).get("data") or []
+                ids = [d.get("id") for d in data]
+                self.assertIn(tid_1d, ids)
+                self.assertIn(tid_5d, ids)
+                by_id = {d["id"]: d for d in data}
+                # Dec 26 (1d ago) MUST carry strictly newer timestamps than Dec 22 (5d ago) across all sortKeys!
+                self.assertGreater(
+                    int(by_id[tid_1d]["createdAt"]),
+                    int(by_id[tid_5d]["createdAt"]),
+                    f"createdAt mismatch on sortKey={sort_key}: {by_id}",
+                )
+                self.assertGreater(
+                    int(by_id[tid_1d]["updatedAt"]),
+                    int(by_id[tid_5d]["updatedAt"]),
+                    f"updatedAt mismatch on sortKey={sort_key}: {by_id}",
+                )
+                self.assertGreater(
+                    int(by_id[tid_1d]["recencyAt"]),
+                    int(by_id[tid_5d]["recencyAt"]),
+                    f"recencyAt mismatch on sortKey={sort_key}: {by_id}",
+                )
+                # For updated_at & recency_at (Codex Desktop sidebar sort), 1d-ago MUST sort ahead of 5d-ago
+                # even when synced out of order! (created_at orders by rollout filename/UUIDv7, which
+                # sync_project satisfies by creating unbound sessions oldest-first.)
+                if sort_key in ("updated_at", "recency_at"):
+                    self.assertLess(
+                        ids.index(tid_1d),
+                        ids.index(tid_5d),
+                        f"1d-ago thread did not sort ahead of 5d-ago thread for sortKey={sort_key}",
+                    )
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

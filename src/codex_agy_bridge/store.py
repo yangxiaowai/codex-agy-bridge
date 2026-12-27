@@ -292,6 +292,143 @@ class BridgeStore:
                 (key, str(value)),
             )
 
+    def delete_meta(self, key: str) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute("DELETE FROM schema_meta WHERE key = ?", (key,))
+
+    # ------------------------------------------------------------------
+    # Invisible Antigravity Mirror Push Coordination & Anti-Echo Hashes
+    # ------------------------------------------------------------------
+
+    def register_pending_agy_push(
+        self,
+        conversation_id: str,
+        shared_id: str,
+        skip_first_user: bool = True,
+        first_user_text: str = "",
+        ttl_ms: int = 30000,
+    ) -> None:
+        payload = {
+            "shared_id": shared_id,
+            "skip_first_user": bool(skip_first_user),
+            "first_user_text": first_user_text[:200],
+            "expires_at_ms": now_ms() + max(5000, int(ttl_ms)),
+        }
+        self.set_meta(f"pending_agy_push:{conversation_id}", json.dumps(payload, ensure_ascii=False))
+
+    def peek_pending_agy_push(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        raw = self.get_meta(f"pending_agy_push:{conversation_id}", "")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict) or int(data.get("expires_at_ms") or 0) < now_ms():
+            return None
+        return data
+
+    def consume_pending_agy_push(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        key = f"pending_agy_push:{conversation_id}"
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM schema_meta WHERE key = ?", (key,))
+        try:
+            data = json.loads(str(row["value"]))
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict) or int(data.get("expires_at_ms") or 0) < now_ms():
+            return None
+        return data
+
+    def register_pending_agy_push_by_hash(
+        self,
+        text_hash: str,
+        shared_id: str,
+        skip_first_user: bool = True,
+        ttl_ms: int = 30000,
+    ) -> None:
+        """Register a short-lived hash-keyed push for single-call CreateConversation(prompt=clean_turn1)."""
+        if not text_hash:
+            return
+        payload = {
+            "shared_id": shared_id,
+            "skip_first_user": bool(skip_first_user),
+            "expires_at_ms": now_ms() + max(5000, int(ttl_ms)),
+        }
+        self.set_meta(f"pending_agy_hash:{text_hash}", json.dumps(payload, ensure_ascii=False))
+
+    def peek_pending_agy_push_by_hash(self, text_hash: str) -> Optional[Dict[str, Any]]:
+        if not text_hash:
+            return None
+        raw = self.get_meta(f"pending_agy_hash:{text_hash}", "")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict) or int(data.get("expires_at_ms") or 0) < now_ms():
+            return None
+        return data
+
+    def consume_pending_agy_push_by_hash(self, text_hash: str) -> Optional[Dict[str, Any]]:
+        if not text_hash:
+            return None
+        key = f"pending_agy_hash:{text_hash}"
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM schema_meta WHERE key = ?", (key,))
+        try:
+            data = json.loads(str(row["value"]))
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict) or int(data.get("expires_at_ms") or 0) < now_ms():
+            return None
+        return data
+
+    def record_agy_mirrored_user_hashes(self, conversation_id: str, hashes: List[str]) -> None:
+        clean = [h for h in hashes if h]
+        if not clean:
+            return
+        key = f"agy_mirrored_hashes:{conversation_id}"
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+            existing: List[str] = []
+            if row:
+                try:
+                    loaded = json.loads(str(row["value"]))
+                    if isinstance(loaded, list):
+                        existing = [str(x) for x in loaded]
+                except json.JSONDecodeError:
+                    pass
+            seen = set(existing)
+            for h in clean:
+                if h not in seen:
+                    existing.append(h)
+                    seen.add(h)
+            # Keep last 400 hashes bounded
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                (key, json.dumps(existing[-400:])),
+            )
+
+    def get_agy_mirrored_user_hashes(self, conversation_id: str) -> set[str]:
+        raw = self.get_meta(f"agy_mirrored_hashes:{conversation_id}", "")
+        if not raw:
+            return set()
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list):
+                return {str(x) for x in loaded if x}
+        except json.JSONDecodeError:
+            pass
+        return set()
+
     # ------------------------------------------------------------------
     # Peer Devices Registry
     # ------------------------------------------------------------------
@@ -353,9 +490,15 @@ class BridgeStore:
         shared_id: Optional[str] = None,
         repo_fingerprint: str = "",
         git_branch: str = "",
+        created_at_ms: Optional[int] = None,
+        updated_at_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         sid = shared_id or str(uuid.uuid4())
         ts = now_ms()
+        c_ms = int(created_at_ms) if (created_at_ms and int(created_at_ms) > 0) else ts
+        u_ms = int(updated_at_ms) if (updated_at_ms and int(updated_at_ms) > 0) else c_ms
+        if u_ms < c_ms:
+            u_ms = c_ms
         norm_ws = normalize_workspace_path(workspace_path)
         if norm_ws and not repo_fingerprint:
             git_info = detect_git_context(norm_ws)
@@ -371,7 +514,7 @@ class BridgeStore:
                     latest_seq, lamport_clock, archived, created_at_ms, updated_at_ms
                 ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
                 """,
-                (sid, clean_title, norm_ws, repo_fingerprint, git_branch, lclk, ts, ts),
+                (sid, clean_title, norm_ws, repo_fingerprint, git_branch, lclk, c_ms, u_ms),
             )
             self._append_journal(
                 conn,
@@ -383,6 +526,73 @@ class BridgeStore:
                 "SELECT * FROM shared_sessions WHERE shared_id = ?", (sid,)
             ).fetchone()
         return self._row_to_session(row, [], None)
+
+    def get_session_time_bounds(self, shared_id: str) -> Tuple[int, int]:
+        """Return canonical (created_at_ms, updated_at_ms) based on real shared_events timestamps."""
+        conn = self._connect()
+        try:
+            erow = conn.execute(
+                """
+                SELECT MIN(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS min_ts,
+                       MAX(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS max_ts
+                  FROM shared_events
+                 WHERE shared_id = ?
+                """,
+                (shared_id,),
+            ).fetchone()
+            srow = conn.execute(
+                "SELECT created_at_ms, updated_at_ms FROM shared_sessions WHERE shared_id = ?",
+                (shared_id,),
+            ).fetchone()
+            min_ev = int(erow["min_ts"] or 0) if erow else 0
+            max_ev = int(erow["max_ts"] or 0) if erow else 0
+            if min_ev > 0 and max_ev > 0:
+                return min_ev, max(min_ev, max_ev)
+            if srow:
+                c_ms = int(srow["created_at_ms"] or 0)
+                u_ms = int(srow["updated_at_ms"] or c_ms)
+                return c_ms, max(c_ms, u_ms)
+            return 0, 0
+        finally:
+            conn.close()
+
+    def sync_session_timestamps(
+        self,
+        shared_id: str,
+        created_at_ms: int = 0,
+        updated_at_ms: int = 0,
+    ) -> Tuple[int, int]:
+        """Align shared_sessions.created_at_ms / updated_at_ms with canonical activity timestamps."""
+        with self._tx(immediate=True) as conn:
+            srow = conn.execute(
+                "SELECT created_at_ms, updated_at_ms FROM shared_sessions WHERE shared_id = ?",
+                (shared_id,),
+            ).fetchone()
+            if not srow:
+                return 0, 0
+            erow = conn.execute(
+                """
+                SELECT MIN(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS min_ts,
+                       MAX(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS max_ts
+                  FROM shared_events
+                 WHERE shared_id = ?
+                """,
+                (shared_id,),
+            ).fetchone()
+            ev_min = int(erow["min_ts"] or 0) if erow else 0
+            ev_max = int(erow["max_ts"] or 0) if erow else 0
+            cands_min = [v for v in (ev_min, int(created_at_ms or 0)) if v > 0]
+            cands_max = [v for v in (ev_max, int(updated_at_ms or 0)) if v > 0]
+            eff_c = min(cands_min) if cands_min else int(srow["created_at_ms"] or 0)
+            eff_u = max(cands_max) if cands_max else int(srow["updated_at_ms"] or eff_c)
+            if eff_u < eff_c:
+                eff_u = eff_c
+            if eff_c != int(srow["created_at_ms"] or 0) or eff_u != int(srow["updated_at_ms"] or 0):
+                conn.execute(
+                    "UPDATE shared_sessions SET created_at_ms = ?, updated_at_ms = ? WHERE shared_id = ?",
+                    (eff_c, eff_u, shared_id),
+                )
+            return eff_c, eff_u
 
     def get_contributing_apps(self, shared_id: str) -> List[str]:
         """Return ordered distinct apps that have authored events in this shared session."""
@@ -553,8 +763,8 @@ class BridgeStore:
                 ),
             )
             conn.execute(
-                "UPDATE shared_sessions SET updated_at_ms = ?, lamport_clock = ? WHERE shared_id = ?",
-                (ts, lclk, shared_id),
+                "UPDATE shared_sessions SET lamport_clock = ? WHERE shared_id = ?",
+                (lclk, shared_id),
             )
             self._append_journal(
                 conn,
@@ -721,15 +931,38 @@ class BridgeStore:
                     inserted += 1
 
             row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS mseq, COALESCE(MAX(lamport_ts), 0) AS ml FROM shared_events WHERE shared_id = ?",
+                """
+                SELECT COALESCE(MAX(seq), 0) AS mseq,
+                       COALESCE(MAX(lamport_ts), 0) AS ml,
+                       MIN(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS min_ev_ts,
+                       MAX(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS max_ev_ts
+                  FROM shared_events
+                 WHERE shared_id = ?
+                """,
                 (shared_id,),
             ).fetchone()
             latest_seq = int(row["mseq"]) if row else 0
             max_l = int(row["ml"]) if row else 0
-            conn.execute(
-                "UPDATE shared_sessions SET latest_seq = ?, lamport_clock = MAX(lamport_clock, ?), updated_at_ms = ? WHERE shared_id = ?",
-                (latest_seq, max_l, ts, shared_id),
-            )
+            min_ev_ts = int(row["min_ev_ts"] or 0) if row else 0
+            max_ev_ts = int(row["max_ev_ts"] or 0) if row else 0
+            if max_ev_ts > 0:
+                eff_c = min_ev_ts if min_ev_ts > 0 else max_ev_ts
+                conn.execute(
+                    """
+                    UPDATE shared_sessions
+                       SET latest_seq = ?,
+                           lamport_clock = MAX(lamport_clock, ?),
+                           created_at_ms = CASE WHEN created_at_ms > 0 THEN MIN(created_at_ms, ?) ELSE ? END,
+                           updated_at_ms = ?
+                     WHERE shared_id = ?
+                    """,
+                    (latest_seq, max_l, eff_c, eff_c, max_ev_ts, shared_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE shared_sessions SET latest_seq = ?, lamport_clock = MAX(lamport_clock, ?), updated_at_ms = ? WHERE shared_id = ?",
+                    (latest_seq, max_l, ts, shared_id),
+                )
             if advance_origin_binding and inserted > 0:
                 origins = {(str(ev["origin_app"]), str(ev["origin_native_id"])) for ev in events}
                 for o_app, o_nid in origins:

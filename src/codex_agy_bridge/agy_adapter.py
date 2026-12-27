@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from . import APP_ANTIGRAVITY
 from .config import BridgeConfig, normalize_workspace_path
-from .security import has_bridge_marker, redact_secrets, strip_nul_and_surrogates
+from .security import has_bridge_marker, hash_user_text, redact_secrets, strip_nul_and_surrogates
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>\s*", re.DOTALL)
@@ -38,8 +39,12 @@ def _iso_to_ms(value: Optional[str]) -> int:
         return 0
     try:
         s = value.strip().replace("Z", "+00:00")
-        return int(datetime.datetime.fromisoformat(s).timestamp() * 1000)
-    except (ValueError, TypeError):
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.year <= 1970:
+            return 0
+        ts = int(dt.timestamp() * 1000)
+        return ts if ts > 0 else 0
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 
@@ -283,6 +288,39 @@ class AgyAdapter:
         )
         return res is not None
 
+    def wait_until_hydrated(
+        self,
+        conversation_id: str,
+        prev_update_time: str = "",
+        timeout_sec: float = 4.0,
+    ) -> Dict[str, Any]:
+        """Wait briefly for a zero-token mirror push to settle to RUN_STATE_IDLE with an updateTime.
+
+        Ensures consecutive sequential hydrations finish in strict chronological order so
+        Antigravity's sidebar time sorting matches the source conversation timeline.
+        """
+        if not self.has_ls_credentials:
+            return {"ok": True, "skipped_wait": True}
+        deadline = time.monotonic() + max(0.3, float(timeout_sec))
+        last_state: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            live = self.get_live_conversation(conversation_id)
+            if isinstance(live, dict):
+                st = live.get("state") or {}
+                last_state = st
+                run_state = str(st.get("runState") or "")
+                upd = str(st.get("updateTime") or "")
+                if run_state == "RUN_STATE_IDLE" and upd and upd != prev_update_time:
+                    time.sleep(0.06)
+                    return {"ok": True, "update_time": upd, "run_state": run_state}
+            time.sleep(0.15)
+        return {
+            "ok": bool(last_state.get("updateTime")),
+            "timed_out": True,
+            "update_time": str(last_state.get("updateTime") or ""),
+            "run_state": str(last_state.get("runState") or ""),
+        }
+
     # ------------------------------------------------------------------
     # Active State Detection (Live API + Summaries DB + Presence Lock)
     # ------------------------------------------------------------------
@@ -467,6 +505,7 @@ class AgyAdapter:
         conversation_id: str,
         limit: int = 300,
         explicit_transcript_path: Optional[str] = None,
+        skip_user_hashes: Optional[set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Parse Antigravity transcript.jsonl into normalized chronological bridge events."""
         tpath = Path(explicit_transcript_path) if explicit_transcript_path and os.path.isfile(explicit_transcript_path) else self.transcript_path(conversation_id)
@@ -524,8 +563,13 @@ class AgyAdapter:
 
                     if stype == "USER_INPUT":
                         flush_tools()
+                        # Hook-injected mirrored user bubbles carry source == "SYSTEM_SDK"; never echo them back!
+                        if str(obj.get("source") or "") == "SYSTEM_SDK":
+                            continue
                         content = _clean_agy_user_input(str(obj.get("content") or ""))
                         if not content or has_bridge_marker(content):
+                            continue
+                        if skip_user_hashes and hash_user_text(content) in skip_user_hashes:
                             continue
                         events.append(
                             {

@@ -456,7 +456,7 @@ class BridgeDaemon:
 
                     if path == "/api/mirror":
                         sid = body.get("shared_id")
-                        force_agy = bool(body.get("force_agy_push", False))
+                        force_agy = body.get("force_agy_push") if "force_agy_push" in body else None
                         if sid:
                             res = daemon.engine.mirror_to_local_peers(str(sid), force_agy_push=force_agy)
                             res["title_sync"] = daemon.engine.sync_session_title_badges(str(sid))
@@ -471,7 +471,7 @@ class BridgeDaemon:
                             workspace_path=str(body.get("workspace_path") or ""),
                             direction=str(body.get("direction") or "both"),
                             limit=int(body.get("limit") or 20),
-                            push_agy=bool(body.get("push_agy", False)),
+                            push_agy=body.get("push_agy") if "push_agy" in body else None,
                             dry_run=bool(body.get("dry_run", False)),
                             project_id=str(body.get("project_id") or ""),
                             project_key=str(body.get("project_key") or ""),
@@ -510,6 +510,9 @@ class BridgeDaemon:
                             app_kind=str(body["app_kind"]),
                             native_id=str(body["native_id"]),
                             advance_cursor=bool(body.get("advance_cursor", True)),
+                            fallback_shared_id=str(body.get("fallback_shared_id") or ""),
+                            skip_harvest=bool(body.get("skip_harvest", False)),
+                            skip_remote=bool(body.get("skip_remote", False)),
                         )
                         self._send_json(HTTPStatus.OK, {"ok": True, **res})
                         return
