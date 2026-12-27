@@ -1526,6 +1526,58 @@ class CodexAdapter:
             return {"ok": False, "error": err}
         return {"ok": True, "thread_id": thread_id, "name": clean}
 
+    def assign_thread_project(self, thread_id: str, project_id: str) -> Dict[str, Any]:
+        """Assign an idle Codex thread to its native Codex Project via official `thread/metadata/update`."""
+        if not project_id:
+            return {"ok": False, "error": "Empty project_id"}
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {"ok": False, "locked": True, "error": f"Codex thread #{thread_id[:8]} is currently active"}
+        res, err = self._run_rpc_session(
+            [("thread/metadata/update", {"threadId": thread_id, "projectId": project_id})],
+            timeout_sec=10.0,
+        )
+        if err or (res and res[0].get("error")):
+            return {"ok": False, "error": err or str(res[0].get("error"))}
+        return {"ok": True, "thread_id": thread_id, "project_id": project_id}
+
+    def assign_threads_project_batch(
+        self,
+        assignments: List[Tuple[str, str]],
+        chunk_size: int = 25,
+    ) -> Dict[str, Any]:
+        """Batch-assign idle Codex threads to their native Codex Projects via `thread/metadata/update`."""
+        assigned: List[str] = []
+        skipped_locked: List[str] = []
+        errors: List[Dict[str, str]] = []
+        eligible: List[Tuple[str, str]] = []
+        for tid, pid in assignments:
+            if not tid or not pid:
+                continue
+            if self.is_thread_writer_locked(tid) is True:
+                skipped_locked.append(tid)
+            else:
+                eligible.append((tid, pid))
+        for i in range(0, len(eligible), max(1, chunk_size)):
+            chunk = eligible[i : i + max(1, chunk_size)]
+            calls = [("thread/metadata/update", {"threadId": tid, "projectId": pid}) for tid, pid in chunk]
+            res, err = self._run_rpc_session(calls, timeout_sec=max(15.0, len(chunk) * 0.6))
+            if err:
+                for tid, _ in chunk:
+                    errors.append({"thread_id": tid, "error": err})
+                continue
+            for (tid, _), item in zip(chunk, res):
+                if item.get("error"):
+                    errors.append({"thread_id": tid, "error": str(item["error"])})
+                else:
+                    assigned.append(tid)
+        return {
+            "ok": len(errors) == 0,
+            "assigned_ids": assigned,
+            "assigned_count": len(assigned),
+            "skipped_locked": skipped_locked,
+            "errors": errors,
+        }
+
     def archive_thread(self, thread_id: str) -> Dict[str, Any]:
         """Archive an idle Codex thread via official `thread/archive` RPC (reversible in Codex)."""
         if self.is_thread_writer_locked(thread_id) is True:

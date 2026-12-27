@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Pure Project-First Organization (Unified Conversations Directly Inside Projects)**:
+  - Simplified the Session Bridge Console UI (`ui-src/` → `ui/app.html`) **Projects** and **Shared** views so all conversations live directly inside their **Project** in unified chronological order without app-source sub-folders.
+  - Added `CodexAdapter.assign_thread_project()` & `assign_threads_project_batch()` (via official `thread/metadata/update`) to bind existing Codex threads directly to their native Codex `projectId` (even when `cwd` vs `project_roots` differ by symlinks).
 - **Silent Ongoing Antigravity Updates (`agy_live_push_mode = "initial_only"`, Zero Blue-Dot Spam)**:
   - Added 3-mode Antigravity update policy (`initial_only` default, `always`, `off`) in `RemoteSyncConfig`, `/api/auto_sync`, `bridge_auto_sync`, and the Session Bridge Console UI top telemetry strip.
   - Under `initial_only`, first-time synced Codex chats hydrate immediately with full native multi-turn history (never empty), while subsequent Codex turns sync silently to `bridge.sqlite` & the Session Bridge UI without calling `send-message --as-user` — eliminating Antigravity's native unread/completed blue-dot notifications on ongoing updates while `PreInvocation` still injects all new turns + model memory automatically on the user's next Antigravity message.

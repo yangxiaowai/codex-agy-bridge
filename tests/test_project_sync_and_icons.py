@@ -425,6 +425,36 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertIn(("threadSection/delete", {"sectionId": "sec-ag"}), rpc_log)
         self.assertNotIn(("threadSection/delete", {"sectionId": "sec-pinned"}), rpc_log)
 
+    def test_assign_threads_project_batch_uses_thread_metadata_update(self) -> None:
+        rpc_log: list[tuple[str, dict]] = []
+
+        def fake_rpc(calls, timeout_sec=15.0):
+            rpc_log.extend(calls)
+            return [{"id": i + 2, "result": {}} for i in range(len(calls))], None
+
+        with (
+            mock.patch.object(
+                self.engine.codex,
+                "is_thread_writer_locked",
+                side_effect=lambda tid: tid == "cx-locked",
+            ),
+            mock.patch.object(self.engine.codex, "_run_rpc_session", side_effect=fake_rpc),
+        ):
+            res = self.engine.codex.assign_threads_project_batch(
+                [("cx-1", "proj-a"), ("cx-2", "proj-b"), ("cx-locked", "proj-a")]
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["assigned_count"], 2)
+        self.assertEqual(res["skipped_locked"], ["cx-locked"])
+        self.assertEqual(
+            rpc_log,
+            [
+                ("thread/metadata/update", {"threadId": "cx-1", "projectId": "proj-a"}),
+                ("thread/metadata/update", {"threadId": "cx-2", "projectId": "proj-b"}),
+            ],
+        )
+
     def test_auto_sync_toggle_daemon_api_and_sweep(self) -> None:
         import urllib.request
         from codex_agy_bridge.daemon import BridgeDaemon
