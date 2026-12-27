@@ -459,9 +459,12 @@ class BridgeMCPServer:
                 "has_codex_bin": bool(self.config.codex_bin),
                 "has_agentapi_bin": bool(self.config.agentapi_bin),
                 "bridge_home": str(self.config.bridge_home),
+                "app_icons": self.config.get_local_app_icon_data_urls(),
             }
             if d_health:
                 payload["daemon_online"] = True
+                if "app_icons" not in payload:
+                    payload["app_icons"] = self.config.get_local_app_icon_data_urls()
             return self._ok_result(json.dumps(payload, ensure_ascii=False), payload)
 
         if name in ("bridge_open_console", "bridge_list_sessions"):

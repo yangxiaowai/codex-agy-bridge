@@ -301,6 +301,12 @@ let targetApp: AppKind = 'codex';
 let lastTimelineEvents: BridgeEvent[] = [];
 let lastTimelineTitle = '';
 let pendingLockAction: { sharedId: string; mode: 'release' | 'steal' } | null = null;
+const realAppIcons: Partial<Record<AppKind, string>> = {};
+const folderOpenState: Record<'both' | 'codex' | 'antigravity', boolean> = {
+  both: true,
+  codex: true,
+  antigravity: true,
+};
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const workspaceEl = $<HTMLDivElement>('workspace');
@@ -438,10 +444,75 @@ function renderCounts(): void {
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const TITLE_BADGE_STRIP_RE = /^(?:(?:\[(?:Codex·AGY|AGY·Codex|Codex\+AGY|Codex|AGY|CX·AG|CX|AG)\])|[\s🟢🟣❖✦✧◆◈⌘⬡▲△⇄↔️•·])+/i;
+
+function cleanDisplayTitle(raw: string): string {
+  const s = (raw || '').trim();
+  const stripped = s.replace(TITLE_BADGE_STRIP_RE, '').trim();
+  return stripped || s;
+}
+
+function hydrateStaticAppIcons(): void {
+  const slots: Array<[string, AppKind]> = [
+    ['.app-icon-codex', 'codex'],
+    ['.app-icon-agy', 'antigravity'],
+  ];
+  for (const [selector, kind] of slots) {
+    const src = realAppIcons[kind];
+    if (!src) continue;
+    for (const host of document.querySelectorAll<HTMLElement>(selector)) {
+      if (host.querySelector('img.real-app-icon')) continue;
+      const img = document.createElement('img');
+      img.className = 'real-app-icon';
+      img.src = src;
+      img.alt = '';
+      img.decoding = 'async';
+      host.replaceChildren(img);
+      host.classList.add('has-real-icon');
+    }
+  }
+}
+
+async function loadRealAppIcons(): Promise<void> {
+  try {
+    const health = await callBackend('bridge_health', {});
+    const icons = health?.app_icons;
+    if (icons && typeof icons === 'object') {
+      let updated = false;
+      if (typeof icons.codex === 'string' && icons.codex.startsWith('data:image/')) {
+        realAppIcons.codex = icons.codex;
+        updated = true;
+      }
+      if (typeof icons.antigravity === 'string' && icons.antigravity.startsWith('data:image/')) {
+        realAppIcons.antigravity = icons.antigravity;
+        updated = true;
+      }
+      if (updated) {
+        hydrateStaticAppIcons();
+        renderList();
+      }
+    }
+  } catch {
+    // Graceful fallback to inline SVG icons
+  }
+}
 
 function createAppSvgIcon(kind: AppKind, small = false): HTMLSpanElement {
-  const wrap = el('span', `app-icon app-icon-${kind === 'codex' ? 'codex' : 'agy'}${small ? ' app-icon-sm' : ''}`);
+  const realSrc = realAppIcons[kind];
+  const wrap = el(
+    'span',
+    `app-icon app-icon-${kind === 'codex' ? 'codex' : 'agy'}${small ? ' app-icon-sm' : ''}${realSrc ? ' has-real-icon' : ''}`,
+  );
   wrap.title = kind === 'codex' ? 'OpenAI Codex' : 'Google Antigravity';
+  if (realSrc) {
+    const img = document.createElement('img');
+    img.className = 'real-app-icon';
+    img.src = realSrc;
+    img.alt = '';
+    img.decoding = 'async';
+    wrap.appendChild(img);
+    return wrap;
+  }
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('aria-hidden', 'true');
   const use = document.createElementNS(SVG_NS, 'use');
@@ -607,51 +678,123 @@ function renderList(): void {
     });
     if (items.length === 0) {
       sessionListEl.appendChild(
-        el('p', 'card-meta', 'No paired sessions yet. Open the Projects tab or click "⇄ Project" to share a whole project.'),
+        el('p', 'card-meta', 'No paired sessions yet. Open the Projects tab or click "Sync Project" to share a whole project.'),
       );
       return;
     }
+
+    // Group into 3 collapsible native <details> folders: Codex + Antigravity, Codex, Antigravity
+    const buckets: Record<'both' | 'codex' | 'antigravity', SharedSession[]> = {
+      both: [],
+      codex: [],
+      antigravity: [],
+    };
     for (const s of items) {
-      const btn = el('button', 'session-card');
-      btn.type = 'button';
-      if (selection?.mode === 'shared' && selection.sharedId === s.shared_id) {
-        btn.classList.add('selected');
-      }
-      const top = el('div', 'card-top');
-      const titleWrap = el('div', 'card-title-wrap');
       const contrib: AppKind[] =
         s.contributing_apps && s.contributing_apps.length > 0
           ? s.contributing_apps
           : Array.from(new Set(s.bindings.map((b) => b.app_kind)));
-      titleWrap.appendChild(createOriginIcons(contrib));
-      titleWrap.appendChild(el('span', 'card-title', s.title));
-      top.appendChild(titleWrap);
-      if (s.lock?.locked && s.lock.lease) {
-        const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
-        const dtag = s.lock.lease.holder_device_name ? `@${s.lock.lease.holder_device_name}` : '';
-        top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}${dtag}`));
-      }
-      btn.appendChild(top);
-
-      const meta = el('div', 'card-meta');
-      for (const b of s.bindings) {
-        const cls = b.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy';
-        const sym = b.sync_state === 'behind' ? `↻${b.unsynced_peer_events || ''}` : '✓';
-        const lbl = b.app_kind === 'codex' ? 'Codex' : 'AGY';
-        const dtag = b.device_name ? `@${b.device_name}` : '';
-        meta.appendChild(el('span', cls, `${lbl}${dtag} #${shortId(b.native_id)} ${sym}`));
-      }
-      if (s.repo_fingerprint) {
-        meta.appendChild(el('span', 'mono', s.repo_fingerprint));
-      } else if (s.workspace_path) {
-        meta.appendChild(el('span', 'mono', baseName(s.workspace_path)));
-      }
-      meta.appendChild(el('span', '', relTime(s.updated_at_ms)));
-      btn.appendChild(meta);
-
-      btn.addEventListener('click', () => selectSession({ mode: 'shared', sharedId: s.shared_id }));
-      sessionListEl.appendChild(btn);
+      const hasCx = contrib.includes('codex');
+      const hasAg = contrib.includes('antigravity');
+      if (hasCx && hasAg) buckets.both.push(s);
+      else if (hasCx) buckets.codex.push(s);
+      else buckets.antigravity.push(s);
     }
+
+    const folderSpecs: Array<{ key: 'both' | 'codex' | 'antigravity'; label: string; apps: AppKind[] }> = [
+      { key: 'both', label: 'Codex + Antigravity', apps: ['codex', 'antigravity'] },
+      { key: 'codex', label: 'Codex', apps: ['codex'] },
+      { key: 'antigravity', label: 'Antigravity', apps: ['antigravity'] },
+    ];
+    const activeSpecs = folderSpecs.filter((f) => buckets[f.key].length > 0);
+
+    const toolbar = el('div', 'folder-toolbar');
+    toolbar.appendChild(el('span', 'folder-toolbar-hint', `${items.length} synced in ${activeSpecs.length} folder(s)`));
+    const toggleAllBtn = el('button', 'btn btn-ghost btn-xs');
+    toggleAllBtn.type = 'button';
+    const syncToggleBtnLabel = () => {
+      const allOpen = activeSpecs.every((f) => folderOpenState[f.key]);
+      toggleAllBtn.setAttribute('aria-expanded', String(allOpen));
+      toggleAllBtn.textContent = allOpen ? 'Collapse all' : 'Expand all';
+    };
+    syncToggleBtnLabel();
+    toolbar.appendChild(toggleAllBtn);
+    sessionListEl.appendChild(toolbar);
+
+    const folderGroup = el('section', 'session-folders');
+    folderGroup.setAttribute('aria-label', 'Synced session folders');
+    const detailEls: Array<{ key: 'both' | 'codex' | 'antigravity'; det: HTMLDetailsElement }> = [];
+
+    for (const spec of activeSpecs) {
+      const list = buckets[spec.key];
+      const det = document.createElement('details');
+      det.className = 'origin-folder';
+      det.open = folderOpenState[spec.key];
+
+      const summary = document.createElement('summary');
+      summary.appendChild(createOriginIcons(spec.apps, true));
+      summary.appendChild(el('span', 'folder-label', spec.label));
+      summary.appendChild(el('span', 'folder-count', String(list.length)));
+      det.appendChild(summary);
+
+      det.addEventListener('toggle', () => {
+        folderOpenState[spec.key] = det.open;
+        syncToggleBtnLabel();
+      });
+
+      const body = el('div', 'folder-body');
+      for (const s of list) {
+        const btn = el('button', 'session-card');
+        btn.type = 'button';
+        if (selection?.mode === 'shared' && selection.sharedId === s.shared_id) {
+          btn.classList.add('selected');
+        }
+        const top = el('div', 'card-top');
+        const titleWrap = el('div', 'card-title-wrap');
+        titleWrap.appendChild(createOriginIcons(spec.apps, true));
+        titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(s.title)));
+        top.appendChild(titleWrap);
+        if (s.lock?.locked && s.lock.lease) {
+          const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
+          const dtag = s.lock.lease.holder_device_name ? `@${s.lock.lease.holder_device_name}` : '';
+          top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}${dtag}`));
+        }
+        btn.appendChild(top);
+
+        const meta = el('div', 'card-meta');
+        for (const b of s.bindings) {
+          const cls = b.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy';
+          const sym = b.sync_state === 'behind' ? `↻${b.unsynced_peer_events || ''}` : '✓';
+          const lbl = b.app_kind === 'codex' ? 'Codex' : 'AGY';
+          const dtag = b.device_name ? `@${b.device_name}` : '';
+          meta.appendChild(el('span', cls, `${lbl}${dtag} #${shortId(b.native_id)} ${sym}`));
+        }
+        if (s.repo_fingerprint) {
+          meta.appendChild(el('span', 'mono', s.repo_fingerprint));
+        } else if (s.workspace_path) {
+          meta.appendChild(el('span', 'mono', baseName(s.workspace_path)));
+        }
+        meta.appendChild(el('span', '', relTime(s.updated_at_ms)));
+        btn.appendChild(meta);
+        btn.addEventListener('click', () => selectSession({ mode: 'shared', sharedId: s.shared_id }));
+        body.appendChild(btn);
+      }
+
+      det.appendChild(body);
+      folderGroup.appendChild(det);
+      detailEls.push({ key: spec.key, det });
+    }
+
+    toggleAllBtn.addEventListener('click', () => {
+      const expand = toggleAllBtn.getAttribute('aria-expanded') !== 'true';
+      for (const item of detailEls) {
+        folderOpenState[item.key] = expand;
+        item.det.open = expand;
+      }
+      syncToggleBtnLabel();
+    });
+
+    sessionListEl.appendChild(folderGroup);
     return;
   }
 
@@ -692,7 +835,7 @@ function renderList(): void {
         ? linkedShared.contributing_apps
         : [item.app_kind];
     titleWrap.appendChild(createOriginIcons(itemApps));
-    titleWrap.appendChild(el('span', 'card-title', item.title));
+    titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(item.title)));
     top.appendChild(titleWrap);
     if (item.shared_id) {
       top.appendChild(el('span', 'pill pill-muted', linkedShared?.origin_badge || '⇄ Linked'));
@@ -1304,7 +1447,7 @@ async function boot(): Promise<void> {
       connPill.textContent = 'MCP App · Live';
       connPill.className = 'status-chip live-agy';
       modeSubtitle.textContent = 'Antigravity Embedded MCP App Console';
-      await refreshAll();
+      await Promise.all([loadRealAppIcons(), refreshAll()]);
       // Poll gently in iframe mode (CSP blocks EventSource)
       window.setInterval(() => {
         refreshAll().catch(() => {});
@@ -1320,7 +1463,7 @@ async function boot(): Promise<void> {
   connPill.textContent = 'Daemon SSE · Live';
   connPill.className = 'status-chip live-codex';
   modeSubtitle.textContent = 'Standalone Companion Console (Codex / SSH)';
-  await refreshAll();
+  await Promise.all([loadRealAppIcons(), refreshAll()]);
 
   if (bridgeToken && typeof EventSource !== 'undefined') {
     const es = new EventSource(`/api/events/stream?token=${encodeURIComponent(bridgeToken)}`);

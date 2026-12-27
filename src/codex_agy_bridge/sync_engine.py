@@ -276,6 +276,12 @@ class SyncEngine:
             events = self.codex.read_thread_events(native_id)
         elif app_kind == APP_ANTIGRAVITY:
             skip_hashes = self.store.get_agy_mirrored_user_hashes(native_id)
+            # Also exclude any user text already authored by a peer app in this shared session (anti-echo)
+            for ev in self.store.list_events(shared_id=shared_id, limit=500):
+                if ev.get("role") == "user" and ev.get("origin_app") != APP_ANTIGRAVITY:
+                    h = hash_user_text(str(ev.get("content_md") or ""))
+                    if h:
+                        skip_hashes.add(h)
             events = self.agy.read_conversation_events(
                 native_id,
                 explicit_transcript_path=explicit_transcript_path,
@@ -311,6 +317,11 @@ class SyncEngine:
                 all_events.extend(self.codex.read_thread_events(b["native_id"]))
             elif b["app_kind"] == APP_ANTIGRAVITY:
                 skip_hashes = self.store.get_agy_mirrored_user_hashes(b["native_id"])
+                for ev in self.store.list_events(shared_id=shared_id, limit=500):
+                    if ev.get("role") == "user" and ev.get("origin_app") != APP_ANTIGRAVITY:
+                        h = hash_user_text(str(ev.get("content_md") or ""))
+                        if h:
+                            skip_hashes.add(h)
                 all_events.extend(self.agy.read_conversation_events(b["native_id"], skip_user_hashes=skip_hashes))
         self._stamp_local_event_metadata(shared_id, all_events)
         all_events.sort(key=lambda e: (int(e.get("created_at_ms") or 0), str(e.get("dedup_key") or "")))
@@ -360,19 +371,28 @@ class SyncEngine:
         meta = self.agy.get_conversation_meta(conversation_id)
         return bool(meta is not None and int(meta.get("step_count") or 0) == 0)
 
+    @staticmethod
+    def _origin_bucket(contributing_apps: List[str]) -> str:
+        present = {str(a) for a in (contributing_apps or []) if a}
+        if APP_CODEX in present and APP_ANTIGRAVITY in present:
+            return "both"
+        if APP_CODEX in present:
+            return "codex"
+        if APP_ANTIGRAVITY in present:
+            return "antigravity"
+        return "both"
+
     def sync_session_title_badges(
         self,
         shared_id: str,
         force: bool = False,
     ) -> Dict[str, Any]:
-        """Synchronize native conversation titles on both apps to show active origin icons.
+        """Synchronize native sidebar titles (foreign-only single-glyph badges) & foldable folders.
 
-        - Codex-only edits       -> `🟢 <title>`
-        - Antigravity-only edits -> `🟣 <title>`
-        - Both apps have edited  -> `🟢🟣 <title>`
-
-        Uses a local metadata cache so native rename RPCs only fire when the icon/title
-        actually changes (e.g. when the second app contributes its first turn).
+        - Inside Antigravity: AGY-only -> clean title; Codex-only -> `❖ <title>`; Both -> `⇄ <title>`
+        - Inside Codex      : Codex-only -> clean title; AGY-only -> `✦ <title>`; Both -> `⇄ <title>`
+          plus automatically organizes synced Codex threads into foldable Codex Desktop sections
+          (`❖ Codex`, `✦ Antigravity`, `⇄ Codex + Antigravity`) while preserving user-pinned threads!
         """
         sess = self.store.get_shared_session(shared_id)
         if not sess:
@@ -389,8 +409,11 @@ class SyncEngine:
             }
 
         contributing = self.store.get_contributing_apps(shared_id)
-        badged_title = format_badged_session_title(str(sess.get("title") or ""), contributing)
+        base_title = str(sess.get("title") or "")
+        neutral_title = format_badged_session_title(base_title, contributing)
         badge = origin_icon_for_apps(contributing)
+        bucket = self._origin_bucket(contributing)
+        rcfg = self.config.load_remote_config()
         my_did = self.store.device["device_id"]
         updated: List[Dict[str, Any]] = []
 
@@ -399,34 +422,52 @@ class SyncEngine:
                 continue
             app_kind = str(b["app_kind"])
             native_id = str(b["native_id"])
+            app_title = format_badged_session_title(base_title, contributing, target_app=app_kind)
             cache_key = f"title_badge:{app_kind}:{native_id}"
             prev_applied = self.store.get_meta(cache_key, "")
-            if not force and prev_applied == badged_title:
-                continue
 
             if app_kind == APP_ANTIGRAVITY:
-                if self.agy.has_ls_credentials:
-                    ok = self.agy.update_conversation_title(native_id, badged_title)
+                if self.agy.has_ls_credentials and (force or prev_applied != app_title):
+                    ok = self.agy.update_conversation_title(native_id, app_title)
                     if ok:
-                        self.store.set_meta(cache_key, badged_title)
-                    updated.append({"app_kind": APP_ANTIGRAVITY, "native_id": native_id, "ok": ok, "title": badged_title})
+                        self.store.set_meta(cache_key, app_title)
+                    updated.append({"app_kind": APP_ANTIGRAVITY, "native_id": native_id, "ok": ok, "title": app_title})
+                # Optional: assign to user-configured Antigravity native conversation group
+                target_gid = str((rcfg.agy_group_ids or {}).get(bucket) or "").strip()
+                if target_gid and self.agy.has_ls_credentials:
+                    g_key = f"agy_group:{native_id}"
+                    if force or self.store.get_meta(g_key, "") != target_gid:
+                        if self.agy.update_conversation_group(native_id, target_gid):
+                            self.store.set_meta(g_key, target_gid)
             elif app_kind == APP_CODEX:
-                if self.config.codex_bin:
-                    res = self.codex.set_thread_name(native_id, badged_title)
+                touched_cx = False
+                if self.config.codex_bin and (force or prev_applied != app_title):
+                    res = self.codex.set_thread_name(native_id, app_title)
                     if res.get("ok"):
-                        self.store.set_meta(cache_key, badged_title)
-                        # thread/name/set bumps updated_at; re-align canonical timestamps so sorting stays accurate
-                        s_c, s_u = self._canonical_session_timestamps(shared_id)
-                        if s_c > 0 or s_u > 0:
-                            self.codex.sync_thread_timestamps(native_id, created_at_ms=s_c, updated_at_ms=s_u)
-                    updated.append({"app_kind": APP_CODEX, "native_id": native_id, "title": badged_title, **res})
+                        self.store.set_meta(cache_key, app_title)
+                        touched_cx = True
+                    updated.append({"app_kind": APP_CODEX, "native_id": native_id, "title": app_title, **res})
+                if rcfg.codex_sections_enabled and self.config.codex_bin:
+                    sec_key = f"codex_section:{native_id}"
+                    if force or self.store.get_meta(sec_key, "") != bucket:
+                        sres = self.codex.assign_thread_section(native_id, bucket)
+                        if sres.get("ok"):
+                            self.store.set_meta(sec_key, bucket)
+                            if sres.get("moved"):
+                                touched_cx = True
+                if touched_cx:
+                    # thread/name/set or section move can bump updated_at; re-align canonical timestamps!
+                    s_c, s_u = self._canonical_session_timestamps(shared_id)
+                    if s_c > 0 or s_u > 0:
+                        self.codex.sync_thread_timestamps(native_id, created_at_ms=s_c, updated_at_ms=s_u)
 
         return {
             "ok": True,
             "shared_id": shared_id,
             "contributing_apps": contributing,
             "origin_badge": badge,
-            "badged_title": badged_title,
+            "origin_bucket": bucket,
+            "badged_title": neutral_title,
             "updated": updated,
         }
 
@@ -1010,7 +1051,7 @@ class SyncEngine:
                     {
                         "agy_id": c["native_id"],
                         "title": c["title"],
-                        "planned_title": format_badged_session_title(c["title"], [APP_ANTIGRAVITY]),
+                        "planned_title": format_badged_session_title(c["title"], [APP_ANTIGRAVITY], target_app=APP_CODEX),
                     }
                     for c in (unbound_agy if direction in ("both", "to_codex") else [])
                 ],
@@ -1018,7 +1059,7 @@ class SyncEngine:
                     {
                         "codex_id": t["native_id"],
                         "title": t["title"],
-                        "planned_title": format_badged_session_title(t["title"], [APP_CODEX]),
+                        "planned_title": format_badged_session_title(t["title"], [APP_CODEX], target_app=APP_ANTIGRAVITY),
                     }
                     for t in (unbound_codex if direction in ("both", "to_antigravity") else [])
                 ],
@@ -1048,14 +1089,15 @@ class SyncEngine:
             has_local_cx = any(b["app_kind"] == APP_CODEX for b in local_bindings)
             has_local_ag = any(b["app_kind"] == APP_ANTIGRAVITY for b in local_bindings)
             contributing = self.store.get_contributing_apps(sid)
-            badged_title = format_badged_session_title(str(s_fresh.get("title") or ""), contributing)
+            badged_title_cx = format_badged_session_title(str(s_fresh.get("title") or ""), contributing, target_app=APP_CODEX)
+            badged_title_ag = format_badged_session_title(str(s_fresh.get("title") or ""), contributing, target_app=APP_ANTIGRAVITY)
 
             if not has_local_cx and direction in ("both", "to_codex"):
                 all_ev = self.store.list_events(shared_id=sid, limit=200)
                 s_c, s_u = self._canonical_session_timestamps(sid)
                 created_cx = self.codex.create_thread_with_context(
                     cwd=s_ws,
-                    title=badged_title,
+                    title=badged_title_cx,
                     mirror_events=all_ev if self.config.mirror_codex_native else None,
                     shared_id=sid,
                     project_id=codex_pid or None,
@@ -1071,7 +1113,7 @@ class SyncEngine:
                         originator="codex-agy-bridge",
                         synced_seq=all_ev[-1]["seq"] if all_ev else 0,
                     )
-                    self.store.set_meta(f"title_badge:{APP_CODEX}:{tid}", badged_title)
+                    self.store.set_meta(f"title_badge:{APP_CODEX}:{tid}", badged_title_cx)
                 elif created_cx.get("error"):
                     errors.append({"shared_id": sid, "step": "create_missing_codex", "error": created_cx["error"]})
 
@@ -1079,7 +1121,7 @@ class SyncEngine:
                 all_ev = self.store.list_events(shared_id=sid, limit=500)
                 created_ag = self._create_agy_peer_conversation(
                     shared_id=sid,
-                    title=badged_title,
+                    title=badged_title_ag,
                     project_id=resolved_pid,
                     workspace_path=s_ws,
                     events=all_ev,
@@ -1132,7 +1174,7 @@ class SyncEngine:
                 if s_u <= 0:
                     s_u = int(c.get("updated_at_ms") or s_c)
                 contributing = self.store.get_contributing_apps(sid) or [APP_ANTIGRAVITY]
-                badged_title = format_badged_session_title(base_title, contributing)
+                badged_title = format_badged_session_title(base_title, contributing, target_app=APP_CODEX)
 
                 created_cx = self.codex.create_thread_with_context(
                     cwd=c_ws,
@@ -1198,7 +1240,7 @@ class SyncEngine:
                 all_ev = self.store.list_events(shared_id=sid, limit=500)
                 _, s_u = self._canonical_session_timestamps(sid)
                 contributing = self.store.get_contributing_apps(sid) or [APP_CODEX]
-                badged_title = format_badged_session_title(base_title, contributing)
+                badged_title = format_badged_session_title(base_title, contributing, target_app=APP_ANTIGRAVITY)
 
                 created_ag = self._create_agy_peer_conversation(
                     shared_id=sid,
@@ -1985,7 +2027,7 @@ class SyncEngine:
         ws = workspace_path or session.get("workspace_path") or ""
         base_title = strip_origin_title_prefix(session.get("title") or "") or f"Shared {short_id(shared_id)}"
         contributing = self.store.get_contributing_apps(shared_id)
-        badged_title = format_badged_session_title(base_title, contributing)
+        badged_title = format_badged_session_title(base_title, contributing, target_app=target_app)
 
         if target_app == APP_CODEX:
             s_c, s_u = self._canonical_session_timestamps(shared_id)

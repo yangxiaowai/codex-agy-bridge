@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -53,7 +55,9 @@ def _seed_agy_summaries(agy_home: Path, rows: list[tuple[str, str, str, str]]) -
         )
         """
     )
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
     for idx, (cid, title, ws, pid) in enumerate(rows, start=1):
+        iso = (now_dt - datetime.timedelta(minutes=10 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn.execute(
             """
             INSERT OR REPLACE INTO conversation_summaries VALUES (
@@ -64,10 +68,10 @@ def _seed_agy_summaries(agy_home: Path, rows: list[tuple[str, str, str, str]]) -
                 cid,
                 title,
                 title,
-                f"2026-12-27T08:0{idx}:00Z",
+                iso,
                 json.dumps([f"file://{ws}"]),
                 pid,
-                f"2026-12-27T08:0{idx}:00Z",
+                iso,
             ),
         )
     conn.commit()
@@ -91,13 +95,14 @@ def _seed_codex_state_and_rollout(codex_home: Path, rows: list[tuple[str, str, s
     )
     sess_dir = codex_home / "sessions" / "2026" / "12" / "27"
     sess_dir.mkdir(parents=True, exist_ok=True)
+    now_sec = int(time.time())
     for idx, (tid, title, cwd, umsg) in enumerate(rows, start=1):
         rpath = sess_dir / f"rollout-2026-12-27T08-0{idx}-00-{tid}.jsonl"
         with open(rpath, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"timestamp": "2026-12-27T08:00:00Z", "ordinal": 0, "type": "session_meta", "payload": {"id": tid, "cwd": cwd}}) + "\n")
             fh.write(json.dumps({"timestamp": "2026-12-27T08:00:01Z", "ordinal": 1, "type": "response_item", "payload": {"type": "message", "id": f"m-u-{idx}", "role": "user", "content": [{"type": "input_text", "text": umsg}]}}) + "\n")
             fh.write(json.dumps({"timestamp": "2026-12-27T08:00:02Z", "ordinal": 2, "type": "response_item", "payload": {"type": "message", "id": f"m-a-{idx}", "role": "assistant", "content": [{"type": "output_text", "text": f"Codex answered: {umsg}"}]}}) + "\n")
-        ts = 1798360000 + idx * 10
+        ts = now_sec - (600 - idx * 10)
         conn.execute(
             """
             INSERT OR REPLACE INTO threads VALUES (
@@ -151,12 +156,23 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY]), ORIGIN_ICON_AGY)
         self.assertEqual(origin_icon_for_apps([APP_CODEX, APP_ANTIGRAVITY]), ORIGIN_ICON_BOTH)
         self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY, APP_CODEX]), ORIGIN_ICON_BOTH)
-        # Strips both new [Codex·AGY] micro-tags and any legacy 🟢🟣⇄ prefixes
+        # Foreign-only rule: same-app native single-origin chats carry ZERO prefix!
+        self.assertEqual(origin_icon_for_apps([APP_CODEX], target_app=APP_CODEX), "")
+        self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY], target_app=APP_ANTIGRAVITY), "")
+        self.assertEqual(origin_icon_for_apps([APP_CODEX], target_app=APP_ANTIGRAVITY), "❖")
+        self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY], target_app=APP_CODEX), "✦")
+        self.assertEqual(origin_icon_for_apps([APP_CODEX, APP_ANTIGRAVITY], target_app=APP_CODEX), "⇄")
+        self.assertEqual(origin_icon_for_apps([APP_CODEX, APP_ANTIGRAVITY], target_app=APP_ANTIGRAVITY), "⇄")
+        # Strips all legacy & new prefixes cleanly
         self.assertEqual(strip_origin_title_prefix("🟢🟣 ⇄ 设计论文主图"), "设计论文主图")
         self.assertEqual(strip_origin_title_prefix("[Codex·AGY] 设计论文主图"), "设计论文主图")
         self.assertEqual(strip_origin_title_prefix("[AGY] 论文主图"), "论文主图")
-        self.assertEqual(format_badged_session_title("[AGY] 设计论文主图", [APP_CODEX, APP_ANTIGRAVITY]), "[Codex·AGY] 设计论文主图")
-        self.assertEqual(format_badged_session_title("🟢 API 重构", [APP_CODEX]), "[Codex] API 重构")
+        self.assertEqual(strip_origin_title_prefix("❖ 论文主图"), "论文主图")
+        self.assertEqual(strip_origin_title_prefix("✦ 论文主图"), "论文主图")
+        self.assertEqual(format_badged_session_title("[AGY] 设计论文主图", [APP_CODEX, APP_ANTIGRAVITY]), "⇄ 设计论文主图")
+        self.assertEqual(format_badged_session_title("🟢 API 重构", [APP_CODEX], target_app=APP_ANTIGRAVITY), "❖ API 重构")
+        self.assertEqual(format_badged_session_title("[Codex] API 重构", [APP_CODEX], target_app=APP_CODEX), "API 重构")
+        self.assertEqual(format_badged_session_title("[AGY] API 重构", [APP_ANTIGRAVITY], target_app=APP_ANTIGRAVITY), "API 重构")
 
     def test_shared_project_merging_same_folder_diff_names_and_same_name_diff_folders(self) -> None:
         # Case 1: SAME folder, DIFFERENT app names (Codex: "单词记忆程序", Antigravity: "kaoyan-vocab")
@@ -226,8 +242,8 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertTrue(dry["ok"])
         self.assertEqual(len(dry["to_mirror_to_codex"]), 1)
         self.assertEqual(len(dry["to_mirror_to_antigravity"]), 1)
-        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "[AGY] ERP 权限设计")
-        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "[Codex] ERP 库存接口")
+        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "✦ ERP 权限设计")
+        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "❖ ERP 库存接口")
 
     def test_project_discovery_dry_run_sync_and_dynamic_dual_icon_upgrade(self) -> None:
         # Seed Project Alpha (1 Codex-only + 1 AGY-only) and Project Beta (1 AGY-only, must remain untouched!)
@@ -259,8 +275,8 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         dry = self.engine.sync_project(str(self.proj_a), dry_run=True)
         self.assertTrue(dry["ok"])
         self.assertEqual(dry["resolved_project_id"], "proj-alpha-uuid")
-        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "[AGY] Zotero 论文下载")
-        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "[Codex] 设计主图 Fig.1")
+        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "✦ Zotero 论文下载")
+        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "❖ 设计主图 Fig.1")
         self.assertEqual(len(self.engine.store.list_shared_sessions()), 0)
 
         # 4. Execute bidirectional sync_project on Project Alpha (mocking external RPC creates & renames)
@@ -279,12 +295,14 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
             created_agy.append({"cid": cid, **kw})
             return {"ok": True, "conversation_id": cid}
 
+        section_moves: list[tuple[str, str]] = []
         with (
             mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
             mock.patch.object(self.engine.codex, "ensure_project", return_value={"ok": True, "project_id": "cx-proj-alpha"}),
             mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_create_cx),
             mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_create_ag),
             mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
+            mock.patch.object(self.engine.codex, "assign_thread_section", side_effect=lambda t, b: (section_moves.append((t, b)), {"ok": True, "moved": True})[1]),
             mock.patch.object(self.engine.agy, "update_conversation_title", side_effect=lambda c, n: (renamed_agy.append((c, n)), True)[1]),
         ):
             res = self.engine.sync_project(str(self.proj_a))
@@ -294,12 +312,13 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(res["summary"]["to_antigravity"], 1)
         self.assertEqual(res["summary"]["errors"], 0)
 
-        # Verify AGY -> Codex got [AGY] badge, Codex projectId, and mirrored events
-        self.assertEqual(created_codex[0]["title"], "[AGY] Zotero 论文下载")
+        # Verify AGY -> Codex got sleek `✦` badge, foldable section `antigravity`, Codex projectId, and mirrored events
+        self.assertEqual(created_codex[0]["title"], "✦ Zotero 论文下载")
         self.assertEqual(created_codex[0]["project_id"], "cx-proj-alpha")
         self.assertEqual(len(created_codex[0]["mirror_events"]), 2)
-        # Verify Codex -> AGY got [Codex] badge, clean Turn-1 prompt for atomic multi-turn hydration, and exact projectId!
-        self.assertEqual(created_agy[0]["title"], "[Codex] 设计主图 Fig.1")
+        self.assertIn((created_codex[0]["tid"], "antigravity"), section_moves)
+        # Verify Codex -> AGY got sleek `❖` badge, clean Turn-1 prompt for atomic multi-turn hydration, and exact projectId!
+        self.assertEqual(created_agy[0]["title"], "❖ 设计主图 Fig.1")
         self.assertEqual(created_agy[0]["prompt_text"], "画一张论文主图")
         self.assertEqual(created_agy[0]["project_id"], "proj-alpha-uuid")
 
@@ -310,6 +329,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
             mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_create_cx),
             mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_create_ag),
             mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
+            mock.patch.object(self.engine.codex, "assign_thread_section", return_value={"ok": True, "unchanged": True}),
             mock.patch.object(self.engine.agy, "update_conversation_title", side_effect=lambda c, n: (renamed_agy.append((c, n)), True)[1]),
         ):
             res2 = self.engine.sync_project(str(self.proj_a))
@@ -331,9 +351,11 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         )
         renamed_codex.clear()
         renamed_agy.clear()
+        section_moves.clear()
         with (
             mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
             mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
+            mock.patch.object(self.engine.codex, "assign_thread_section", side_effect=lambda t, b: (section_moves.append((t, b)), {"ok": True, "moved": True})[1]),
             mock.patch.object(self.engine.agy, "update_conversation_title", side_effect=lambda c, n: (renamed_agy.append((c, n)), True)[1]),
         ):
             process_agy_hook(
@@ -342,13 +364,14 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
                 engine=self.engine,
             )
 
-        # BOTH apps' titles MUST now automatically upgrade from [Codex] -> [Codex·AGY]!
+        # BOTH apps' titles MUST now automatically upgrade to `⇄` AND Codex thread moves into `both` foldable section!
         sess_after = self.engine.store.get_shared_session(sid_codex_origin)
         self.assertEqual(sess_after["origin_badge"], ORIGIN_ICON_BOTH)
         self.assertEqual(sess_after["contributing_apps"], [APP_CODEX, APP_ANTIGRAVITY])
-        self.assertEqual(sess_after["badged_title"], "[Codex·AGY] 设计主图 Fig.1")
-        self.assertIn(("cx-alpha-1", "[Codex·AGY] 设计主图 Fig.1"), renamed_codex)
-        self.assertIn((mirrored_agy_cid, "[Codex·AGY] 设计主图 Fig.1"), renamed_agy)
+        self.assertEqual(sess_after["badged_title"], "⇄ 设计主图 Fig.1")
+        self.assertIn(("cx-alpha-1", "⇄ 设计主图 Fig.1"), renamed_codex)
+        self.assertIn((mirrored_agy_cid, "⇄ 设计主图 Fig.1"), renamed_agy)
+        self.assertIn(("cx-alpha-1", "both"), section_moves)
 
     def test_auto_sync_toggle_daemon_api_and_sweep(self) -> None:
         import urllib.request
@@ -381,6 +404,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
                 side_effect=lambda **kw: (created_ag.append(kw["title"]), {"ok": True, "conversation_id": f"ag-new-{len(created_ag)}"})[1],
             ),
             mock.patch.object(self.engine.codex, "set_thread_name", return_value={"ok": True}),
+            mock.patch.object(self.engine.codex, "assign_thread_section", return_value={"ok": True, "moved": True}),
             mock.patch.object(self.engine.agy, "update_conversation_title", return_value=True),
         ):
             # 1. Configure Auto-Sync ON & run sweep
@@ -392,8 +416,8 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
             self.assertTrue(pass_res["ok"])
             self.assertEqual(pass_res["summary"]["to_codex"], 1)
             self.assertEqual(pass_res["summary"]["to_antigravity"], 1)
-            self.assertEqual(created_cx[0], "[AGY] 自动同步测试对话")
-            self.assertEqual(created_ag[0], "[Codex] 自动同步测试线程")
+            self.assertEqual(created_cx[0], "✦ 自动同步测试对话")
+            self.assertEqual(created_ag[0], "❖ 自动同步测试线程")
             # Merged shared project persisted!
             self.assertGreaterEqual(len(self.engine.store.list_saved_shared_projects()), 1)
 
@@ -530,6 +554,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
             mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_cx),
             mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_ag),
             mock.patch.object(self.engine.codex, "set_thread_name", return_value={"ok": True}),
+            mock.patch.object(self.engine.codex, "assign_thread_section", return_value={"ok": True, "moved": True}),
             mock.patch.object(self.engine.agy, "update_conversation_title", return_value=True),
         ):
             res = self.engine.sync_project(str(self.proj_a))
@@ -539,7 +564,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         # with clean Turn-1 user prompts (no ugly Synced banner or raw HTML comment)!
         self.assertEqual(
             [t for t, _ in created_ag_records],
-            ["[Codex] Oldest Codex Task", "[Codex] Middle Codex Task", "[Codex] Newest Codex Task"],
+            ["❖ Oldest Codex Task", "❖ Middle Codex Task", "❖ Newest Codex Task"],
         )
         self.assertEqual(
             [p for _, p in created_ag_records],
@@ -550,7 +575,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         # AGY -> Codex creation MUST also be oldest -> newest!
         self.assertEqual(
             created_cx_order,
-            ["[AGY] Oldest AGY Task", "[AGY] Middle AGY Task", "[AGY] Newest AGY Task"],
+            ["✦ Oldest AGY Task", "✦ Middle AGY Task", "✦ Newest AGY Task"],
         )
 
 

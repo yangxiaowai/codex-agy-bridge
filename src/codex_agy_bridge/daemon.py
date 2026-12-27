@@ -226,6 +226,20 @@ class BridgeDaemon:
                     self.wfile.write(raw)
                     return
 
+                if path in ("/api/app_icon/codex", "/api/app_icon/antigravity"):
+                    kind = path.rsplit("/", 1)[-1]
+                    raw_png = daemon.config.resolve_local_app_icon_png(kind)
+                    if not raw_png:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"No local icon for {kind}"})
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_png)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(raw_png)
+                    return
+
                 if not self._is_local_authorized(qs):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
                     return
@@ -250,6 +264,7 @@ class BridgeDaemon:
                             "remote_mode": remote_cfg.mode,
                             "mirror_codex_native": daemon.config.mirror_codex_native,
                             "agy_live_push": daemon.config.agy_live_push,
+                            "app_icons": daemon.config.get_local_app_icon_data_urls(),
                             "auto_sync": daemon.engine.get_auto_sync_status(running=daemon._auto_sync_running),
                         },
                     )
@@ -436,6 +451,20 @@ class BridgeDaemon:
                 if not self._is_loopback_client() or not self._check_local_host():
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Local loopback access only"})
                     return
+                if path in ("/api/app_icon/codex", "/api/app_icon/antigravity"):
+                    kind = path.rsplit("/", 1)[-1]
+                    raw_png = daemon.config.resolve_local_app_icon_png(kind)
+                    if not raw_png:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"No local icon for {kind}"})
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw_png)))
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    self.wfile.write(raw_png)
+                    return
+
                 if not self._is_local_authorized(qs):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
                     return

@@ -151,7 +151,7 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "后续指令"    # 锁定期间安全排队
 ./bin/codex-agy-bridge auto-sync on|off|status|run                      # 开启/关闭/查看全自动双向同步（也可在界面顶部直接拨动开关）
 ./bin/codex-agy-bridge projects                                         # 查看自动合并后的共享项目列表（支持同目录异名/同名合并）
-./bin/codex-agy-bridge sync-project [项目路径或名称] [--dry-run]          # 一键共享项目并同步旗下会话，自动打 [Codex]/[AGY]/[Codex·AGY] 微标
+./bin/codex-agy-bridge sync-project [项目路径或名称] [--dry-run]          # 一键共享项目并同步旗下会话，自动分入折叠分组并标记 ❖/✦/⇄ 极简符号
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并原生镜像对话气泡到对端
 ./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]    # 立即触发本地原生会话镜像与时间戳对齐
 ./bin/codex-agy-bridge mirror --agy-live-push on|off                    # 开关 Antigravity 零 Token 即时内容填充（默认已开启）

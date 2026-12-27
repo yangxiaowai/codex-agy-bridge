@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import platform
@@ -155,6 +156,8 @@ class RemoteSyncConfig:
     auto_sync_max_projects: int = 12
     auto_sync_max_per_project: int = 15
     auto_sync_recent_hours: float = 24.0
+    codex_sections_enabled: bool = True
+    agy_group_ids: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -174,10 +177,14 @@ class RemoteSyncConfig:
             "auto_sync_max_projects": self.auto_sync_max_projects,
             "auto_sync_max_per_project": self.auto_sync_max_per_project,
             "auto_sync_recent_hours": self.auto_sync_recent_hours,
+            "codex_sections_enabled": self.codex_sections_enabled,
+            "agy_group_ids": dict(self.agy_group_ids or {}),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RemoteSyncConfig":
+        raw_groups = data.get("agy_group_ids")
+        groups = {str(k): str(v) for k, v in raw_groups.items() if v} if isinstance(raw_groups, dict) else {}
         return cls(
             mode=str(data.get("mode") or "standalone"),
             hub_host=str(data.get("hub_host") or "127.0.0.1"),
@@ -195,6 +202,8 @@ class RemoteSyncConfig:
             auto_sync_max_projects=max(1, int(data.get("auto_sync_max_projects") or 12)),
             auto_sync_max_per_project=max(1, int(data.get("auto_sync_max_per_project") or 15)),
             auto_sync_recent_hours=max(0.0, float(data.get("auto_sync_recent_hours", 24.0))),
+            codex_sections_enabled=bool(data.get("codex_sections_enabled", True)),
+            agy_group_ids=groups,
         )
 
 
@@ -311,6 +320,75 @@ class BridgeConfig:
     @property
     def logs_dir(self) -> Path:
         return self.bridge_home / "logs"
+
+    @property
+    def icon_cache_dir(self) -> Path:
+        return self.bridge_home / "icon-cache"
+
+    def resolve_local_app_icon_png(self, app_kind: str) -> Optional[bytes]:
+        """Extract and cache a 48x48 PNG from the locally installed macOS Codex / Antigravity app bundle.
+
+        Strictly reads the user's own installed .app icons at runtime via macOS `sips` so the
+        open-source repository never ships proprietary brand rasters (falls back cleanly to SVG).
+        """
+        if app_kind not in ("codex", "antigravity"):
+            return None
+        cache_file = self.icon_cache_dir / f"{app_kind}.png"
+        if cache_file.is_file() and cache_file.stat().st_size > 100:
+            try:
+                return cache_file.read_bytes()
+            except OSError:
+                pass
+        if platform.system() != "Darwin":
+            return None
+
+        if app_kind == "antigravity":
+            candidates = (
+                "/Applications/Antigravity.app/Contents/Resources/icon.icns",
+                os.path.expanduser("~/Applications/Antigravity.app/Contents/Resources/icon.icns"),
+                "/Applications/CodexBar.app/Contents/Resources/Brand-ProviderIcon-antigravity.png",
+            )
+        else:
+            candidates = (
+                "/Applications/Codex.app/Contents/Resources/AppIcon.icns",
+                "/Applications/Codex.app/Contents/Resources/icon.icns",
+                os.path.expanduser("~/Applications/Codex.app/Contents/Resources/AppIcon.icns"),
+                "/Applications/CodexBar.app/Contents/Resources/Brand-ProviderIcon-codex.png",
+                "/Applications/ChatGPT.app/Contents/Resources/AppIcon.icns",
+            )
+        src = next((p for p in candidates if os.path.isfile(p)), None)
+        if not src:
+            return None
+
+        sips_bin = shutil.which("sips") or "/usr/bin/sips"
+        if not os.path.isfile(sips_bin):
+            return None
+        try:
+            self.icon_cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_out = self.icon_cache_dir / f"{app_kind}.tmp.png"
+            proc = subprocess.run(
+                [sips_bin, "-s", "format", "png", "-Z", "48", src, "--out", str(tmp_out)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 100:
+                os.replace(tmp_out, cache_file)
+                return cache_file.read_bytes()
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except Exception:
+            return None
+        return None
+
+    def get_local_app_icon_data_urls(self) -> Dict[str, str]:
+        """Return compact base64 data URLs for locally installed Codex & Antigravity icons."""
+        out: Dict[str, str] = {}
+        for kind in ("codex", "antigravity"):
+            raw = self.resolve_local_app_icon_png(kind)
+            if raw:
+                out[kind] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        return out
 
     @property
     def codex_state_db(self) -> Path:

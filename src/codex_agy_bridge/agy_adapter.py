@@ -288,6 +288,14 @@ class AgyAdapter:
         )
         return res is not None
 
+    def update_conversation_group(self, conversation_id: str, group_id: str) -> bool:
+        """Assign an Antigravity conversation to an existing user-configured conversation group."""
+        res = self._call_conversation_service(
+            "UpdateConversation",
+            {"conversationId": conversation_id, "annotations": {"conversationGroupId": str(group_id)}},
+        )
+        return res is not None
+
     def wait_until_hydrated(
         self,
         conversation_id: str,

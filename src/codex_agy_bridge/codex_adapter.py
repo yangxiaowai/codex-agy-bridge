@@ -1461,6 +1461,130 @@ class CodexAdapter:
             return {"ok": False, "error": err}
         return {"ok": True, "thread_id": thread_id, "name": clean}
 
+    # ------------------------------------------------------------------
+    # Codex Desktop Native Foldable Sections (threadSection/* RPCs)
+    # ------------------------------------------------------------------
+
+    BRIDGE_SECTION_SPECS: Dict[str, Dict[str, str]] = {
+        "codex": {"name": "❖ Codex", "icon": "terminal", "color": "green"},
+        "antigravity": {"name": "✦ Antigravity", "icon": "sparkles", "color": "purple"},
+        "both": {"name": "⇄ Codex + Antigravity", "icon": "arrow-left-right", "color": "blue"},
+    }
+
+    def list_sections(self) -> List[Dict[str, Any]]:
+        """Read existing Codex thread sections from state_5.sqlite (strictly read-only)."""
+        conn = _open_ro_sqlite(self.config.codex_state_db)
+        if conn is None:
+            return []
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "thread_sections" not in tables:
+                return []
+            rows = conn.execute("SELECT id, name, appearance FROM thread_sections").fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                app_obj = None
+                if r["appearance"]:
+                    try:
+                        app_obj = json.loads(r["appearance"])
+                    except json.JSONDecodeError:
+                        app_obj = None
+                out.append({"id": str(r["id"]), "name": str(r["name"] or ""), "appearance": app_obj})
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    def get_thread_section_id(self, thread_id: str) -> Optional[str]:
+        """Return the current section ID (or '__pinned__' if pinned) for a Codex thread."""
+        conn = _open_ro_sqlite(self.config.codex_state_db)
+        if conn is None:
+            return None
+        try:
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            sec_col = "thread_section_id" if "thread_section_id" in cols else ("section_id" if "section_id" in cols else "")
+            if not sec_col:
+                return None
+            sel = f"{sec_col}, is_pinned" if "is_pinned" in cols else sec_col
+            row = conn.execute(f"SELECT {sel} FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if not row:
+                return None
+            if "is_pinned" in cols and int(row["is_pinned"] or 0) == 1:
+                return "__pinned__"
+            val = row[sec_col]
+            return str(val) if val else None
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def ensure_section(self, bucket: str) -> Optional[str]:
+        """Ensure a named bridge foldable section exists in Codex Desktop via official `threadSection/create`."""
+        spec = self.BRIDGE_SECTION_SPECS.get(bucket)
+        if not spec:
+            return None
+        target_name = spec["name"]
+        for sec in self.list_sections():
+            if sec["name"].strip().lower() == target_name.lower():
+                return sec["id"]
+        if not self.config.codex_bin:
+            return None
+        res, err = self._run_rpc_session(
+            [
+                (
+                    "threadSection/create",
+                    {
+                        "name": target_name,
+                        "appearance": {"icon": spec["icon"], "color": spec["color"]},
+                    },
+                )
+            ],
+            timeout_sec=10.0,
+        )
+        if err or not res:
+            return None
+        sec = (res[0].get("result") or {}).get("section") or {}
+        return str(sec.get("id") or "") or None
+
+    def assign_thread_section(
+        self,
+        thread_id: str,
+        bucket: str,
+        preserve_user_sections: bool = True,
+    ) -> Dict[str, Any]:
+        """Move an idle Codex thread into its foldable bridge section without touching user-pinned threads."""
+        if bucket not in self.BRIDGE_SECTION_SPECS:
+            return {"ok": False, "error": f"Unknown section bucket: {bucket}"}
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {"ok": False, "locked": True, "error": "Codex thread writer lock is active"}
+
+        all_sections = self.list_sections()
+        bridge_names = {s["name"].lower() for s in self.BRIDGE_SECTION_SPECS.values()}
+        bridge_sec_ids = {s["id"] for s in all_sections if s["name"].strip().lower() in bridge_names}
+        cur_sec_id = self.get_thread_section_id(thread_id)
+
+        # Never hijack Pinned or custom user sections!
+        if preserve_user_sections and cur_sec_id and cur_sec_id not in bridge_sec_ids:
+            return {"ok": True, "skipped": True, "reason": "preserved_user_section", "section_id": cur_sec_id}
+
+        target_sec_id = self.ensure_section(bucket)
+        if not target_sec_id:
+            return {"ok": False, "error": f"Unable to ensure Codex section for {bucket}"}
+        if cur_sec_id == target_sec_id:
+            return {"ok": True, "unchanged": True, "section_id": target_sec_id, "bucket": bucket}
+
+        _, err = self._run_rpc_session(
+            [("thread/section/move", {"threadId": thread_id, "sectionId": target_sec_id})],
+            timeout_sec=10.0,
+        )
+        if err:
+            return {"ok": False, "error": err, "section_id": target_sec_id}
+        return {"ok": True, "moved": True, "section_id": target_sec_id, "bucket": bucket}
+
     def inject_context_into_thread(self, thread_id: str, context_text: str) -> Dict[str, Any]:
         """Inject peer history into an existing idle Codex thread without calling the model."""
         if self.is_thread_writer_locked(thread_id):

@@ -17,11 +17,11 @@ BRIDGE_MARKER_RE = re.compile(r"<!--\s*codex-agy-bridge:(?:sync|handoff|mirror)\
 BRIDGE_MIRROR_PUSH_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*-->")
 BRIDGE_MIRROR_SID_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*\bshared_id=([A-Za-z0-9_-]+)")
 
-ORIGIN_ICON_CODEX = "[Codex]"
-ORIGIN_ICON_AGY = "[AGY]"
-ORIGIN_ICON_BOTH = "[Codex·AGY]"
+ORIGIN_ICON_CODEX = "❖"
+ORIGIN_ICON_AGY = "✦"
+ORIGIN_ICON_BOTH = "⇄"
 _TITLE_PREFIX_RE = re.compile(
-    r"^(?:(?:\[(?:Codex·AGY|AGY·Codex|Codex\+AGY|Codex|AGY|CX·AG|CX|AG)\])|[\s🟢🟣⇄↔️•·])+",
+    r"^(?:(?:\[(?:Codex·AGY|AGY·Codex|Codex\+AGY|Codex|AGY|CX·AG|CX|AG)\])|[\s🟢🟣❖✦✧◆◈⌘⬡▲△⇄↔️•·])+",
     re.IGNORECASE,
 )
 
@@ -246,25 +246,35 @@ def strip_origin_title_prefix(title: str) -> str:
     return cleaned or raw
 
 
-def origin_icon_for_apps(apps: Any) -> str:
-    """Return sleek typographic app badge for plain-text native titles: [Codex], [AGY], or [Codex·AGY]."""
+def origin_icon_for_apps(apps: Any, target_app: Optional[str] = None) -> str:
+    """Return sleek single-glyph origin icon (foreign-only when target_app is set):
+
+    - Both apps edited           -> `⇄`
+    - Codex-only                 -> `` (clean native title in Codex) or `❖` (in Antigravity / neutral)
+    - Antigravity-only           -> `` (clean native title in Antigravity) or `✦` (in Codex / neutral)
+    """
     present = {str(a) for a in (apps or []) if a}
     has_cx = APP_CODEX in present
     has_ag = APP_ANTIGRAVITY in present
     if has_cx and has_ag:
         return ORIGIN_ICON_BOTH
     if has_cx:
-        return ORIGIN_ICON_CODEX
+        return "" if target_app == APP_CODEX else ORIGIN_ICON_CODEX
     if has_ag:
-        return ORIGIN_ICON_AGY
-    return "⇄"
+        return "" if target_app == APP_ANTIGRAVITY else ORIGIN_ICON_AGY
+    return "" if target_app else ORIGIN_ICON_BOTH
 
 
-def format_badged_session_title(title: str, contributing_apps: Any, max_len: int = 140) -> str:
-    """Format a native sidebar title prefixed with its active app micro-badge: [Codex], [AGY], or [Codex·AGY]."""
+def format_badged_session_title(
+    title: str,
+    contributing_apps: Any,
+    max_len: int = 140,
+    target_app: Optional[str] = None,
+) -> str:
+    """Format a native sidebar title with a minimal single-glyph badge (foreign-only when target_app is set)."""
     base = strip_origin_title_prefix(title) or "Shared Session"
-    icon = origin_icon_for_apps(contributing_apps)
-    full = f"{icon} {base}"
+    icon = origin_icon_for_apps(contributing_apps, target_app=target_app)
+    full = f"{icon} {base}" if icon else base
     return full[:max_len]
 
 
