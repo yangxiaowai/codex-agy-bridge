@@ -307,6 +307,140 @@ const folderOpenState: Record<'both' | 'codex' | 'antigravity', boolean> = {
   codex: true,
   antigravity: true,
 };
+const projectOpenState: Record<string, boolean> = {};
+const projectBucketOpenState: Record<string, boolean> = {};
+
+type ProjectBucketItem =
+  | { kind: 'shared'; updated_at_ms: number; session: SharedSession }
+  | { kind: 'native'; updated_at_ms: number; item: NativeItem };
+
+function getProjectSessionBuckets(
+  p: ProjectInfo,
+  q: string,
+): Record<'both' | 'codex' | 'antigravity', ProjectBucketItem[]> {
+  const roots = new Set(
+    (p.workspace_paths && p.workspace_paths.length > 0 ? p.workspace_paths : [p.workspace_path]).filter(Boolean),
+  );
+  const fp = p.repo_fingerprint || '';
+  const matchWs = (ws: string, itemFp?: string) =>
+    (Boolean(ws) && roots.has(ws)) || (Boolean(fp) && Boolean(itemFp) && itemFp === fp);
+  const matchQuery = (title: string, id: string) => {
+    if (!q) return true;
+    return title.toLowerCase().includes(q) || id.toLowerCase().includes(q);
+  };
+
+  const buckets: Record<'both' | 'codex' | 'antigravity', ProjectBucketItem[]> = {
+    both: [],
+    codex: [],
+    antigravity: [],
+  };
+  const boundCodexIds = new Set<string>();
+  const boundAgyIds = new Set<string>();
+
+  for (const s of stateData.shared_sessions) {
+    if (!matchWs(s.workspace_path, s.repo_fingerprint)) continue;
+    for (const b of s.bindings) {
+      if (b.app_kind === 'codex') boundCodexIds.add(b.native_id);
+      else boundAgyIds.add(b.native_id);
+    }
+    if (!matchQuery(s.title, s.shared_id)) continue;
+    const contrib: AppKind[] =
+      s.contributing_apps && s.contributing_apps.length > 0
+        ? s.contributing_apps
+        : Array.from(new Set(s.bindings.map((b) => b.app_kind)));
+    const hasCx = contrib.includes('codex');
+    const hasAg = contrib.includes('antigravity');
+    const entry: ProjectBucketItem = { kind: 'shared', updated_at_ms: s.updated_at_ms || 0, session: s };
+    if (hasCx && hasAg) buckets.both.push(entry);
+    else if (hasCx) buckets.codex.push(entry);
+    else buckets.antigravity.push(entry);
+  }
+
+  for (const t of stateData.codex_threads) {
+    if (boundCodexIds.has(t.native_id) || t.shared_id) continue;
+    if (!matchWs(t.workspace_path)) continue;
+    if (!matchQuery(t.title, t.native_id)) continue;
+    buckets.codex.push({ kind: 'native', updated_at_ms: t.updated_at_ms || 0, item: t });
+  }
+
+  for (const c of stateData.antigravity_conversations) {
+    if (boundAgyIds.has(c.native_id) || c.shared_id) continue;
+    if (!matchWs(c.workspace_path)) continue;
+    if (!matchQuery(c.title, c.native_id)) continue;
+    buckets.antigravity.push({ kind: 'native', updated_at_ms: c.updated_at_ms || 0, item: c });
+  }
+
+  for (const key of ['both', 'codex', 'antigravity'] as const) {
+    buckets[key].sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+  }
+  return buckets;
+}
+
+function buildCompactSessionButton(entry: ProjectBucketItem, bucketApps: AppKind[]): HTMLButtonElement {
+  const btn = el('button', 'session-card');
+  btn.type = 'button';
+
+  if (entry.kind === 'shared') {
+    const s = entry.session;
+    if (selection?.mode === 'shared' && selection.sharedId === s.shared_id) {
+      btn.classList.add('selected');
+    }
+    const top = el('div', 'card-top');
+    const titleWrap = el('div', 'card-title-wrap');
+    titleWrap.appendChild(createOriginIcons(bucketApps, true));
+    titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(s.title)));
+    top.appendChild(titleWrap);
+    if (s.lock?.locked && s.lock.lease) {
+      const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
+      top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}`));
+    }
+    btn.appendChild(top);
+
+    const meta = el('div', 'card-meta');
+    for (const b of s.bindings) {
+      const cls = b.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy';
+      const sym = b.sync_state === 'behind' ? `↻${b.unsynced_peer_events || ''}` : '✓';
+      const lbl = b.app_kind === 'codex' ? 'Codex' : 'AGY';
+      meta.appendChild(el('span', cls, `${lbl} #${shortId(b.native_id)} ${sym}`));
+    }
+    meta.appendChild(el('span', '', relTime(s.updated_at_ms)));
+    btn.appendChild(meta);
+    btn.addEventListener('click', () => selectSession({ mode: 'shared', sharedId: s.shared_id }));
+    return btn;
+  }
+
+  const item = entry.item;
+  if (
+    selection?.mode === 'standalone' &&
+    selection.appKind === item.app_kind &&
+    selection.nativeId === item.native_id
+  ) {
+    btn.classList.add('selected');
+  }
+  const top = el('div', 'card-top');
+  const titleWrap = el('div', 'card-title-wrap');
+  titleWrap.appendChild(createOriginIcons([item.app_kind], true));
+  titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(item.title)));
+  top.appendChild(titleWrap);
+  top.appendChild(el('span', 'pill pill-muted', item.native_active ? 'Active' : 'Local'));
+  btn.appendChild(top);
+
+  const meta = el('div', 'card-meta');
+  meta.appendChild(
+    el(
+      'span',
+      item.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy',
+      `#${shortId(item.native_id)}`,
+    ),
+  );
+  if (item.model) meta.appendChild(el('span', 'mono', item.model));
+  meta.appendChild(el('span', '', relTime(item.updated_at_ms)));
+  btn.appendChild(meta);
+  btn.addEventListener('click', () =>
+    selectSession({ mode: 'standalone', appKind: item.app_kind, nativeId: item.native_id }),
+  );
+  return btn;
+}
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const workspaceEl = $<HTMLDivElement>('workspace');
@@ -565,24 +699,61 @@ function renderList(): void {
 
   if (activeTab === 'projects') {
     const projs = projectsCache.filter((p) => {
+      if (selectedProjectKey && p.project_key !== selectedProjectKey) return false;
       if (!q) return true;
-      return (
+      const nameMatch =
         (p.display_name || '').toLowerCase().includes(q) ||
         (p.codex_name || '').toLowerCase().includes(q) ||
         (p.agy_name || '').toLowerCase().includes(q) ||
-        (p.workspace_paths || [p.workspace_path]).some((r) => r.toLowerCase().includes(q))
-      );
+        (p.workspace_paths || [p.workspace_path]).some((r) => r.toLowerCase().includes(q));
+      if (nameMatch) return true;
+      const b = getProjectSessionBuckets(p, q);
+      return b.both.length + b.codex.length + b.antigravity.length > 0;
     });
     if (projs.length === 0) {
       sessionListEl.appendChild(el('p', 'card-meta', 'No shared or local projects detected yet.'));
       return;
     }
-    for (const p of projs) {
-      const card = el('div', `project-card${selectedProjectKey === p.project_key ? ' active-project' : ''}`);
-      const head = el('div', 'project-card-head');
 
-      const mainBtn = el('button', 'project-card-main');
-      mainBtn.type = 'button';
+    const toolbar = el('div', 'folder-toolbar');
+    toolbar.appendChild(el('span', 'folder-toolbar-hint', `${projs.length} project(s) · per-project collapsible cards`));
+    const toggleAllBtn = el('button', 'btn btn-ghost btn-xs');
+    toggleAllBtn.type = 'button';
+    toolbar.appendChild(toggleAllBtn);
+    sessionListEl.appendChild(toolbar);
+
+    const projDetailsList: Array<{ key: string; det: HTMLDetailsElement }> = [];
+    const syncProjToggleLabel = () => {
+      const allOpen = projDetailsList.length > 0 && projDetailsList.every((x) => x.det.open);
+      toggleAllBtn.setAttribute('aria-expanded', String(allOpen));
+      toggleAllBtn.textContent = allOpen ? 'Collapse all' : 'Expand all';
+    };
+
+    const bucketSpecs: Array<{ key: 'both' | 'codex' | 'antigravity'; label: string; apps: AppKind[] }> = [
+      { key: 'both', label: 'Codex + Antigravity', apps: ['codex', 'antigravity'] },
+      { key: 'codex', label: 'Codex', apps: ['codex'] },
+      { key: 'antigravity', label: 'Antigravity', apps: ['antigravity'] },
+    ];
+
+    for (let idx = 0; idx < projs.length; idx++) {
+      const p = projs[idx];
+      const nameMatchesQ =
+        !q ||
+        (p.display_name || '').toLowerCase().includes(q) ||
+        (p.codex_name || '').toLowerCase().includes(q) ||
+        (p.agy_name || '').toLowerCase().includes(q);
+      const buckets = getProjectSessionBuckets(p, nameMatchesQ ? '' : q);
+      const totalInProj = buckets.both.length + buckets.codex.length + buckets.antigravity.length;
+
+      const projDet = document.createElement('details');
+      projDet.className = `project-folder${selectedProjectKey === p.project_key ? ' active-project' : ''}`;
+      if (projectOpenState[p.project_key] === undefined) {
+        projectOpenState[p.project_key] = idx === 0 || Boolean(selectedProjectKey) || Boolean(q);
+      }
+      projDet.open = Boolean(q) || projectOpenState[p.project_key];
+
+      const summary = document.createElement('summary');
+      summary.className = 'project-folder-summary';
       const pApps: AppKind[] =
         p.contributing_apps && p.contributing_apps.length > 0
           ? p.contributing_apps
@@ -592,7 +763,6 @@ function renderList(): void {
             ];
 
       if (p.names_differ && p.codex_name && p.agy_name) {
-        // Same folder / repo with DIFFERENT names in Codex vs Antigravity -> show both clearly with each app's mini icon!
         const dual = el('div', 'dual-name-row');
         const cxRow = el('div', 'app-name-chip');
         cxRow.appendChild(createAppSvgIcon('codex', true));
@@ -601,29 +771,32 @@ function renderList(): void {
         agRow.appendChild(createAppSvgIcon('antigravity', true));
         agRow.appendChild(el('span', '', p.agy_name));
         dual.append(cxRow, agRow);
-        mainBtn.appendChild(dual);
+        summary.appendChild(dual);
       } else {
-        mainBtn.appendChild(createOriginIcons(pApps));
-        mainBtn.appendChild(el('span', 'card-title', p.display_name || p.name));
+        summary.appendChild(createOriginIcons(pApps, true));
+        summary.appendChild(el('span', 'folder-label', p.display_name || p.name));
       }
+      summary.appendChild(el('span', 'folder-count', String(totalInProj || p.shared_count + p.codex_unbound + p.antigravity_unbound)));
+      projDet.appendChild(summary);
 
-      mainBtn.addEventListener('click', () => {
-        selectedProjectKey = selectedProjectKey === p.project_key ? '' : p.project_key;
-        workspaceFilterEl.value = selectedProjectKey;
-        activeTab = 'shared';
-        for (const b of document.querySelectorAll<HTMLButtonElement>('.tab')) {
-          const isAct = b.dataset.tab === 'shared';
-          b.classList.toggle('active', isAct);
-          b.setAttribute('aria-selected', String(isAct));
-        }
-        renderList();
+      projDet.addEventListener('toggle', () => {
+        projectOpenState[p.project_key] = projDet.open;
+        syncProjToggleLabel();
       });
-      head.appendChild(mainBtn);
 
-      const syncBtn = el('button', 'btn btn-ghost btn-sm', '⇄ Sync');
+      // Project metadata & quick Sync button bar
+      const metaRow = el('div', 'project-folder-meta-row');
+      const pills = el('div', 'card-meta');
+      pills.appendChild(el('span', 'pill pill-codex', `Codex ${p.codex_count}${p.codex_unbound ? ` (+${p.codex_unbound})` : ''}`));
+      pills.appendChild(el('span', 'pill pill-agy', `AGY ${p.antigravity_count}${p.antigravity_unbound ? ` (+${p.antigravity_unbound})` : ''}`));
+      pills.appendChild(el('span', 'pill pill-muted', `Shared ${p.shared_count}`));
+      metaRow.appendChild(pills);
+
+      const syncBtn = el('button', 'btn btn-ghost btn-xs', '⇄ Sync');
       syncBtn.type = 'button';
       syncBtn.title = `Share & sync conversations in ${p.display_name || p.name}`;
-      syncBtn.addEventListener('click', async () => {
+      syncBtn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
         syncBtn.disabled = true;
         showToast(`Syncing project ${p.display_name || p.name}…`);
         try {
@@ -644,14 +817,42 @@ function renderList(): void {
           syncBtn.disabled = false;
         }
       });
-      head.appendChild(syncBtn);
-      card.appendChild(head);
+      metaRow.appendChild(syncBtn);
+      projDet.appendChild(metaRow);
 
-      const meta = el('div', 'card-meta');
-      meta.appendChild(el('span', 'pill pill-codex', `Codex ${p.codex_count}${p.codex_unbound ? ` (+${p.codex_unbound})` : ''}`));
-      meta.appendChild(el('span', 'pill pill-agy', `AGY ${p.antigravity_count}${p.antigravity_unbound ? ` (+${p.antigravity_unbound})` : ''}`));
-      meta.appendChild(el('span', 'pill pill-muted', `Shared ${p.shared_count}`));
-      card.appendChild(meta);
+      // Nested 3 collapsible cards INSIDE this project: Codex + Antigravity, Codex, Antigravity!
+      const bucketWrap = el('div', 'project-folder-buckets');
+      for (const spec of bucketSpecs) {
+        const list = buckets[spec.key];
+        const bKey = `${p.project_key}::${spec.key}`;
+        const bDet = document.createElement('details');
+        bDet.className = `project-bucket-card bucket-${spec.key}`;
+        if (projectBucketOpenState[bKey] === undefined) {
+          projectBucketOpenState[bKey] = list.length > 0 && (spec.key === 'both' || idx === 0);
+        }
+        bDet.open = (Boolean(q) && list.length > 0) || (list.length > 0 && projectBucketOpenState[bKey]);
+
+        const bSum = document.createElement('summary');
+        bSum.appendChild(createOriginIcons(spec.apps, true));
+        bSum.appendChild(el('span', 'folder-label', spec.label));
+        bSum.appendChild(el('span', 'folder-count', String(list.length)));
+        bDet.appendChild(bSum);
+
+        bDet.addEventListener('toggle', () => {
+          projectBucketOpenState[bKey] = bDet.open;
+        });
+
+        if (list.length === 0) {
+          bDet.appendChild(el('p', 'project-bucket-empty', `No ${spec.label} conversations in this project.`));
+        } else {
+          const bBody = el('div', 'folder-body');
+          for (const entry of list) {
+            bBody.appendChild(buildCompactSessionButton(entry, spec.apps));
+          }
+          bDet.appendChild(bBody);
+        }
+        bucketWrap.appendChild(bDet);
+      }
 
       const roots = p.workspace_paths && p.workspace_paths.length > 0 ? p.workspace_paths : [p.workspace_path];
       const rootBox = el('div', 'project-roots');
@@ -659,10 +860,22 @@ function renderList(): void {
         if (r) rootBox.appendChild(el('span', '', r));
       }
       if (roots.length > 2) rootBox.appendChild(el('span', '', `+${roots.length - 2} more path(s)`));
-      card.appendChild(rootBox);
+      bucketWrap.appendChild(rootBox);
 
-      sessionListEl.appendChild(card);
+      projDet.appendChild(bucketWrap);
+      sessionListEl.appendChild(projDet);
+      projDetailsList.push({ key: p.project_key, det: projDet });
     }
+
+    syncProjToggleLabel();
+    toggleAllBtn.addEventListener('click', () => {
+      const expand = toggleAllBtn.getAttribute('aria-expanded') !== 'true';
+      for (const item of projDetailsList) {
+        projectOpenState[item.key] = expand;
+        item.det.open = expand;
+      }
+      syncProjToggleLabel();
+    });
     return;
   }
 

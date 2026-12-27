@@ -312,11 +312,12 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertEqual(res["summary"]["to_antigravity"], 1)
         self.assertEqual(res["summary"]["errors"], 0)
 
-        # Verify AGY -> Codex got sleek `✦` badge, foldable section `antigravity`, Codex projectId, and mirrored events
+        # Verify AGY -> Codex got sleek `✦` badge, Codex projectId, and mirrored events.
+        # Default codex_sections_enabled=False keeps threads cleanly inside their native Projects!
         self.assertEqual(created_codex[0]["title"], "✦ Zotero 论文下载")
         self.assertEqual(created_codex[0]["project_id"], "cx-proj-alpha")
         self.assertEqual(len(created_codex[0]["mirror_events"]), 2)
-        self.assertIn((created_codex[0]["tid"], "antigravity"), section_moves)
+        self.assertEqual(section_moves, [])
         # Verify Codex -> AGY got sleek `❖` badge, clean Turn-1 prompt for atomic multi-turn hydration, and exact projectId!
         self.assertEqual(created_agy[0]["title"], "❖ 设计主图 Fig.1")
         self.assertEqual(created_agy[0]["prompt_text"], "画一张论文主图")
@@ -352,6 +353,9 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         renamed_codex.clear()
         renamed_agy.clear()
         section_moves.clear()
+        # Enable opt-in global Codex sections for the dual-edit test to verify both paths work
+        from codex_agy_bridge.config import RemoteSyncConfig
+        self.cfg.save_remote_config(RemoteSyncConfig(codex_sections_enabled=True))
         with (
             mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
             mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
@@ -364,7 +368,7 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
                 engine=self.engine,
             )
 
-        # BOTH apps' titles MUST now automatically upgrade to `⇄` AND Codex thread moves into `both` foldable section!
+        # BOTH apps' titles MUST now automatically upgrade to `⇄` AND opt-in Codex section moves to `both`!
         sess_after = self.engine.store.get_shared_session(sid_codex_origin)
         self.assertEqual(sess_after["origin_badge"], ORIGIN_ICON_BOTH)
         self.assertEqual(sess_after["contributing_apps"], [APP_CODEX, APP_ANTIGRAVITY])
@@ -372,6 +376,54 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertIn(("cx-alpha-1", "⇄ 设计主图 Fig.1"), renamed_codex)
         self.assertIn((mirrored_agy_cid, "⇄ 设计主图 Fig.1"), renamed_agy)
         self.assertIn(("cx-alpha-1", "both"), section_moves)
+
+    def test_clear_bridge_sections_restores_threads_to_projects_and_preserves_pinned(self) -> None:
+        self.cfg.codex_home.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.cfg.codex_home / "state_5.sqlite"))
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, thread_section_id TEXT, is_pinned INTEGER DEFAULT 0)"
+        )
+        conn.executemany(
+            "INSERT INTO threads VALUES (?, ?, ?)",
+            [
+                ("cx-in-bridge-1", "sec-cx", 0),
+                ("cx-in-bridge-2", "sec-ag", 0),
+                ("cx-in-pinned", "sec-pinned", 1),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        rpc_log: list[tuple[str, dict]] = []
+
+        def fake_rpc(calls, timeout_sec=15.0):
+            rpc_log.extend(calls)
+            return [{"id": i + 2, "result": {}} for i in range(len(calls))], None
+
+        with (
+            mock.patch.object(
+                self.engine.codex,
+                "list_sections",
+                return_value=[
+                    {"id": "sec-pinned", "name": "Pinned"},
+                    {"id": "sec-cx", "name": "❖ Codex"},
+                    {"id": "sec-ag", "name": "✦ Antigravity"},
+                ],
+            ),
+            mock.patch.object(self.engine.codex, "is_thread_writer_locked", return_value=False),
+            mock.patch.object(self.engine.codex, "_run_rpc_session", side_effect=fake_rpc),
+        ):
+            out = self.engine.codex.clear_bridge_sections()
+
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["unassigned"], 2)
+        self.assertEqual(out["deleted_sections"], 2)
+        self.assertIn(("thread/section/move", {"threadId": "cx-in-bridge-1", "sectionId": None}), rpc_log)
+        self.assertIn(("thread/section/move", {"threadId": "cx-in-bridge-2", "sectionId": None}), rpc_log)
+        self.assertNotIn(("thread/section/move", {"threadId": "cx-in-pinned", "sectionId": None}), rpc_log)
+        self.assertIn(("threadSection/delete", {"sectionId": "sec-cx"}), rpc_log)
+        self.assertIn(("threadSection/delete", {"sectionId": "sec-ag"}), rpc_log)
+        self.assertNotIn(("threadSection/delete", {"sectionId": "sec-pinned"}), rpc_log)
 
     def test_auto_sync_toggle_daemon_api_and_sweep(self) -> None:
         import urllib.request

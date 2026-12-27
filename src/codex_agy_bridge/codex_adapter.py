@@ -1585,6 +1585,54 @@ class CodexAdapter:
             return {"ok": False, "error": err, "section_id": target_sec_id}
         return {"ok": True, "moved": True, "section_id": target_sec_id, "bucket": bucket}
 
+    def clear_bridge_sections(self) -> Dict[str, Any]:
+        """Return threads inside bridge-created global sections back to their Projects & remove empty bridge sections."""
+        if not self.config.codex_bin:
+            return {"ok": False, "error": "codex binary not found"}
+        bridge_names = {s["name"].lower() for s in self.BRIDGE_SECTION_SPECS.values()}
+        bridge_secs = [s for s in self.list_sections() if s["name"].strip().lower() in bridge_names]
+        if not bridge_secs:
+            return {"ok": True, "unassigned": 0, "deleted_sections": 0}
+        sec_ids = [s["id"] for s in bridge_secs]
+
+        # Find all threads currently in bridge sections
+        conn = _open_ro_sqlite(self.config.codex_state_db)
+        tids: List[str] = []
+        if conn is not None:
+            try:
+                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+                sec_col = "thread_section_id" if "thread_section_id" in cols else ("section_id" if "section_id" in cols else "")
+                if sec_col:
+                    ph = ",".join("?" for _ in sec_ids)
+                    rows = conn.execute(f"SELECT id FROM threads WHERE {sec_col} IN ({ph})", sec_ids).fetchall()
+                    tids = [str(r["id"]) for r in rows]
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        move_calls: List[Tuple[str, Dict[str, Any]]] = []
+        for tid in tids:
+            if self.is_thread_writer_locked(tid) is True:
+                continue
+            move_calls.append(("thread/section/move", {"threadId": tid, "sectionId": None}))
+
+        unassigned = 0
+        if move_calls:
+            res_moves, err = self._run_rpc_session(move_calls, timeout_sec=max(15.0, len(move_calls) * 0.5))
+            if not err:
+                unassigned = sum(1 for r in res_moves if not r.get("error"))
+
+        del_calls: List[Tuple[str, Dict[str, Any]]] = [
+            ("threadSection/delete", {"sectionId": sid}) for sid in sec_ids
+        ]
+        deleted = 0
+        if del_calls:
+            res_del, err = self._run_rpc_session(del_calls, timeout_sec=15.0)
+            if not err:
+                deleted = sum(1 for r in res_del if not r.get("error"))
+        return {"ok": True, "unassigned": unassigned, "deleted_sections": deleted}
+
     def inject_context_into_thread(self, thread_id: str, context_text: str) -> Dict[str, Any]:
         """Inject peer history into an existing idle Codex thread without calling the model."""
         if self.is_thread_writer_locked(thread_id):

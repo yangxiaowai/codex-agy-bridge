@@ -156,7 +156,7 @@ class RemoteSyncConfig:
     auto_sync_max_projects: int = 12
     auto_sync_max_per_project: int = 15
     auto_sync_recent_hours: float = 24.0
-    codex_sections_enabled: bool = True
+    codex_sections_enabled: bool = False
     agy_group_ids: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -202,7 +202,7 @@ class RemoteSyncConfig:
             auto_sync_max_projects=max(1, int(data.get("auto_sync_max_projects") or 12)),
             auto_sync_max_per_project=max(1, int(data.get("auto_sync_max_per_project") or 15)),
             auto_sync_recent_hours=max(0.0, float(data.get("auto_sync_recent_hours", 24.0))),
-            codex_sections_enabled=bool(data.get("codex_sections_enabled", True)),
+            codex_sections_enabled=bool(data.get("codex_sections_enabled", False)),
             agy_group_ids=groups,
         )
 
