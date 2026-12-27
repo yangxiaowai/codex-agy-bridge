@@ -111,22 +111,52 @@ class AgyAdapter:
     def get_live_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         return self._call_conversation_service("GetConversation", {"conversationId": conversation_id})
 
+    def resolve_project_id(self, workspace_path: Optional[str]) -> str:
+        """Resolve Antigravity's projectId for a given local workspace path from summaries DB (RO)."""
+        norm = normalize_workspace_path(workspace_path) if workspace_path else ""
+        if norm:
+            conn = _open_ro_sqlite(self.config.agy_summaries_db)
+            if conn is not None:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT project_id, workspace_uris
+                          FROM conversation_summaries
+                         WHERE killed = 0
+                           AND project_id IS NOT NULL
+                           AND project_id != ''
+                           AND project_id != 'outside-of-project'
+                         ORDER BY last_modified_time DESC
+                         LIMIT 400
+                        """
+                    ).fetchall()
+                    for r in rows:
+                        ws_list = self._parse_workspace_uris(r["workspace_uris"])
+                        if norm in ws_list:
+                            return str(r["project_id"])
+                except sqlite3.Error:
+                    pass
+                finally:
+                    conn.close()
+        return os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+
     def create_conversation(
         self,
         title: str,
         prompt_text: str = "",
         project_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
         model: str = "flash",
         tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Create an Antigravity conversation via ConversationService or agentapi fallback."""
+        """Create an Antigravity conversation via ConversationService (zero-token when prompt empty) or agentapi fallback."""
         if self.has_ls_credentials:
             body: Dict[str, Any] = {
                 "title": strip_nul_and_surrogates(title)[:160],
                 "model": model,
                 "tags": tags or ["codex-agy-bridge"],
             }
-            pid = project_id or os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+            pid = (project_id or "").strip() or self.resolve_project_id(workspace_path)
             if pid:
                 body["projectId"] = pid
             if prompt_text:
@@ -134,7 +164,7 @@ class AgyAdapter:
             res = self._call_conversation_service("CreateConversation", body, timeout_sec=10.0)
             if res and isinstance(res.get("conversation"), dict):
                 conv = res["conversation"]
-                return {"ok": True, "conversation_id": conv.get("id", ""), "conversation": conv}
+                return {"ok": True, "conversation_id": conv.get("id", ""), "conversation": conv, "project_id": pid}
 
         # Fallback: agentapi new-conversation (available in Sidecar)
         if self.config.agentapi_bin and prompt_text:

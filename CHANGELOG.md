@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Project-Wide Conversation Sync & Dynamic `🟢` / `🟣` / `🟢🟣` Origin Icons**:
+  - Added `projects` and `sync-project` CLI commands, `bridge_list_projects` / `bridge_sync_project` MCP tools, `/api/projects` & `/api/sync_project` daemon routes, and Console UI workspace filter + **⇄ Project** sync modal + visual `CX` / `AG` dual-icon badges.
+  - Automatic `project_id` resolution from Antigravity's `conversation_summaries.db` (zero-token empty `CreateConversation` for Codex → Antigravity project sync).
+  - Automatic dynamic title icon synchronization across both apps: `🟢` (Codex only), `🟣` (Antigravity only), automatically upgrading to `🟢🟣` on both Codex and Antigravity as soon as both apps have contributed edits.
 - **Direct Native In-Chat Mirroring into Codex**: Appends structured peer turns (`task_started`, `response_item`, `item_completed`, `task_complete`) with deterministic `bridge-sync-*` IDs to idle Codex `rollout-*.jsonl` files and triggers `codex app-server` `thread/resume` so Codex's own projector populates `thread_history_1.sqlite` with clean origin-badged native chat bubbles (`🟣 [Antigravity · @Device · #id]`, `🟢 [Codex · @Device · #id]`) AND full model memory at zero token cost.
 - **Full Native In-Chat Conversation Cards in Antigravity**: Upgraded `build_agy_user_markdown()` from 220-char single-line previews to full, rich, origin-badged conversation cards rendered inline in Antigravity chat on both `SessionStart` and `PreInvocation`.
 - **Optional Zero-Token Live Push into Idle Antigravity Chats (`agy_live_push`)**: Sidecar sends a `<!-- codex-agy-bridge:mirror ... -->` trigger via `agentapi send-message --as-user` which `PreInvocation` intercepts to inject full native cards + model memory and cleanly terminates before calling the LLM (`TERMINAL_CUSTOM_HOOK`).

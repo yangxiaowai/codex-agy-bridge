@@ -15,6 +15,11 @@ BRIDGE_MIRROR_MSG_PREFIX = "msg-bridge-sync-"
 BRIDGE_MARKER_RE = re.compile(r"<!--\s*codex-agy-bridge:(?:sync|handoff|mirror)\b[^>]*-->")
 BRIDGE_MIRROR_PUSH_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*-->")
 
+ORIGIN_ICON_CODEX = "🟢"
+ORIGIN_ICON_AGY = "🟣"
+ORIGIN_ICON_BOTH = "🟢🟣"
+_TITLE_PREFIX_RE = re.compile(r"^(?:[\s🟢🟣⇄↔️•·]+)+")
+
 _SECRET_PATTERNS = (
     (re.compile(r"\b(sk-[A-Za-z0-9_-]{20,})\b"), "[REDACTED_OPENAI_KEY]"),
     (re.compile(r"\b(AIza[0-9A-Za-z_-]{30,})\b"), "[REDACTED_GOOGLE_KEY]"),
@@ -197,6 +202,35 @@ def build_model_delta_payload(
         "seq_end": seq_end,
         "chars": len(full_text),
     }
+
+
+def strip_origin_title_prefix(title: str) -> str:
+    """Remove any leading bridge/app icon prefixes (🟢, 🟣, 🟢🟣, ⇄) without touching real title text."""
+    raw = strip_nul_and_surrogates(title or "").strip()
+    cleaned = _TITLE_PREFIX_RE.sub("", raw).strip()
+    return cleaned or raw
+
+
+def origin_icon_for_apps(apps: Any) -> str:
+    """Return 🟢 (Codex only), 🟣 (Antigravity only), 🟢🟣 (both edited), or ⇄ (empty)."""
+    present = {str(a) for a in (apps or []) if a}
+    has_cx = APP_CODEX in present
+    has_ag = APP_ANTIGRAVITY in present
+    if has_cx and has_ag:
+        return ORIGIN_ICON_BOTH
+    if has_cx:
+        return ORIGIN_ICON_CODEX
+    if has_ag:
+        return ORIGIN_ICON_AGY
+    return "⇄"
+
+
+def format_badged_session_title(title: str, contributing_apps: Any, max_len: int = 140) -> str:
+    """Format a session title prefixed with its active origin icon(s): 🟢, 🟣, or 🟢🟣."""
+    base = strip_origin_title_prefix(title) or "Shared Session"
+    icon = origin_icon_for_apps(contributing_apps)
+    full = f"{icon} {base}"
+    return full[:max_len]
 
 
 def _app_dot_and_label(app_kind: str) -> Tuple[str, str]:

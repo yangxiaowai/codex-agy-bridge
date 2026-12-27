@@ -41,6 +41,9 @@ interface LockInfo {
 interface SharedSession {
   shared_id: string;
   title: string;
+  badged_title?: string;
+  origin_badge?: string;
+  contributing_apps?: AppKind[];
   workspace_path: string;
   repo_fingerprint?: string;
   git_branch?: string;
@@ -49,6 +52,19 @@ interface SharedSession {
   pending_queue_count?: number;
   bindings: Binding[];
   lock: LockInfo;
+}
+
+interface ProjectInfo {
+  workspace_path: string;
+  name: string;
+  codex_count: number;
+  codex_unbound: number;
+  antigravity_count: number;
+  antigravity_unbound: number;
+  shared_count: number;
+  agy_project_id?: string;
+  repo_fingerprint?: string;
+  latest_updated_ms: number;
 }
 
 interface PeerDevice {
@@ -205,6 +221,18 @@ async function callBackend(tool: string, args: Record<string, unknown> = {}): Pr
     const r = await fetch('/api/sync/now', { method: 'POST', headers, body: '{}' });
     return r.json();
   }
+  if (tool === 'bridge_list_projects') {
+    const r = await fetch('/api/projects', { headers });
+    return r.json();
+  }
+  if (tool === 'bridge_sync_project') {
+    const r = await fetch('/api/sync_project', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_mirror_now') {
+    const r = await fetch('/api/mirror', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
   if (tool === 'bridge_devices') {
     const r = await fetch('/api/devices', { headers });
     return r.json();
@@ -228,6 +256,8 @@ let stateData: SessionsPayload = {
 };
 let activeTab: 'shared' | 'codex' | 'antigravity' = 'shared';
 let searchTerm = '';
+let selectedWorkspace = '';
+let projectsCache: ProjectInfo[] = [];
 let selection: Selection | null = null;
 let targetApp: AppKind = 'codex';
 let lastTimelineEvents: BridgeEvent[] = [];
@@ -236,6 +266,7 @@ let pendingLockAction: { sharedId: string; mode: 'release' | 'steal' } | null = 
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const workspaceEl = $<HTMLDivElement>('workspace');
+const workspaceFilterEl = $<HTMLSelectElement>('workspace-filter');
 const sessionListEl = $<HTMLDivElement>('session-list');
 const emptyStageEl = $<HTMLDivElement>('empty-stage');
 const detailStageEl = $<HTMLElement>('detail-stage');
@@ -253,6 +284,7 @@ const btnSyncNow = $<HTMLButtonElement>('btn-sync-now');
 const connPill = $<HTMLSpanElement>('conn-pill');
 const modeSubtitle = $<HTMLParagraphElement>('mode-subtitle');
 const pairDialog = $<HTMLDialogElement>('pair-dialog');
+const projectSyncDialog = $<HTMLDialogElement>('project-sync-dialog');
 const lockDialog = $<HTMLDialogElement>('lock-dialog');
 
 // ------------------------------------------------------------------
@@ -320,6 +352,41 @@ function renderCounts(): void {
   }
 }
 
+function createOriginIcons(apps: AppKind[]): HTMLSpanElement {
+  const wrap = el('span', 'origin-icons');
+  const set = new Set(apps);
+  const hasCx = set.has('codex');
+  const hasAg = set.has('antigravity');
+  if (hasCx) {
+    const ic = el('span', 'app-icon app-icon-codex', 'CX');
+    ic.title = 'Edited in OpenAI Codex';
+    wrap.appendChild(ic);
+  }
+  if (hasAg) {
+    const ic = el('span', 'app-icon app-icon-agy', 'AG');
+    ic.title = 'Edited in Google Antigravity';
+    wrap.appendChild(ic);
+  }
+  if (hasCx && hasAg) {
+    wrap.title = 'Edited in both Codex & Antigravity (🟢🟣)';
+  } else if (hasCx) {
+    wrap.title = 'Origin: OpenAI Codex (🟢)';
+  } else if (hasAg) {
+    wrap.title = 'Origin: Google Antigravity (🟣)';
+  }
+  return wrap;
+}
+
+function renderWorkspaceFilter(): void {
+  const prev = selectedWorkspace;
+  workspaceFilterEl.replaceChildren(new Option('All Projects / Workspaces', ''));
+  for (const p of projectsCache) {
+    const label = `${p.name} (🟢${p.codex_count} · 🟣${p.antigravity_count} · ⇄${p.shared_count})`;
+    workspaceFilterEl.appendChild(new Option(label, p.workspace_path));
+  }
+  workspaceFilterEl.value = prev;
+}
+
 function renderList(): void {
   renderCounts();
   sessionListEl.replaceChildren();
@@ -327,6 +394,7 @@ function renderList(): void {
 
   if (activeTab === 'shared') {
     const items = stateData.shared_sessions.filter((s) => {
+      if (selectedWorkspace && s.workspace_path !== selectedWorkspace) return false;
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
@@ -336,7 +404,7 @@ function renderList(): void {
     });
     if (items.length === 0) {
       sessionListEl.appendChild(
-        el('p', 'card-meta', 'No paired sessions yet. Click "+ Pair" or pick a Codex/AGY session to bridge.'),
+        el('p', 'card-meta', 'No paired sessions yet. Click "⇄ Project" to sync a whole project or "+ Pair" for one session.'),
       );
       return;
     }
@@ -347,7 +415,14 @@ function renderList(): void {
         btn.classList.add('selected');
       }
       const top = el('div', 'card-top');
-      top.appendChild(el('span', 'card-title', s.title));
+      const titleWrap = el('div', 'card-title-wrap');
+      const contrib: AppKind[] =
+        s.contributing_apps && s.contributing_apps.length > 0
+          ? s.contributing_apps
+          : Array.from(new Set(s.bindings.map((b) => b.app_kind)));
+      titleWrap.appendChild(createOriginIcons(contrib));
+      titleWrap.appendChild(el('span', 'card-title', s.title));
+      top.appendChild(titleWrap);
       if (s.lock?.locked && s.lock.lease) {
         const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
         const dtag = s.lock.lease.holder_device_name ? `@${s.lock.lease.holder_device_name}` : '';
@@ -380,6 +455,7 @@ function renderList(): void {
   const nativeList =
     activeTab === 'codex' ? stateData.codex_threads : stateData.antigravity_conversations;
   const filtered = nativeList.filter((item) => {
+    if (selectedWorkspace && item.workspace_path !== selectedWorkspace) return false;
     if (!q) return true;
     return (
       item.title.toLowerCase().includes(q) ||
@@ -404,9 +480,19 @@ function renderList(): void {
     if (isSelected) btn.classList.add('selected');
 
     const top = el('div', 'card-top');
-    top.appendChild(el('span', 'card-title', item.title));
+    const titleWrap = el('div', 'card-title-wrap');
+    const linkedShared = item.shared_id
+      ? stateData.shared_sessions.find((s) => s.shared_id === item.shared_id)
+      : undefined;
+    const itemApps: AppKind[] =
+      linkedShared?.contributing_apps && linkedShared.contributing_apps.length > 0
+        ? linkedShared.contributing_apps
+        : [item.app_kind];
+    titleWrap.appendChild(createOriginIcons(itemApps));
+    titleWrap.appendChild(el('span', 'card-title', item.title));
+    top.appendChild(titleWrap);
     if (item.shared_id) {
-      top.appendChild(el('span', 'pill pill-muted', '⇄ Linked'));
+      top.appendChild(el('span', 'pill pill-muted', linkedShared?.origin_badge || '⇄ Linked'));
     } else if (item.native_active) {
       top.appendChild(el('span', 'pill pill-locked', 'Active'));
     }
@@ -471,7 +557,7 @@ async function selectSession(sel: Selection): Promise<void> {
 function renderDetail(data: any): void {
   const sess = data.session || {};
   const isShared = data.mode === 'shared';
-  lastTimelineTitle = sess.title || 'Session';
+  lastTimelineTitle = sess.badged_title || sess.title || 'Session';
   lastTimelineEvents = data.events || [];
   detailTitleEl.textContent = lastTimelineTitle;
 
@@ -654,7 +740,14 @@ function setTargetApp(app: AppKind): void {
 // ------------------------------------------------------------------
 
 async function refreshAll(): Promise<void> {
-  const res = await callBackend('bridge_list_sessions', { limit: 60 });
+  const [res, projRes] = await Promise.all([
+    callBackend('bridge_list_sessions', { limit: 60 }),
+    callBackend('bridge_list_projects', { limit: 50 }).catch(() => null),
+  ]);
+  if (projRes && Array.isArray(projRes.projects)) {
+    projectsCache = projRes.projects;
+    renderWorkspaceFilter();
+  }
   if (res && Array.isArray(res.shared_sessions)) {
     stateData = res;
     renderList();
@@ -669,6 +762,21 @@ async function refreshAll(): Promise<void> {
       if (tl?.ok) renderDetail(tl);
     }
   }
+}
+
+function openProjectSyncModal(): void {
+  const wsSel = $<HTMLSelectElement>('project-sync-ws');
+  wsSel.replaceChildren();
+  if (projectsCache.length === 0) {
+    wsSel.appendChild(new Option('No workspaces detected yet', ''));
+  } else {
+    for (const p of projectsCache) {
+      const lbl = `${p.name} — 🟢${p.codex_count}(+${p.codex_unbound}) · 🟣${p.antigravity_count}(+${p.antigravity_unbound})`;
+      wsSel.appendChild(new Option(lbl, p.workspace_path));
+    }
+    if (selectedWorkspace) wsSel.value = selectedWorkspace;
+  }
+  projectSyncDialog.showModal();
 }
 
 function openPairModal(): void {
@@ -779,6 +887,7 @@ function setupEventListeners(): void {
       btnSyncNow.disabled = false;
     }
   });
+  $('btn-project-sync-open').addEventListener('click', openProjectSyncModal);
   $('btn-pair-open').addEventListener('click', openPairModal);
   $('btn-empty-pair').addEventListener('click', openPairModal);
   $('btn-back-mobile').addEventListener('click', () => {
@@ -787,6 +896,11 @@ function setupEventListeners(): void {
 
   $('search-input').addEventListener('input', (e) => {
     searchTerm = (e.target as HTMLInputElement).value;
+    renderList();
+  });
+
+  workspaceFilterEl.addEventListener('change', () => {
+    selectedWorkspace = workspaceFilterEl.value;
     renderList();
   });
 
@@ -835,6 +949,34 @@ function setupEventListeners(): void {
     }
   });
 
+  projectSyncDialog.addEventListener('close', async () => {
+    const val = projectSyncDialog.returnValue;
+    projectSyncDialog.returnValue = '';
+    if (val !== 'confirm') return;
+    const ws = $<HTMLSelectElement>('project-sync-ws').value;
+    if (!ws) {
+      showToast('Select a project workspace first');
+      return;
+    }
+    const direction = $<HTMLSelectElement>('project-sync-dir').value;
+    const limit = Math.max(1, Math.min(100, Number($<HTMLInputElement>('project-sync-limit').value) || 15));
+    showToast(`Syncing conversations in ${baseName(ws)}…`);
+    const res = await callBackend('bridge_sync_project', {
+      workspace_path: ws,
+      direction,
+      limit,
+    });
+    if (res?.ok) {
+      const sm = res.summary || {};
+      showToast(`Project synced: 🟣→CX ${sm.to_codex || 0}, 🟢→AGY ${sm.to_antigravity || 0}, refreshed ${sm.refreshed || 0}`);
+      selectedWorkspace = ws;
+      activeTab = 'shared';
+      await refreshAll();
+    } else {
+      showToast(res?.error || 'Project sync failed');
+    }
+  });
+
   lockDialog.addEventListener('close', async () => {
     const val = lockDialog.returnValue;
     lockDialog.returnValue = '';
@@ -875,7 +1017,7 @@ async function boot(): Promise<void> {
   setupEventListeners();
 
   if (isEmbeddedIframe) {
-    const app = new App({ name: 'codex-agy-bridge', version: '0.1.0' }, {});
+    const app = new App({ name: 'codex-agy-bridge', version: '0.2.0' }, {});
     // Register handlers BEFORE connect() so no initial notification is missed
     app.ontoolresult = (result: any) => {
       const sc = result?.structuredContent;

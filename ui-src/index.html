@@ -20,6 +20,7 @@
           <span id="device-pill" class="pill pill-muted" title="Connected devices">Local</span>
           <span id="conn-pill" class="pill pill-muted">Connecting…</span>
           <button id="btn-sync-now" type="button" class="btn btn-ghost hidden" title="Sync across devices now">⇅ Sync</button>
+          <button id="btn-project-sync-open" type="button" class="btn btn-ghost" title="Sync all conversations under one project">⇄ Project</button>
           <button id="btn-pair-open" type="button" class="btn btn-primary">+ Pair</button>
           <button id="btn-refresh" type="button" class="btn btn-ghost" title="Refresh sessions">↻</button>
         </div>
@@ -35,6 +36,9 @@
               placeholder="Filter title, workspace, or #id…"
               aria-label="Filter sessions"
             />
+            <select id="workspace-filter" class="workspace-select" aria-label="Filter by project">
+              <option value="">All Projects / Workspaces</option>
+            </select>
             <div class="tabs" role="tablist" aria-label="Session categories">
               <button type="button" class="tab active" data-tab="shared" role="tab" aria-selected="true">
                 Shared <span class="count" id="cnt-shared">0</span>
@@ -134,6 +138,37 @@
         <div class="dialog-footer">
           <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
           <button type="submit" value="confirm" class="btn btn-primary">Bind &amp; Harvest</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Native Modal Dialog: Sync All Conversations in One Project -->
+    <dialog id="project-sync-dialog" closedby="any" aria-labelledby="project-sync-title">
+      <h1 id="project-sync-title" class="dialog-title">Sync Project Conversations</h1>
+      <p class="dialog-desc">
+        Mirror conversations under the same project between Codex and Antigravity. Titles are
+        automatically tagged with origin icons: 🟢 Codex, 🟣 Antigravity, or 🟢🟣 when both apps edit.
+      </p>
+      <form id="project-sync-form" method="dialog" class="dialog-form">
+        <label class="field">
+          <span>Project / Workspace</span>
+          <select id="project-sync-ws" autofocus></select>
+        </label>
+        <label class="field">
+          <span>Direction</span>
+          <select id="project-sync-dir">
+            <option value="both">Both ways (🟢 Codex ⇄ 🟣 Antigravity)</option>
+            <option value="to_codex">Antigravity → Codex only (🟣 bubbles)</option>
+            <option value="to_antigravity">Codex → Antigravity only (🟢 zero-token)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Recent conversations per app (max)</span>
+          <input id="project-sync-limit" type="number" min="1" max="100" value="15" />
+        </label>
+        <div class="dialog-footer">
+          <button type="submit" value="cancel" class="btn btn-ghost">Cancel</button>
+          <button type="submit" value="confirm" class="btn btn-primary">Sync Project</button>
         </div>
       </form>
     </dialog>

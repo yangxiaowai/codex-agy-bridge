@@ -255,6 +255,12 @@ class BridgeDaemon:
                     self._send_json(HTTPStatus.OK, {"ok": True, **daemon.engine.remote.status()})
                     return
 
+                if path == "/api/projects":
+                    limit = int((qs.get("limit") or ["100"])[0])
+                    projs = daemon.engine.list_projects(limit=limit)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "projects": projs})
+                    return
+
                 if path == "/api/sessions":
                     ws = (qs.get("workspace") or [None])[0]
                     q = (qs.get("q") or [""])[0]
@@ -358,11 +364,13 @@ class BridgeDaemon:
                         if stats["events_inserted"] > 0 or stats["sessions_merged"] > 0:
                             daemon.broadcaster.publish("state_changed", {"action": "remote_push", "stats": stats})
                         if stats["events_inserted"] > 0:
-                            # Asynchronously mirror newly replicated remote turns into local Codex/AGY chats!
-                            threading.Thread(
-                                target=daemon.engine.mirror_all_pending_local_peers,
-                                daemon=True,
-                            ).start()
+                            # Asynchronously mirror newly replicated remote turns into local Codex/AGY chats & refresh icons!
+                            def _post_remote_push() -> None:
+                                daemon.engine.mirror_all_pending_local_peers()
+                                for s in daemon.engine.store.list_shared_sessions(limit=50):
+                                    daemon.engine.sync_session_title_badges(s["shared_id"])
+
+                            threading.Thread(target=_post_remote_push, daemon=True).start()
                         self._send_json(
                             HTTPStatus.OK,
                             {"ok": True, "stats": stats, "lamport_clock": daemon.engine.store.current_lamport()},
@@ -442,10 +450,28 @@ class BridgeDaemon:
                         force_agy = bool(body.get("force_agy_push", False))
                         if sid:
                             res = daemon.engine.mirror_to_local_peers(str(sid), force_agy_push=force_agy)
+                            res["title_sync"] = daemon.engine.sync_session_title_badges(str(sid))
                         else:
                             res = daemon.engine.mirror_all_pending_local_peers(force_agy_push=force_agy)
                         daemon.broadcaster.publish("state_changed", {"action": "mirror", "shared_id": sid})
                         self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/api/sync_project":
+                        res = daemon.engine.sync_project(
+                            workspace_path=str(body.get("workspace_path") or ""),
+                            direction=str(body.get("direction") or "both"),
+                            limit=int(body.get("limit") or 20),
+                            push_agy=bool(body.get("push_agy", False)),
+                            dry_run=bool(body.get("dry_run", False)),
+                            project_id=str(body.get("project_id") or ""),
+                        )
+                        if not body.get("dry_run"):
+                            daemon.broadcaster.publish(
+                                "state_changed",
+                                {"action": "sync_project", "workspace_path": body.get("workspace_path")},
+                            )
+                        self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                         return
 
                     if path == "/api/hooks/passive_sync":
@@ -602,6 +628,8 @@ class BridgeDaemon:
                     folder_ev = int((res.get("folder") or {}).get("imported_events") or 0)
                     if pulled_ev > 0 or folder_ev > 0:
                         self.engine.mirror_all_pending_local_peers()
+                        for s in self.engine.store.list_shared_sessions(limit=50):
+                            self.engine.sync_session_title_badges(s["shared_id"])
                         self.broadcaster.publish(
                             "state_changed",
                             {"action": "bg_sync", "events_inserted": pulled_ev + folder_ev},

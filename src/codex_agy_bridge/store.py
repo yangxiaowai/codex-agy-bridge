@@ -10,9 +10,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from . import VALID_APPS
+from . import APP_ANTIGRAVITY, APP_CODEX, VALID_APPS
 from .config import BridgeConfig, detect_git_context, normalize_workspace_path
-from .security import redact_secrets, strip_nul_and_surrogates
+from .security import (
+    format_badged_session_title,
+    origin_icon_for_apps,
+    redact_secrets,
+    strip_nul_and_surrogates,
+    strip_origin_title_prefix,
+)
 
 
 def now_ms() -> int:
@@ -341,7 +347,7 @@ class BridgeStore:
             git_info = detect_git_context(norm_ws)
             repo_fingerprint = git_info["repo_fingerprint"]
             git_branch = git_branch or git_info["git_branch"]
-        clean_title = strip_nul_and_surrogates(title).strip() or f"Shared Session {sid[:8]}"
+        clean_title = strip_origin_title_prefix(title) or f"Shared Session {sid[:8]}"
         with self._tx(immediate=True) as conn:
             lclk = self._next_lamport(conn)
             conn.execute(
@@ -364,6 +370,26 @@ class BridgeStore:
             ).fetchone()
         return self._row_to_session(row, [], None)
 
+    def get_contributing_apps(self, shared_id: str) -> List[str]:
+        """Return ordered distinct apps that have authored events in this shared session."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT origin_app FROM shared_events WHERE shared_id = ?",
+                (shared_id,),
+            ).fetchall()
+            found = {str(r["origin_app"]) for r in rows if r["origin_app"]}
+            if not found:
+                brows = conn.execute(
+                    "SELECT DISTINCT app_kind FROM session_bindings WHERE shared_id = ?",
+                    (shared_id,),
+                ).fetchall()
+                found = {str(r["app_kind"]) for r in brows if r["app_kind"]}
+            ordered = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in found]
+            return ordered
+        finally:
+            conn.close()
+
     def get_shared_session(self, shared_id: str) -> Optional[Dict[str, Any]]:
         conn = self._connect()
         try:
@@ -383,7 +409,15 @@ class BridgeStore:
                 "SELECT COUNT(*) FROM message_queue WHERE shared_id = ? AND status = 'pending'",
                 (shared_id,),
             ).fetchone()[0]
-            result = self._row_to_session(row, bindings, lease)
+            ev_apps = [
+                str(r["origin_app"])
+                for r in conn.execute(
+                    "SELECT DISTINCT origin_app FROM shared_events WHERE shared_id = ?",
+                    (shared_id,),
+                ).fetchall()
+                if r["origin_app"]
+            ]
+            result = self._row_to_session(row, bindings, lease, ev_apps)
             result["pending_queue_count"] = int(pending_q)
             return result
         finally:
@@ -434,7 +468,15 @@ class BridgeStore:
                     "SELECT COUNT(*) FROM message_queue WHERE shared_id = ? AND status = 'pending'",
                     (sid,),
                 ).fetchone()[0]
-                item = self._row_to_session(row, bindings, lease)
+                ev_apps = [
+                    str(r["origin_app"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT origin_app FROM shared_events WHERE shared_id = ?",
+                        (sid,),
+                    ).fetchall()
+                    if r["origin_app"]
+                ]
+                item = self._row_to_session(row, bindings, lease, ev_apps)
                 item["pending_queue_count"] = int(pending_q)
                 results.append(item)
             return results
@@ -1177,9 +1219,17 @@ class BridgeStore:
         row: sqlite3.Row,
         bindings: List[sqlite3.Row],
         lease: Optional[sqlite3.Row],
+        event_apps: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         d = dict(row)
         d["archived"] = bool(d.get("archived"))
         d["bindings"] = [dict(b) for b in bindings]
         d["lease"] = dict(lease) if lease else None
+        found = {a for a in (event_apps or []) if a}
+        if not found:
+            found = {str(b["app_kind"]) for b in d["bindings"] if b.get("app_kind")}
+        contributing = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in found]
+        d["contributing_apps"] = contributing
+        d["origin_badge"] = origin_icon_for_apps(contributing)
+        d["badged_title"] = format_badged_session_title(str(d.get("title") or ""), contributing)
         return d

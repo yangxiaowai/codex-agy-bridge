@@ -1,0 +1,278 @@
+"""Tests for project-wide conversation sync and dynamic 🟢 / 🟣 / 🟢🟣 origin icon badges."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from codex_agy_bridge import APP_ANTIGRAVITY, APP_CODEX
+from codex_agy_bridge.config import BridgeConfig
+from codex_agy_bridge.hooks_agy import process_agy_hook
+from codex_agy_bridge.security import (
+    ORIGIN_ICON_AGY,
+    ORIGIN_ICON_BOTH,
+    ORIGIN_ICON_CODEX,
+    format_badged_session_title,
+    origin_icon_for_apps,
+    strip_origin_title_prefix,
+)
+from codex_agy_bridge.sync_engine import SyncEngine
+
+
+def _seed_agy_summaries(agy_home: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    """Seed conversation_summaries.db with (conv_id, title, workspace_path, project_id)."""
+    agy_home.mkdir(parents=True, exist_ok=True)
+    db = agy_home / "conversation_summaries.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            preview TEXT,
+            step_count INTEGER,
+            last_modified_time TEXT,
+            workspace_uris TEXT,
+            status TEXT,
+            source TEXT,
+            project_id TEXT,
+            agent_name TEXT,
+            last_user_input_time TEXT,
+            killed INTEGER DEFAULT 0,
+            parent_conversation_id TEXT DEFAULT '',
+            nesting_depth INTEGER DEFAULT 0,
+            not_fully_idle INTEGER DEFAULT 0
+        )
+        """
+    )
+    for idx, (cid, title, ws, pid) in enumerate(rows, start=1):
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO conversation_summaries VALUES (
+                ?, ?, ?, 4, ?, ?, 'IDLE', 'Antigravity App', ?, 'antigravity', ?, 0, '', 0, 0
+            )
+            """,
+            (
+                cid,
+                title,
+                title,
+                f"2026-12-27T08:0{idx}:00Z",
+                json.dumps([f"file://{ws}"]),
+                pid,
+                f"2026-12-27T08:0{idx}:00Z",
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _seed_codex_state_and_rollout(codex_home: Path, rows: list[tuple[str, str, str, str]]) -> None:
+    """Seed state_5.sqlite + rollout files with (thread_id, title, cwd, user_msg)."""
+    codex_home.mkdir(parents=True, exist_ok=True)
+    db = codex_home / "state_5.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS threads (
+            id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+            created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, thread_source TEXT,
+            originator TEXT, model_provider TEXT, model TEXT, cwd TEXT, title TEXT, name TEXT,
+            preview TEXT, first_user_message TEXT, archived INTEGER, history_mode TEXT, tokens_used INTEGER
+        )
+        """
+    )
+    sess_dir = codex_home / "sessions" / "2026" / "12" / "27"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    for idx, (tid, title, cwd, umsg) in enumerate(rows, start=1):
+        rpath = sess_dir / f"rollout-2026-12-27T08-0{idx}-00-{tid}.jsonl"
+        with open(rpath, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"timestamp": "2026-12-27T08:00:00Z", "ordinal": 0, "type": "session_meta", "payload": {"id": tid, "cwd": cwd}}) + "\n")
+            fh.write(json.dumps({"timestamp": "2026-12-27T08:00:01Z", "ordinal": 1, "type": "response_item", "payload": {"type": "message", "id": f"m-u-{idx}", "role": "user", "content": [{"type": "input_text", "text": umsg}]}}) + "\n")
+            fh.write(json.dumps({"timestamp": "2026-12-27T08:00:02Z", "ordinal": 2, "type": "response_item", "payload": {"type": "message", "id": f"m-a-{idx}", "role": "assistant", "content": [{"type": "output_text", "text": f"Codex answered: {umsg}"}]}}) + "\n")
+        ts = 1798360000 + idx * 10
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO threads VALUES (
+                ?, ?, ?, ?, ?, ?, 'vscode', 'cli', 'Codex Desktop', 'openai', 'gpt-6.3-astra',
+                ?, ?, ?, ?, ?, 0, 'paginated', 120
+            )
+            """,
+            (tid, str(rpath), ts, ts, ts * 1000, ts * 1000, cwd, title, title, umsg, umsg),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _write_agy_transcript(agy_home: Path, conv_id: str, turns: list[tuple[str, str]]) -> Path:
+    tpath = agy_home / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    step = 0
+    with open(tpath, "w", encoding="utf-8") as fh:
+        for u, a in turns:
+            fh.write(json.dumps({"step_index": step, "type": "USER_INPUT", "content": u, "created_at": "2026-12-27T08:05:00Z"}, ensure_ascii=False) + "\n")
+            step += 1
+            fh.write(json.dumps({"step_index": step, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": a, "created_at": "2026-12-27T08:05:04Z"}, ensure_ascii=False) + "\n")
+            step += 1
+    return tpath
+
+
+class TestProjectSyncAndOriginIcons(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bridge_proj_sync_"))
+        self.proj_a = self.tmp / "project_alpha"
+        self.proj_b = self.tmp / "project_beta"
+        self.proj_a.mkdir()
+        self.proj_b.mkdir()
+        self.cfg = BridgeConfig(
+            bridge_home=self.tmp / "bridge",
+            codex_home=self.tmp / "codex",
+            agy_home=self.tmp / "agy",
+            agy_config_home=self.tmp / "agy_cfg",
+            codex_bin="/fake/codex",
+            agentapi_bin=None,
+            device_id_override="dev-mini",
+            device_name_override="Mac mini",
+        )
+        self.engine = SyncEngine(self.cfg)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_origin_icon_helpers_and_prefix_stripping(self) -> None:
+        self.assertEqual(origin_icon_for_apps([APP_CODEX]), ORIGIN_ICON_CODEX)
+        self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY]), ORIGIN_ICON_AGY)
+        self.assertEqual(origin_icon_for_apps([APP_CODEX, APP_ANTIGRAVITY]), ORIGIN_ICON_BOTH)
+        self.assertEqual(origin_icon_for_apps([APP_ANTIGRAVITY, APP_CODEX]), ORIGIN_ICON_BOTH)
+        self.assertEqual(strip_origin_title_prefix("🟢🟣 ⇄ 设计论文主图"), "设计论文主图")
+        self.assertEqual(format_badged_session_title("🟣 设计论文主图", [APP_CODEX, APP_ANTIGRAVITY]), "🟢🟣 设计论文主图")
+        self.assertEqual(format_badged_session_title("🟢 API 重构", [APP_CODEX]), "🟢 API 重构")
+
+    def test_project_discovery_dry_run_sync_and_dynamic_dual_icon_upgrade(self) -> None:
+        # Seed Project Alpha (1 Codex-only + 1 AGY-only) and Project Beta (1 AGY-only, must remain untouched!)
+        _seed_codex_state_and_rollout(
+            self.cfg.codex_home,
+            [("cx-alpha-1", "设计主图 Fig.1", str(self.proj_a), "画一张论文主图")],
+        )
+        _seed_agy_summaries(
+            self.cfg.agy_home,
+            [
+                ("ag-alpha-1", "Zotero 论文下载", str(self.proj_a), "proj-alpha-uuid"),
+                ("ag-beta-1", "Beta 无关对话", str(self.proj_b), "proj-beta-uuid"),
+            ],
+        )
+        _write_agy_transcript(self.cfg.agy_home, "ag-alpha-1", [("下载缺失的 3 篇 PDF", "已完成下载并归档。")])
+
+        # 1. Resolve Antigravity project_id from workspace path
+        self.assertEqual(self.engine.agy.resolve_project_id(str(self.proj_a)), "proj-alpha-uuid")
+        self.assertEqual(self.engine.agy.resolve_project_id(str(self.proj_b)), "proj-beta-uuid")
+
+        # 2. List projects detects both Alpha and Beta accurately
+        projs = self.engine.list_projects()
+        by_path = {p["workspace_path"]: p for p in projs}
+        self.assertEqual(by_path[str(self.proj_a.resolve())]["codex_unbound"], 1)
+        self.assertEqual(by_path[str(self.proj_a.resolve())]["antigravity_unbound"], 1)
+        self.assertEqual(by_path[str(self.proj_b.resolve())]["antigravity_unbound"], 1)
+
+        # 3. Dry run previews exact planned icons without mutating store
+        dry = self.engine.sync_project(str(self.proj_a), dry_run=True)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["resolved_project_id"], "proj-alpha-uuid")
+        self.assertEqual(dry["to_mirror_to_codex"][0]["planned_title"], "🟣 Zotero 论文下载")
+        self.assertEqual(dry["to_mirror_to_antigravity"][0]["planned_title"], "🟢 设计主图 Fig.1")
+        self.assertEqual(len(self.engine.store.list_shared_sessions()), 0)
+
+        # 4. Execute bidirectional sync_project on Project Alpha (mocking external RPC creates & renames)
+        created_codex: list[dict] = []
+        created_agy: list[dict] = []
+        renamed_codex: list[tuple[str, str]] = []
+        renamed_agy: list[tuple[str, str]] = []
+
+        def fake_create_cx(**kw):
+            tid = f"cx-mirrored-{len(created_codex) + 1}"
+            created_codex.append({"tid": tid, **kw})
+            return {"ok": True, "thread_id": tid}
+
+        def fake_create_ag(**kw):
+            cid = f"ag-mirrored-{len(created_agy) + 1}"
+            created_agy.append({"cid": cid, **kw})
+            return {"ok": True, "conversation_id": cid}
+
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_create_cx),
+            mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_create_ag),
+            mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
+            mock.patch.object(self.engine.agy, "update_conversation_title", side_effect=lambda c, n: (renamed_agy.append((c, n)), True)[1]),
+        ):
+            res = self.engine.sync_project(str(self.proj_a))
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["summary"]["to_codex"], 1)
+        self.assertEqual(res["summary"]["to_antigravity"], 1)
+        self.assertEqual(res["summary"]["errors"], 0)
+
+        # Verify AGY -> Codex got 🟣 icon and mirrored events
+        self.assertEqual(created_codex[0]["title"], "🟣 Zotero 论文下载")
+        self.assertEqual(len(created_codex[0]["mirror_events"]), 2)
+        # Verify Codex -> AGY got 🟢 icon, ZERO-token empty prompt, and exact projectId!
+        self.assertEqual(created_agy[0]["title"], "🟢 设计主图 Fig.1")
+        self.assertEqual(created_agy[0]["prompt_text"], "")
+        self.assertEqual(created_agy[0]["project_id"], "proj-alpha-uuid")
+
+        # Verify idempotency: running sync_project again creates ZERO duplicates!
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.codex, "create_thread_with_context", side_effect=fake_create_cx),
+            mock.patch.object(self.engine.agy, "create_conversation", side_effect=fake_create_ag),
+            mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
+            mock.patch.object(self.engine.agy, "update_conversation_title", side_effect=lambda c, n: (renamed_agy.append((c, n)), True)[1]),
+        ):
+            res2 = self.engine.sync_project(str(self.proj_a))
+        self.assertEqual(res2["summary"]["to_codex"], 0)
+        self.assertEqual(res2["summary"]["to_antigravity"], 0)
+        self.assertEqual(res2["summary"]["refreshed"], 2)
+
+        # 5. DYNAMIC DUAL-ICON UPGRADE: User now edits the Codex-origin session (`🟢 设计主图 Fig.1`) inside Antigravity!
+        mirrored_agy_cid = created_agy[0]["cid"]
+        sid_codex_origin = res["synced_to_antigravity"][0]["shared_id"]
+        sess_before = self.engine.store.get_shared_session(sid_codex_origin)
+        self.assertEqual(sess_before["origin_badge"], ORIGIN_ICON_CODEX)
+        self.assertEqual(sess_before["contributing_apps"], [APP_CODEX])
+
+        tpath_new = _write_agy_transcript(
+            self.cfg.agy_home,
+            mirrored_agy_cid,
+            [("帮我把主图配色改成浅色论文风", "已改成高对比度浅色学术配色。")],
+        )
+        renamed_codex.clear()
+        renamed_agy.clear()
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.codex, "set_thread_name", side_effect=lambda t, n: (renamed_codex.append((t, n)), {"ok": True})[1]),
+            mock.patch.object(self.engine.agy, "update_conversation_title", side_effect=lambda c, n: (renamed_agy.append((c, n)), True)[1]),
+        ):
+            process_agy_hook(
+                {"hookEventName": "Stop", "conversationId": mirrored_agy_cid, "transcriptPath": str(tpath_new)},
+                config=self.cfg,
+                engine=self.engine,
+            )
+
+        # BOTH apps' titles MUST now automatically upgrade from `🟢` -> `🟢🟣`!
+        sess_after = self.engine.store.get_shared_session(sid_codex_origin)
+        self.assertEqual(sess_after["origin_badge"], ORIGIN_ICON_BOTH)
+        self.assertEqual(sess_after["contributing_apps"], [APP_CODEX, APP_ANTIGRAVITY])
+        self.assertEqual(sess_after["badged_title"], "🟢🟣 设计主图 Fig.1")
+        self.assertIn(("cx-alpha-1", "🟢🟣 设计主图 Fig.1"), renamed_codex)
+        self.assertIn((mirrored_agy_cid, "🟢🟣 设计主图 Fig.1"), renamed_agy)
+
+
+if __name__ == "__main__":
+    unittest.main()

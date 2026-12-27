@@ -49,6 +49,18 @@ or left sidebar.
 - Call `bridge_mirror_now` anytime to force an immediate native in-chat mirror
   pass across local bindings.
 
+### 3.5 Sync All Conversations Under One Project (Dynamic `🟢` / `🟣` / `🟢🟣` Icons)
+- Call `bridge_list_projects` to discover all workspaces across Codex and
+  Antigravity (with unbound counts and resolved Antigravity `project_id`).
+- Call `bridge_sync_project` with `workspace_path` (try `dry_run: true` first to
+  preview) to sync conversations belonging to the same project:
+  - Antigravity-only chats mirror into Codex with `🟣 <title>` and native bubbles.
+  - Codex-only chats create zero-token idle conversations in Antigravity's
+    matching project with `🟢 <title>`.
+  - Whenever **both** Codex and Antigravity contribute edits to a shared
+    session, titles on **both** apps automatically upgrade to dual-icon
+    `🟢🟣 <title>`.
+
 ### 4. Seamless Handoff & Concurrent Lock Control
 - Call `bridge_handoff` with `target_app` (`"codex"` or `"antigravity"`) and
   optional `prompt`.

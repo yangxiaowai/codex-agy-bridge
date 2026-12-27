@@ -48,6 +48,9 @@
 
 ## 核心特性
 
+- **同项目会话一键同步 + 动态单/双来源图标（`🟢` / `🟣` / `🟢🟣`）**：
+  - 支持直接按项目/工作区批量同步两边会话（CLI `sync-project`、MCP `bridge_sync_project` 或控制台顶部 **⇄ Project** 按钮）：Antigravity 独有会话原生投影进 Codex 聊天气泡，Codex 独有会话零 Token 自动建入对应 Antigravity 项目的侧边栏。
+  - 每条同步会话的标题与控制台卡片均自动标记来源图标：仅 Codex 编辑显示 **`🟢`**、仅 Antigravity 编辑显示 **`🟣`**；一旦**两边都有过编辑/发送记录**，双端原生标题自动同步升级为双图标 **`🟢🟣`**！
 - **原生会话窗口直接同步（`v0.2.0`）**：
   - **同步到 Codex 原生会话（默认开启 · 零 Token）**：当 Antigravity（或另一台 Mac 上的 Codex）完成一轮回复且本机配对的 Codex 线程空闲时，Bridge 按 Codex 官方 rollout 格式追加标准轮次记录并调用 `codex app-server` 的 `thread/resume`，由 **Codex 自己的投影器** 自动生成 `thread_history_1.sqlite` 索引。你在 Codex Desktop/CLI 中打开该会话即可**直接看到带 `🟣 [Antigravity · @MacBook Pro · #短ID]` 徽章的原生聊天气泡**，并且模型已自带完整记忆，可直接接着往下聊（不改写 Codex SQLite、无回环重复、无重复注入；若 Codex 正在运行持有写锁，则安全延后并在下一次发消息时通过 `UserPromptSubmit` 自动注入上下文）。
   - **同步到 Antigravity 原生会话（内联完整卡片 + 可选零 Token 实时推送）**：严格不篡改 Antigravity 私有 Protobuf `.db`；`SessionStart` 与 `PreInvocation` 会通过 `systemMessage.metadata.user_markdown` 在 Antigravity 聊天画布内联渲染完整的 `🟢 Codex` 同步对话卡片（包含完整用户提问、Codex 回复、修改文件与设备/Git 标识），同时将 `<peer_session_sync>` 持久化到模型上下文中。支持可选开启即时推送（`codex-agy-bridge mirror --agy-live-push on`）：通过 Sidecar `agentapi send-message --as-user` 触发 `PreInvocation` 零 Token 短路（`terminationBehavior: "terminate"`），空闲时实时把 Codex 新消息推入 Antigravity 聊天流。
@@ -142,6 +145,8 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge timeline --shared-id <shared_id>                 # 查看带来源徽章的合流记录
 ./bin/codex-agy-bridge lock inspect|release|steal <shared_id>           # 查看/释放/抢占排他写锁
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "后续指令"    # 锁定期间安全排队
+./bin/codex-agy-bridge projects                                         # 查看双端识别到的全部项目及未同步会话数
+./bin/codex-agy-bridge sync-project [项目路径] [--dry-run] [--limit 20]  # 一键同步同项目下两边会话并打 🟢/🟣/🟢🟣 图标
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并原生镜像对话气泡到对端
 ./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]    # 立即触发本地原生会话镜像
 ./bin/codex-agy-bridge mirror --agy-live-push on                        # 可选：开启 Antigravity 空闲零 Token 实时推送

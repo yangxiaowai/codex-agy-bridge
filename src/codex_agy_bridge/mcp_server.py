@@ -190,6 +190,64 @@ def _tool_specs() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "bridge_list_projects",
+            "title": "List Projects / Workspaces",
+            "description": (
+                "List all detected projects/workspaces across Codex and Antigravity with "
+                "unbound conversation counts and resolved Antigravity project IDs."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 50},
+                },
+            },
+        },
+        {
+            "name": "bridge_sync_project",
+            "title": "Sync All Project Conversations",
+            "description": (
+                "Synchronize conversations under the same project/workspace across Codex and "
+                "Antigravity in one pass, automatically marking each conversation's title with "
+                "its active app origin icon(s): 🟢 (Codex only), 🟣 (Antigravity only), or "
+                "🟢🟣 (both apps have edited it)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_path": {
+                        "type": "string",
+                        "description": "Absolute local workspace/project directory path to synchronize.",
+                    },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["both", "to_codex", "to_antigravity"],
+                        "default": "both",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 20,
+                        "description": "Maximum most-recent conversations per app to synchronize.",
+                    },
+                    "push_agy": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Also trigger zero-token Sidecar live push into newly synced Antigravity chats.",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Preview planned syncs without creating or modifying conversations.",
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional explicit Antigravity projectId override.",
+                    },
+                },
+                "required": ["workspace_path"],
+            },
+        },
+        {
             "name": "bridge_mirror_now",
             "title": "Mirror Into Native Chats",
             "description": (
@@ -251,6 +309,52 @@ class BridgeMCPServer:
 
     def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         args = args or {}
+
+        if name == "bridge_list_projects":
+            limit = int(args.get("limit") or 50)
+            data = self.daemon.request("GET", f"/api/projects?limit={limit}", timeout=4.0)
+            if not data:
+                data = {"ok": True, "projects": self.engine.list_projects(limit=limit)}
+            projs = data.get("projects") or []
+            lines = [f"Detected {len(projs)} project(s):"]
+            for p in projs[:20]:
+                lines.append(
+                    f"- {p['name']} ({p['workspace_path']}): "
+                    f"shared={p['shared_count']}, codex={p['codex_count']} (unbound {p['codex_unbound']}), "
+                    f"agy={p['antigravity_count']} (unbound {p['antigravity_unbound']})"
+                )
+            return self._ok_result("\n".join(lines), data)
+
+        if name == "bridge_sync_project":
+            payload = {
+                "workspace_path": str(args.get("workspace_path") or ""),
+                "direction": str(args.get("direction") or "both"),
+                "limit": int(args.get("limit") or 20),
+                "push_agy": bool(args.get("push_agy", False)),
+                "dry_run": bool(args.get("dry_run", False)),
+                "project_id": str(args.get("project_id") or ""),
+            }
+            data = self.daemon.request("POST", "/api/sync_project", body=payload, timeout=60.0)
+            if not data:
+                data = self.engine.sync_project(**payload)
+            if not data.get("ok"):
+                return self._err_result(str(data.get("error") or "Project sync failed"), data)
+            if data.get("dry_run"):
+                txt = (
+                    f"[Dry run] {data['workspace_path']}: "
+                    f"{len(data.get('to_mirror_to_codex') or [])} AGY -> Codex (🟣), "
+                    f"{len(data.get('to_mirror_to_antigravity') or [])} Codex -> AGY (🟢), "
+                    f"{len(data.get('existing_shared') or [])} shared to refresh."
+                )
+            else:
+                sm = data.get("summary") or {}
+                txt = (
+                    f"Synced project {data['workspace_path']}: "
+                    f"{sm.get('to_codex', 0)} AGY -> Codex (🟣), "
+                    f"{sm.get('to_antigravity', 0)} Codex -> AGY (🟢), "
+                    f"{sm.get('refreshed', 0)} shared refreshed, {sm.get('errors', 0)} errors."
+                )
+            return self._ok_result(txt, data)
 
         if name == "bridge_mirror_now":
             sid = args.get("shared_id")

@@ -270,7 +270,8 @@ html, body {
   gap: 8px;
 }
 
-.search-input {
+.search-input,
+.workspace-select {
   width: 100%;
   padding: 7px 10px;
   border-radius: var(--radius-sm);
@@ -280,9 +281,51 @@ html, body {
   font: inherit;
 }
 
-.search-input:focus {
+.search-input:focus,
+.workspace-select:focus {
   outline: 2px solid var(--agy);
   outline-offset: -1px;
+}
+
+/* Dual/Single App Origin Icon Badges (Codex / Antigravity / Both) */
+.origin-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.app-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  border: 1px solid transparent;
+}
+
+.app-icon-codex {
+  background: var(--codex-bg);
+  color: var(--codex);
+  border-color: color-mix(in srgb, var(--codex) 35%, transparent);
+}
+
+.app-icon-agy {
+  background: var(--agy-bg);
+  color: var(--agy);
+  border-color: color-mix(in srgb, var(--agy) 35%, transparent);
+}
+
+.card-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 
 .tabs {

@@ -140,6 +140,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ho.add_argument("--steal", action="store_true")
     p_ho.add_argument("--json", action="store_true")
 
+    # projects & sync-project (workspace-wide sync with 🟢 / 🟣 / 🟢🟣 origin icons)
+    p_prjs = sub.add_parser("projects", help="List workspaces/projects across Codex and Antigravity")
+    p_prjs.add_argument("--limit", type=int, default=30)
+    p_prjs.add_argument("--json", action="store_true")
+
+    p_sp = sub.add_parser(
+        "sync-project",
+        help="Sync all recent conversations under one project/workspace across Codex & Antigravity with 🟢 / 🟣 / 🟢🟣 icons",
+    )
+    p_sp.add_argument("workspace", nargs="?", default=None, help="Project folder path (defaults to current working directory)")
+    p_sp.add_argument("--direction", choices=["both", "to_codex", "to_antigravity"], default="both")
+    p_sp.add_argument("--limit", type=int, default=20, help="Max recent conversations per app (default 20)")
+    p_sp.add_argument("--push-agy", action="store_true", help="Also push zero-token live cards into idle Antigravity chats")
+    p_sp.add_argument("--project-id", default="", help="Optional explicit Antigravity projectId")
+    p_sp.add_argument("--dry-run", action="store_true", help="Preview conversations to sync without mutating anything")
+    p_sp.add_argument("--json", action="store_true")
+
     # mirror (direct native in-chat mirroring)
     p_mir = sub.add_parser("mirror", help="Mirror peer turns directly into local native Codex/Antigravity chats or configure mirror settings")
     p_mir.add_argument("--shared-id", default=None, help="Specific shared_id to mirror (defaults to all pending local sessions)")
@@ -368,7 +385,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"{b['app_kind']}{'@' + b['device_name'] if b.get('device_name') else ''}#{short_id(b['native_id'])}({'↻' + str(b['unsynced_peer_events']) if b['sync_state'] == 'behind' else '✓'})"
                     for b in item["bindings"]
                 )
-                print(f"  [{lstr}] {item['shared_id']} | {item['title']} | {peers}")
+                badge = item.get("origin_badge") or "⇄"
+                print(f"  [{lstr}] {badge} {item['title']} ({short_id(item['shared_id'])}) | {peers}")
         print("\n== Recent Codex Threads ==")
         for t in data["codex_threads"][:10]:
             flag = f"⇄ {short_id(t['shared_id'])}" if t.get("shared_id") else "○"
@@ -436,6 +454,53 @@ def main(argv: Optional[List[str]] = None) -> int:
         item = engine.store.enqueue_message(args.shared_id, args.target, args.message)
         _print_json(item)
         return 0
+
+    if args.cmd == "projects":
+        daemon_res = DaemonClient(config).request("GET", f"/api/projects?limit={args.limit}", timeout=4.0)
+        projs = (daemon_res or {}).get("projects") if daemon_res else engine.list_projects(limit=args.limit)
+        if args.json:
+            _print_json({"ok": True, "projects": projs})
+            return 0
+        print(f"Detected {len(projs)} project(s):")
+        for p in projs:
+            print(
+                f"  - {p['name']} | shared={p['shared_count']} "
+                f"🟢Codex={p['codex_count']}(+{p['codex_unbound']} new) "
+                f"🟣AGY={p['antigravity_count']}(+{p['antigravity_unbound']} new)\n"
+                f"    path: {p['workspace_path']}"
+            )
+        return 0
+
+    if args.cmd == "sync-project":
+        ws_path = args.workspace or os.getcwd()
+        req_body = {
+            "workspace_path": ws_path,
+            "direction": args.direction,
+            "limit": args.limit,
+            "push_agy": args.push_agy,
+            "dry_run": args.dry_run,
+            "project_id": args.project_id,
+        }
+        daemon_res = DaemonClient(config).request("POST", "/api/sync_project", body=req_body, timeout=60.0)
+        res = daemon_res or engine.sync_project(**req_body)
+        if args.json or args.dry_run:
+            _print_json(res)
+        else:
+            sm = res.get("summary") or {}
+            print(
+                f"Project synced: {res.get('workspace_path')}\n"
+                f"  🟣 AGY -> Codex       : {sm.get('to_codex', 0)}\n"
+                f"  🟢 Codex -> AGY       : {sm.get('to_antigravity', 0)}\n"
+                f"  🟢🟣 Shared refreshed : {sm.get('refreshed', 0)}\n"
+                f"  Errors                : {sm.get('errors', 0)}"
+            )
+            for item in res.get("synced_to_codex") or []:
+                print(f"    + {item['title']} (codex #{short_id(item['codex_id'])}, {item['events']} events)")
+            for item in res.get("synced_to_antigravity") or []:
+                print(f"    + {item['title']} (agy #{short_id(item['agy_id'])}, {item['events']} events)")
+            for err in res.get("errors") or []:
+                print(f"    ! error ({err.get('step')}): {err.get('error')}")
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "mirror":
         if args.codex_native is not None or args.agy_live_push is not None:

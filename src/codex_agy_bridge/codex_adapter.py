@@ -126,16 +126,14 @@ class CodexAdapter:
             if not include_subagents:
                 clauses.append("(thread_source IS NULL OR thread_source != 'subagent')")
                 clauses.append("source NOT LIKE '{\"subagent\"%'")
-            if workspace_path:
-                norm = normalize_workspace_path(workspace_path)
-                clauses.append("cwd = ?")
-                params.append(norm)
             if query:
                 like = f"%{query}%"
                 clauses.append("(title LIKE ? OR preview LIKE ? OR name LIKE ? OR id LIKE ?)")
                 params.extend([like, like, like, like])
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            params.append(int(limit))
+            norm_filter = normalize_workspace_path(workspace_path) if workspace_path else ""
+            sql_limit = int(limit * 6) if norm_filter else int(limit)
+            params.append(sql_limit)
             rows = conn.execute(
                 f"""
                 SELECT id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms,
@@ -150,6 +148,9 @@ class CodexAdapter:
             ).fetchall()
             out: List[Dict[str, Any]] = []
             for r in rows:
+                norm_cwd = normalize_workspace_path(r["cwd"])
+                if norm_filter and norm_cwd != norm_filter:
+                    continue
                 tid = str(r["id"])
                 updated_ms = int(r["updated_at_ms"] or (int(r["updated_at"] or 0) * 1000))
                 created_ms = int(r["created_at_ms"] or (int(r["created_at"] or 0) * 1000))
@@ -160,7 +161,7 @@ class CodexAdapter:
                         "native_id": tid,
                         "title": title[:160],
                         "preview": (r["preview"] or r["first_user_message"] or "")[:240],
-                        "workspace_path": normalize_workspace_path(r["cwd"]),
+                        "workspace_path": norm_cwd,
                         "originator": r["originator"] or r["source"] or "Codex",
                         "source": r["source"] or "",
                         "model": r["model"] or "",
@@ -171,6 +172,8 @@ class CodexAdapter:
                         "native_active": bool(self.is_thread_writer_locked(tid)),
                     }
                 )
+                if len(out) >= limit:
+                    break
             return out
         except sqlite3.Error:
             return []
@@ -494,15 +497,18 @@ class CodexAdapter:
         self.config.codex_home.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["CODEX_HOME"] = str(self.config.codex_home)
-        proc = subprocess.Popen(
-            [self.config.codex_bin, "app-server", "--stdio"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
+        try:
+            proc = subprocess.Popen(
+                [self.config.codex_bin, "app-server", "--stdio"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except OSError as exc:
+            return [], str(exc)
 
         def send(obj: Dict[str, Any]) -> None:
             assert proc.stdin is not None
@@ -855,15 +861,18 @@ class CodexAdapter:
         norm_cwd = normalize_workspace_path(cwd) or os.getcwd()
         env = os.environ.copy()
         env["CODEX_HOME"] = str(self.config.codex_home)
-        proc = subprocess.Popen(
-            [self.config.codex_bin, "app-server", "--stdio"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
+        try:
+            proc = subprocess.Popen(
+                [self.config.codex_bin, "app-server", "--stdio"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
 
         def send(obj: Dict[str, Any]) -> None:
             assert proc.stdin is not None
@@ -1034,6 +1043,25 @@ class CodexAdapter:
         if warnings:
             out["warnings"] = warnings
         return out
+
+    def set_thread_name(self, thread_id: str, name: str) -> Dict[str, Any]:
+        """Update a Codex thread's display name via official app-server RPC when writer-unlocked."""
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {
+                "ok": False,
+                "locked": True,
+                "error": f"Codex thread #{thread_id[:8]} currently has an active writer; deferred rename.",
+            }
+        clean = strip_nul_and_surrogates(name).strip()[:140]
+        if not clean:
+            return {"ok": False, "error": "Empty thread name"}
+        _, err = self._run_rpc_session(
+            [("thread/name/set", {"threadId": thread_id, "name": clean})],
+            timeout_sec=10.0,
+        )
+        if err:
+            return {"ok": False, "error": err}
+        return {"ok": True, "thread_id": thread_id, "name": clean}
 
     def inject_context_into_thread(self, thread_id: str, context_text: str) -> Dict[str, Any]:
         """Inject peer history into an existing idle Codex thread without calling the model."""
