@@ -7,6 +7,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import select
 import sqlite3
 import subprocess
@@ -28,6 +29,18 @@ from .security import (
 )
 
 
+_SHELL_WRAP_RE = re.compile(r"^(?:/bin/(?:z|ba|da)?sh|zsh|bash|sh)\s+-(?:lc|c)\s+(.+)$", re.DOTALL)
+
+
+def _clean_shell_command(cmd: str) -> str:
+    s = (cmd or "").strip()
+    m = _SHELL_WRAP_RE.match(s)
+    if m:
+        inner = m.group(1).strip()
+        if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+            inner = inner[1:-1]
+        s = inner.strip()
+    return s.splitlines()[0][:180] if s else ""
 def _ms_to_iso_z(ts_ms: int) -> str:
     try:
         dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=datetime.timezone.utc)
@@ -373,9 +386,9 @@ class CodexAdapter:
                 nonlocal tool_buf, files_buf
                 if not tool_buf and not files_buf:
                     return
-                summary_lines = tool_buf[:12]
-                if len(tool_buf) > 12:
-                    summary_lines.append(f"... (+{len(tool_buf) - 12} more tool calls)")
+                summary_lines = tool_buf[:20]
+                if len(tool_buf) > 20:
+                    summary_lines.append(f"... (+{len(tool_buf) - 20} more tool calls)")
                 events.append(
                     {
                         "dedup_key": f"codex:{thread_id}:tools:{last_tool_turn}:{last_tool_ord}",
@@ -448,11 +461,32 @@ class CodexAdapter:
                         }
                     )
                 elif itype == "commandExecution":
-                    cmd = str(payload.get("command") or "").strip()
+                    cmd = _clean_shell_command(str(payload.get("command") or ""))
                     ec = payload.get("exitCode")
-                    status = payload.get("status") or ""
-                    label = f"$ {cmd[:140]}" + (f" (exit={ec})" if ec is not None else f" ({status})")
-                    tool_buf.append(label)
+                    dur_ms = payload.get("durationMs")
+                    status = str(payload.get("status") or "")
+                    actions = payload.get("commandActions") or []
+                    # Map read-only Codex commandActions cleanly to Antigravity's read_file / search vocabulary
+                    mapped = ""
+                    if isinstance(actions, list) and len(actions) == 1 and isinstance(actions[0], dict):
+                        atype = str(actions[0].get("type") or "")
+                        apath = str(actions[0].get("path") or actions[0].get("file") or "")
+                        if atype == "read" and apath:
+                            mapped = f"read_file: {apath}"
+                        elif atype in ("listFiles", "search"):
+                            q = str(actions[0].get("query") or apath or cmd)
+                            mapped = f"search: {q[:140]}"
+                    if not mapped:
+                        meta_bits = []
+                        if ec is not None:
+                            meta_bits.append(f"exit={ec}")
+                        elif status:
+                            meta_bits.append(status)
+                        if isinstance(dur_ms, int) and dur_ms > 0:
+                            meta_bits.append(f"{dur_ms}ms")
+                        suffix = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                        mapped = f"run_command: {cmd}{suffix}"
+                    tool_buf.append(mapped)
                     last_tool_turn = turn_id
                     last_tool_ts = ts_ms
                     last_tool_ord = ordinal
@@ -463,18 +497,40 @@ class CodexAdapter:
                             p = ch.get("path") or ch.get("filePath") or ch.get("newPath")
                             if p:
                                 files_buf.append(str(p))
-                                tool_buf.append(f"edit: {p}")
+                                tool_buf.append(f"edit_file: {p}")
                     last_tool_turn = turn_id
                     last_tool_ts = ts_ms
                     last_tool_ord = ordinal
                 elif itype == "mcpToolCall":
-                    srv = payload.get("server") or ""
-                    tool = payload.get("tool") or ""
+                    srv = str(payload.get("server") or "")
+                    tool = str(payload.get("tool") or "")
+                    dur_ms = payload.get("durationMs")
                     if srv != "codex_agy_bridge":
-                        tool_buf.append(f"mcp:{srv}/{tool}")
+                        dur_s = f" ({dur_ms}ms)" if isinstance(dur_ms, int) and dur_ms > 0 else ""
+                        tool_buf.append(f"call_mcp_tool: {srv}/{tool}{dur_s}")
                         last_tool_turn = turn_id
                         last_tool_ts = ts_ms
                         last_tool_ord = ordinal
+                elif itype == "webSearch":
+                    q = str(payload.get("query") or "").strip()
+                    if not q and isinstance(payload.get("action"), dict):
+                        q = str(payload["action"].get("query") or payload["action"].get("url") or "").strip()
+                    tool_buf.append(f"search_web: {q[:140] or 'web query'}")
+                    last_tool_turn = turn_id
+                    last_tool_ts = ts_ms
+                    last_tool_ord = ordinal
+                elif itype == "imageView":
+                    p = str(payload.get("path") or payload.get("filePath") or "").strip()
+                    tool_buf.append(f"read_file: {p or '[image]'}")
+                    last_tool_turn = turn_id
+                    last_tool_ts = ts_ms
+                    last_tool_ord = ordinal
+                elif itype in ("subAgentActivity", "collabAgentToolCall"):
+                    lbl = str(payload.get("title") or payload.get("role") or payload.get("tool") or "subagent").strip()
+                    tool_buf.append(f"invoke_subagent: {lbl[:120]}")
+                    last_tool_turn = turn_id
+                    last_tool_ts = ts_ms
+                    last_tool_ord = ordinal
 
             flush_tools()
             return events[-limit:]

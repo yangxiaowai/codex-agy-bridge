@@ -295,7 +295,8 @@ class TestNativeChatMirror(unittest.TestCase):
             advance_origin_binding=True,
         )
 
-        # Add a second turn so we verify TRUE alternating multi-turn User <-> Assistant injectSteps!
+        # Add a second turn WITH tool calls so we verify:
+        #   Turn 1 Asst -> Turn 2 User -> Turn 2 Collapsed Tool Step (<details>) -> Turn 2 Clean Asst!
         self.engine.store.append_events(
             sid,
             [
@@ -308,6 +309,17 @@ class TestNativeChatMirror(unittest.TestCase):
                     "role": "user",
                     "content_md": "Compare against RSA-2048 too",
                     "created_at_ms": 1798358020000,
+                },
+                {
+                    "dedup_key": "codex:live:t3",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "origin_device_name": "Mac mini",
+                    "model": "gpt-6.2-sol",
+                    "role": "tool_summary",
+                    "content_md": "run_command: pytest bench_crypto.py (exit=0, 42ms)\nedit_file: /tmp/bench_crypto.py",
+                    "changed_files": ["/tmp/bench_crypto.py"],
+                    "created_at_ms": 1798358022000,
                 },
                 {
                     "dedup_key": "codex:live:a4",
@@ -343,7 +355,8 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertEqual(sent_triggers[0][1], "Verify Ed25519 benchmark latency")
         self.assertNotIn("<!--", sent_triggers[0][1])
 
-        # Antigravity PreInvocation catches pending push -> injects alternating multi-turn User <-> Assistant steps & terminates!
+        # Antigravity PreInvocation catches pending push -> injects:
+        # [Turn1 Asst, Turn2 User, Turn2 Collapsed Tool Block (<details>), Turn2 Clean Asst] & terminates!
         pre_out = process_agy_hook(
             {
                 "hookEventName": "PreInvocation",
@@ -355,15 +368,23 @@ class TestNativeChatMirror(unittest.TestCase):
             engine=self.engine,
         )
         self.assertEqual(pre_out["terminationBehavior"], "terminate")
-        # Turn 1 user is already step 0 (skipped), so injectSteps = [Turn1 Asst, Turn2 User, Turn2 Asst]!
-        self.assertEqual(len(pre_out["injectSteps"]), 3)
+        self.assertEqual(len(pre_out["injectSteps"]), 4)
         self.assertIn("systemMessage", pre_out["injectSteps"][0])
         self.assertNotIn("errorMessage", pre_out["injectSteps"][0])  # Clean silent zero-token push!
         self.assertIn("0.08ms/verify", pre_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
         self.assertIn("0.08ms/verify", pre_out["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertEqual(pre_out["injectSteps"][1], {"userMessage": "Compare against RSA-2048 too"})
-        self.assertEqual(pre_out["injectSteps"][2]["systemMessage"]["systemMessage"], "")  # zero duplicate model tokens
-        self.assertIn("RSA-2048 verify is 0.42ms", pre_out["injectSteps"][2]["systemMessage"]["metadata"]["user_markdown"])
+        # Step 2 is the separate collapsed Antigravity-style internal tool call step!
+        tool_md = pre_out["injectSteps"][2]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertEqual(pre_out["injectSteps"][2]["systemMessage"]["systemMessage"], "")
+        self.assertIn("<details>", tool_md)
+        self.assertIn("run_command", tool_md)
+        self.assertIn("edit_file", tool_md)
+        # Step 3 is the clean final assistant answer (minimal origin badge, no raw tool clutter)!
+        asst2_md = pre_out["injectSteps"][3]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertEqual(pre_out["injectSteps"][3]["systemMessage"]["systemMessage"], "")
+        self.assertIn("RSA-2048 verify is 0.42ms", asst2_md)
+        self.assertNotIn("<details>", asst2_md)
 
         # Antigravity Stop hook with TERMINAL_CUSTOM_HOOK does NOT harvest or echo back
         stop_out = process_agy_hook(

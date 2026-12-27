@@ -1481,6 +1481,7 @@ class SyncEngine:
                 after_seq=synced_seq,
                 exclude_origin=(app_kind, native_id),
                 limit=500,
+                causal_order=True,
             )
 
             if app_kind == APP_CODEX and self.config.mirror_codex_native:
@@ -1655,6 +1656,7 @@ class SyncEngine:
             after_seq=synced_seq,
             exclude_origin=(app_kind, native_id),
             limit=500,
+            causal_order=True,
         )
 
         model_context = ""

@@ -478,69 +478,150 @@ def build_agy_clean_turn1_trigger(shared_id: str, events: List[Dict[str, Any]]) 
     return f"[{lbl} 同步记录{suffix}]", False
 
 
-def _format_agy_turn_assistant_md(turn: Dict[str, Any], omit_note: str = "") -> str:
-    """Format a single peer turn's assistant response (+ optional tool/file summary) as clean chat reply."""
-    _, label = _app_tag_and_label(str(turn.get("origin_app") or ""))
-    dev = (turn.get("origin_device_name") or "").strip()
-    model = (turn.get("model") or "").strip()
-    ts_str = format_timestamp(int(turn.get("completed_at_ms") or turn.get("started_at_ms") or 0))
-    git_branch = (turn.get("git_branch") or "").strip()
-    git_sha = (turn.get("git_sha") or "").strip()
+def _parse_tool_line_for_agy(line: str) -> Tuple[str, str]:
+    """Classify a harvested tool summary line into (agy_tool_name, formatted_markdown_item)."""
+    s = strip_nul_and_surrogates(redact_secrets(line or "")).strip()
+    if not s or s.startswith("..."):
+        return ("other", s)
+    # Strip shell wrapper if legacy `$ /bin/zsh -lc "..."` line was harvested earlier
+    if s.startswith("$ "):
+        body = s[2:].strip()
+        m_wrap = re.match(r"^(?:/bin/(?:z|ba|da)?sh|zsh|bash|sh)\s+-(?:lc|c)\s+(.+)$", body)
+        if m_wrap:
+            inner = m_wrap.group(1).strip()
+            if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+                inner = inner[1:-1]
+            body = inner.strip()
+        return ("run_command", f"- **`run_command`** `{body[:160]}`")
+    if s.startswith("run_command:"):
+        return ("run_command", f"- **`run_command`** `{s[12:].strip()[:160]}`")
+    if s.startswith(("edit_file:", "write_file:", "edit:")):
+        kind, path = s.split(":", 1)
+        tool_lbl = "write_file" if kind == "write_file" else "edit_file"
+        p = path.strip()
+        bn = p.rstrip("/").split("/")[-1] or p
+        if p.startswith("/"):
+            return (tool_lbl, f"- **`{tool_lbl}`** [{bn}](file://{p})")
+        return (tool_lbl, f"- **`{tool_lbl}`** `{p}`")
+    if s.startswith("read_file:"):
+        p = s[10:].strip()
+        bn = p.rstrip("/").split("/")[-1] or p
+        if p.startswith("/"):
+            return ("read_file", f"- **`read_file`** [{bn}](file://{p})")
+        return ("read_file", f"- **`read_file`** `{p}`")
+    if s.startswith(("call_mcp_tool:", "mcp:")):
+        rest = s.split(":", 1)[1].strip()
+        return ("call_mcp_tool", f"- **`call_mcp_tool`** `{rest}`")
+    if s.startswith("search_web:"):
+        return ("search_web", f"- **`search_web`** `{s[11:].strip()[:140]}`")
+    if s.startswith("search:"):
+        return ("search", f"- **`search`** `{s[7:].strip()[:140]}`")
+    if s.startswith("invoke_subagent:"):
+        return ("invoke_subagent", f"- **`invoke_subagent`** {s[16:].strip()[:140]}")
+    if s.startswith("tool:"):
+        rest = s[5:].strip()
+        return (rest or "tool", f"- **`{rest or 'tool'}`**")
+    return ("tool", f"- `{s[:160]}`")
 
-    meta_parts = [f"**`{label}`**"]
-    if dev:
-        meta_parts.append(f"`@{dev}`")
-    if model:
-        meta_parts.append(f"`{model}`")
-    if git_branch or git_sha:
-        g = f"{git_branch}@{git_sha}" if (git_branch and git_sha) else (git_branch or git_sha)
-        meta_parts.append(f"`git:{g}`")
-    if ts_str:
-        meta_parts.append(f"`{ts_str}`")
-    header = " · ".join(meta_parts)
 
-    sections: List[str] = []
-    if omit_note:
-        sections.append(omit_note)
-    sections.append(header)
-
+def _format_agy_turn_tool_md(turn: Dict[str, Any]) -> str:
+    """Render a peer turn's tool activity as a collapsed Antigravity-style internal tool step."""
     t_events = turn.get("tool_events") or []
-    if t_events:
-        touched: List[str] = []
-        tool_lines: List[str] = []
-        for te in t_events:
-            for p in te.get("changed_files") or []:
-                if str(p) not in touched:
-                    touched.append(str(p))
-            for ln in strip_nul_and_surrogates(redact_secrets(str(te.get("content_md") or ""))).splitlines():
-                ln = ln.strip()
-                if ln:
-                    tool_lines.append(ln)
-        act_bits: List[str] = []
-        if touched:
-            files_s = ", ".join(f"`{p}`" for p in touched[:8])
-            if len(touched) > 8:
-                files_s += f" (+{len(touched) - 8} more)"
-            act_bits.append(f"Files: {files_s}")
-        if tool_lines:
-            cmds_s = " · ".join(f"`{c[:90]}`" for c in tool_lines[:5])
-            if len(tool_lines) > 5:
-                cmds_s += f" (+{len(tool_lines) - 5} more)"
-            act_bits.append(f"Tools: {cmds_s}")
-        if act_bits:
-            sections.append("> " + " | ".join(act_bits))
+    if not t_events:
+        return ""
+
+    _, label = _app_tag_and_label(str(turn.get("origin_app") or ""))
+    raw_lines: List[str] = []
+    touched_files: List[str] = []
+    for te in t_events:
+        for p in te.get("changed_files") or []:
+            ps = str(p).strip()
+            if ps and ps not in touched_files:
+                touched_files.append(ps)
+        for ln in str(te.get("content_md") or "").splitlines():
+            ln = ln.strip()
+            if ln:
+                raw_lines.append(ln)
+
+    rows: List[str] = []
+    counts: Dict[str, int] = {}
+    seen_edit_paths: set[str] = set()
+    for ln in raw_lines:
+        tname, md_row = _parse_tool_line_for_agy(ln)
+        if not md_row:
+            continue
+        if tname == "other":
+            rows.append(f"- *{md_row}*")
+            continue
+        if tname in ("edit_file", "write_file"):
+            p = ln.split(":", 1)[1].strip() if ":" in ln else ""
+            if p:
+                seen_edit_paths.add(p)
+        counts[tname] = counts.get(tname, 0) + 1
+        rows.append(md_row)
+
+    # Ensure any touched_files not already listed in raw_lines appear as edit_file rows
+    for p in touched_files:
+        if p not in seen_edit_paths:
+            bn = p.rstrip("/").split("/")[-1] or p
+            counts["edit_file"] = counts.get("edit_file", 0) + 1
+            rows.append(f"- **`edit_file`** [{bn}](file://{p})" if p.startswith("/") else f"- **`edit_file`** `{p}`")
+
+    if not rows:
+        return ""
+
+    total_calls = sum(counts.values())
+    breakdown = " · ".join(
+        f"<code>{k}</code> ×{v}" if v > 1 else f"<code>{k}</code>"
+        for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    )
+    shown_rows = rows[:18]
+    if len(rows) > 18:
+        shown_rows.append(f"- *…其余 {len(rows) - 18} 次调用省略*")
+
+    summary = f"<code>{label}</code> · {total_calls} 次工具调用" + (f"（{breakdown}）" if breakdown else "")
+    return f"<details>\n<summary>{summary}</summary>\n\n" + "\n".join(shown_rows) + "\n\n</details>"
+
+
+def _format_agy_turn_assistant_md(
+    turn: Dict[str, Any],
+    omit_note: str = "",
+    include_tools: bool = False,
+) -> str:
+    """Format a single peer turn's assistant reply in clean native Antigravity style with a minimal origin badge."""
+    _, label = _app_tag_and_label(str(turn.get("origin_app") or ""))
+    ts_ms = int(turn.get("completed_at_ms") or turn.get("started_at_ms") or 0)
+    short_ts = ""
+    if ts_ms > 0:
+        try:
+            dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0)
+            if dt.year > 1970:
+                short_ts = dt.strftime("%m-%d %H:%M")
+        except (OSError, ValueError, OverflowError):
+            pass
 
     a_bodies = [
         strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
         for e in (turn.get("assistant_events") or [])
     ]
     a_body = "\n\n".join(b for b in a_bodies if b)
+    if not a_body and not include_tools:
+        return ""
+
+    # Minimal sleek origin identifier — just the app tag + compact timestamp!
+    badge = f"`{label}` · {short_ts}" if short_ts else f"`{label}`"
+    sections: List[str] = []
+    if omit_note:
+        sections.append(omit_note)
+    sections.append(badge)
+    if include_tools:
+        t_md = _format_agy_turn_tool_md(turn)
+        if t_md:
+            sections.append(t_md)
     if a_body:
         if len(a_body) > 12000:
             a_body = a_body[:12000] + "\n\n*…已截断（完整内容可用 `bridge_read_timeline` 查看）*"
         sections.append(a_body)
-    elif len(sections) == (2 if omit_note else 1):
-        return ""
 
     return "\n\n".join(sections)
 
@@ -553,14 +634,16 @@ def build_agy_inject_steps(
     max_turns: int = 30,
     char_budget: int = 64000,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Build native alternating multi-turn Antigravity injectSteps (User bubble <-> Assistant reply).
+    """Build native alternating multi-turn Antigravity injectSteps:
+      User bubble -> [Collapsed Antigravity-style tool-call step] -> Clean Assistant reply.
 
-    Returns (inject_steps, mirrored_user_texts):
-    - Each user turn becomes a real Antigravity `{"userMessage": "..."}` chat bubble
+    - Each user turn is a real Antigravity `{"userMessage": "..."}` chat bubble
       (except Turn 1 when `skip_first_user=True`, since step 0 already IS Turn 1's clean user message!).
-    - Each assistant reply becomes an inline `{"systemMessage": {"systemMessage": ..., "metadata": {"user_markdown": ...}}}`.
+    - Any tool calls executed by Codex in that turn are rendered as their OWN collapsed `<details>`
+      step placed BEFORE the assistant's final answer — mirroring Antigravity's native execution flow.
+    - Each assistant reply stays clean and native with only a minimal `` `Codex` · MM-DD HH:MM `` badge.
     - Full `<peer_session_sync>` model memory is attached ONCE to the first `systemMessage` step;
-      subsequent turns set `"systemMessage": ""` so the model pays zero duplicate context tokens.
+      subsequent steps set `"systemMessage": ""` so the model pays zero duplicate context tokens.
     """
     if not events:
         return [], []
@@ -569,7 +652,6 @@ def build_agy_inject_steps(
     if not turns:
         return [], []
 
-    # Respect budget & turn cap by keeping the newest turns, while keeping Turn 1 if skip_first_user
     omitted_turns = 0
     if len(turns) > max_turns:
         if skip_first_user:
@@ -579,8 +661,8 @@ def build_agy_inject_steps(
             omitted_turns = len(turns) - max_turns
             turns = turns[-max_turns:]
 
-    # Build rendered pairs and trim oldest middle turns if total markdown exceeds char_budget
-    rendered_pairs: List[Tuple[str, str]] = []
+    # Build rendered triples: (user_text, tool_md, assistant_md)
+    rendered_triples: List[Tuple[str, str, str]] = []
     for idx, turn in enumerate(turns):
         u_bodies = [
             strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
@@ -594,26 +676,40 @@ def build_agy_inject_steps(
             if (omitted_turns > 0 and idx == (1 if skip_first_user else 0))
             else ""
         )
-        a_md = _format_agy_turn_assistant_md(turn, omit_note=omit_note)
-        rendered_pairs.append((u_text, a_md))
+        t_md = _format_agy_turn_tool_md(turn)
+        a_md = _format_agy_turn_assistant_md(turn, omit_note=omit_note, include_tools=False)
+        rendered_triples.append((u_text, t_md, a_md))
 
     # Enforce total UI char budget cleanly
-    total_chars = sum(len(u) + len(a) for u, a in rendered_pairs)
-    while total_chars > char_budget and len(rendered_pairs) > 2:
+    total_chars = sum(len(u) + len(t) + len(a) for u, t, a in rendered_triples)
+    while total_chars > char_budget and len(rendered_triples) > 2:
         drop_idx = 1 if skip_first_user else 0
-        u_drop, a_drop = rendered_pairs.pop(drop_idx)
-        total_chars -= len(u_drop) + len(a_drop)
+        u_drop, t_drop, a_drop = rendered_triples.pop(drop_idx)
+        total_chars -= len(u_drop) + len(t_drop) + len(a_drop)
         omitted_turns += 1
 
     steps: List[Dict[str, Any]] = []
     mirrored_user_texts: List[str] = []
     model_attached = False
 
-    for idx, (u_text, a_md) in enumerate(rendered_pairs):
+    for idx, (u_text, t_md, a_md) in enumerate(rendered_triples):
         if u_text:
             mirrored_user_texts.append(u_text)
             if not (idx == 0 and skip_first_user):
                 steps.append({"userMessage": u_text})
+        # Emit collapsed internal tool-call block BEFORE the final assistant reply (matches Antigravity UX!)
+        if t_md:
+            sys_txt = model_context if (not model_attached and not a_md) else ""
+            if sys_txt:
+                model_attached = True
+            steps.append(
+                {
+                    "systemMessage": {
+                        "systemMessage": sys_txt,
+                        "metadata": {"user_markdown": t_md},
+                    }
+                }
+            )
         if a_md:
             sys_txt = model_context if not model_attached else ""
             model_attached = True
