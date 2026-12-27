@@ -356,17 +356,65 @@ class CodexAdapter:
                 return self._read_from_rollout_file(thread_id, match, origin_client, model, limit)
         return []
 
+    def get_in_progress_turn_ids(self, thread_id: str) -> set[str]:
+        """Return turn_ids currently marked `inProgress` in Codex thread_history_1.sqlite (RO)."""
+        conn = _open_ro_sqlite(self.config.codex_history_db)
+        if conn is None:
+            return set()
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "thread_turns" not in tables:
+                return set()
+            rows = conn.execute(
+                "SELECT turn_id FROM thread_turns WHERE thread_id = ? AND status = 'inProgress'",
+                (thread_id,),
+            ).fetchall()
+            return {str(r["turn_id"]) for r in rows if r["turn_id"]}
+        except sqlite3.Error:
+            return set()
+        finally:
+            conn.close()
+
     def _read_from_history_db(
         self,
         thread_id: str,
         origin_client: str,
         model: str,
         limit: int,
+        include_in_progress: bool = False,
     ) -> List[Dict[str, Any]]:
         conn = _open_ro_sqlite(self.config.codex_history_db)
         if conn is None:
             return []
         try:
+            # Check thread_turns for turn-atomic boundaries:
+            # 1) Skip `inProgress` turns by default so Auto-Sync never slices a running Codex turn
+            #    into repeated mid-turn fragments.
+            # 2) Track `final_agent_item_id` so intermediate mid-turn commentary folds cleanly into
+            #    the turn's collapsed tool/progress summary rather than cluttering the chat stream.
+            in_progress_turns: set[str] = set()
+            final_agent_ids: Dict[str, str] = {}
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "thread_turns" in tables:
+                trows = conn.execute(
+                    "SELECT turn_id, status, final_agent_item_id FROM thread_turns WHERE thread_id = ?",
+                    (thread_id,),
+                ).fetchall()
+                for tr in trows:
+                    tid_k = str(tr["turn_id"] or "")
+                    if not tid_k:
+                        continue
+                    if not include_in_progress and str(tr["status"] or "") == "inProgress":
+                        in_progress_turns.add(tid_k)
+                    if tr["final_agent_item_id"]:
+                        final_agent_ids[tid_k] = str(tr["final_agent_item_id"])
+
             rows = conn.execute(
                 """
                 SELECT turn_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json
@@ -390,9 +438,9 @@ class CodexAdapter:
                 nonlocal tool_buf, files_buf
                 if not tool_buf and not files_buf:
                     return
-                summary_lines = tool_buf[:20]
-                if len(tool_buf) > 20:
-                    summary_lines.append(f"... (+{len(tool_buf) - 20} more tool calls)")
+                summary_lines = tool_buf[:30]
+                if len(tool_buf) > 30:
+                    summary_lines.append(f"... (+{len(tool_buf) - 30} more steps)")
                 events.append(
                     {
                         "dedup_key": f"codex:{thread_id}:tools:{last_tool_turn}:{last_tool_ord}",
@@ -415,6 +463,8 @@ class CodexAdapter:
                 itype = str(r["item_type"] or "")
                 turn_id = str(r["turn_id"] or "")
                 item_id = str(r["item_id"] or "")
+                if turn_id and turn_id in in_progress_turns:
+                    continue
                 if is_bridge_mirror_id(turn_id) or is_bridge_mirror_id(item_id):
                     continue
                 ordinal = int(r["rollout_ordinal"] or 0)
@@ -445,10 +495,21 @@ class CodexAdapter:
                         }
                     )
                 elif itype == "agentMessage":
-                    flush_tools()
                     text = str(payload.get("text") or "").strip()
                     if not text or has_bridge_marker(text):
                         continue
+                    final_id = final_agent_ids.get(turn_id, "")
+                    # Intermediate commentary emitted mid-turn before the final answer folds
+                    # cleanly into the turn's collapsed execution log!
+                    if final_id and item_id and item_id != final_id:
+                        compact = " ".join(text.split())[:220]
+                        if compact:
+                            tool_buf.append(f"progress: {compact}")
+                            last_tool_turn = turn_id
+                            last_tool_ts = ts_ms
+                            last_tool_ord = ordinal
+                        continue
+                    flush_tools()
                     events.append(
                         {
                             "dedup_key": f"codex:{thread_id}:{item_id or ordinal}",

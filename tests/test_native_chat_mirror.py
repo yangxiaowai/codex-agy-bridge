@@ -415,6 +415,116 @@ class TestNativeChatMirror(unittest.TestCase):
             )
         self.assertEqual(err_out, {"injectSteps": [], "terminationBehavior": "terminate"})
 
+    def test_turn_atomic_codex_harvest_and_no_synthetic_sync_record_bubbles(self) -> None:
+        """Verify inProgress Codex turns are never sliced mid-turn and userless deltas never emit fake user bubbles."""
+        tid = "codex-tid-atomic-01"
+        cid = "agy-conv-atomic-01"
+        self.cfg.codex_home.mkdir(parents=True, exist_ok=True)
+        hdb = self.cfg.codex_home / "thread_history_1.sqlite"
+        conn = sqlite3.connect(str(hdb))
+        conn.execute(
+            """
+            CREATE TABLE thread_turns (
+                thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER,
+                status TEXT, final_agent_item_id TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE thread_items (
+                thread_id TEXT, turn_id TEXT, item_id TEXT,
+                rollout_ordinal INTEGER, created_at_ms INTEGER,
+                item_type TEXT, item_json TEXT
+            )
+            """
+        )
+        # Turn 1: completed with intermediate commentary + tools + final answer
+        conn.execute(
+            "INSERT INTO thread_turns VALUES (?, 'turn-1', 1, 'completed', 'msg-final-1')",
+            (tid,),
+        )
+        # Turn 2: still inProgress (MUST be skipped until completed!)
+        conn.execute(
+            "INSERT INTO thread_turns VALUES (?, 'turn-2', 10, 'inProgress', NULL)",
+            (tid,),
+        )
+        items = [
+            (tid, "turn-1", "u-1", 1, 1798370000000, "userMessage", json.dumps({"content": [{"type": "text", "text": "Audit pipeline latency"}]})),
+            (tid, "turn-1", "cmd-1", 2, 1798370001000, "commandExecution", json.dumps({"command": "pytest -q", "exitCode": 0})),
+            (tid, "turn-1", "msg-mid-1", 3, 1798370002000, "agentMessage", json.dumps({"text": "Intermediate check: 168 tests passed, checking stage 2 next."})),
+            (tid, "turn-1", "msg-final-1", 4, 1798370005000, "agentMessage", json.dumps({"text": "Final conclusion: bottleneck is stage 2 tokenizer caching."})),
+            # In-progress turn 2 items
+            (tid, "turn-2", "u-2", 10, 1798370010000, "userMessage", json.dumps({"content": [{"type": "text", "text": "Optimize stage 2"}]})),
+            (tid, "turn-2", "cmd-2", 11, 1798370011000, "commandExecution", json.dumps({"command": "python bench.py"})),
+            (tid, "turn-2", "msg-mid-2", 12, 1798370012000, "agentMessage", json.dumps({"text": "Still running benchmark..."})),
+        ]
+        conn.executemany("INSERT INTO thread_items VALUES (?,?,?,?,?,?,?)", items)
+        conn.commit()
+        conn.close()
+
+        # 1. Harvester skips inProgress turn-2 completely & folds msg-mid-1 into tool_summary!
+        evs = self.engine.codex.read_thread_events(tid)
+        self.assertEqual([e["turn_id"] for e in evs], ["turn-1", "turn-1", "turn-1"])
+        roles = [e["role"] for e in evs]
+        self.assertEqual(roles, ["user", "tool_summary", "assistant"])
+        self.assertIn("progress: Intermediate check", evs[1]["content_md"])
+        self.assertEqual(evs[2]["content_md"], "Final conclusion: bottleneck is stage 2 tokenizer caching.")
+
+        # 2. Rendered Antigravity injectSteps collapse tools + intermediate progress into ONE <details> block!
+        from codex_agy_bridge.security import build_agy_inject_steps
+        ev_with_seq = [{**e, "seq": idx + 1} for idx, e in enumerate(evs)]
+        steps, _ = build_agy_inject_steps("sh-atomic", ev_with_seq, "<peer_session_sync/>", skip_first_user=True)
+        self.assertEqual(len(steps), 2)  # 1 collapsed <details> step + 1 clean final answer
+        tool_md = steps[0]["systemMessage"]["metadata"]["user_markdown"]
+        asst_md = steps[1]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("<details>", tool_md)
+        self.assertIn("1 条阶段进度", tool_md)
+        self.assertIn("Intermediate check", tool_md)
+        self.assertIn("Final conclusion: bottleneck is stage 2", asst_md)
+        self.assertNotIn("Intermediate check", asst_md)
+
+        # 3. Userless/orphan tool_summary or assistant-only deltas NEVER trigger `[Codex 同步记录]` send-message!
+        _write_agy_transcript(
+            self.cfg.agy_home,
+            cid,
+            [{"step_index": 0, "type": "USER_INPUT", "content": "Audit pipeline latency", "created_at": "2026-12-27T10:00:00Z"}],
+        )
+        bound = self.engine.bind_sessions(codex_thread_id=tid, agy_conversation_id=cid, workspace_path=str(self.repo))
+        sid = bound["shared_id"]
+        # Mark all existing events already synced to AGY, then append an orphan assistant-only delta
+        latest = int((self.engine.store.get_shared_session(sid) or {}).get("latest_seq") or 0)
+        self.engine.store.update_binding_cursors(APP_ANTIGRAVITY, cid, synced_seq=latest)
+        self.engine.store.append_events(
+            sid,
+            [
+                {
+                    "dedup_key": "codex:orphan:a9",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "role": "assistant",
+                    "content_md": "Mid-turn note without user message",
+                    "created_at_ms": 1798370020000,
+                }
+            ],
+            advance_origin_binding=True,
+        )
+        self.cfg.agy_live_push_override = True
+        self.cfg.agentapi_bin = "/fake/agentapi"
+        sent_triggers: list[str] = []
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.agy, "is_conversation_running", return_value=False),
+            mock.patch.object(self.engine.agy, "send_message_as_user", side_effect=lambda c, t: (sent_triggers.append(t), {"ok": True})[1]),
+        ):
+            mres = self.engine.mirror_to_local_peers(sid, force_agy_push=True)
+
+        # ZERO fake `[Codex 同步记录]` user messages sent!
+        self.assertEqual(sent_triggers, [])
+        ag_m = next(r for r in mres["mirrored"] if r["app_kind"] == APP_ANTIGRAVITY)
+        self.assertTrue(ag_m["skipped"])
+        self.assertEqual(ag_m["reason"], "deferred_no_user_bubble_live_push")
+
     def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
         # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
         mini_root = self.tmp / "mini"

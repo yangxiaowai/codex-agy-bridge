@@ -44,9 +44,14 @@ def redact_secrets(text: str) -> str:
     return result
 
 
+_SYNTHETIC_SYNC_BUBBLE_RE = re.compile(r"^\[(?:Codex|Antigravity|Peer)\s+同步记录(?:\s*\([^)]*\))?\]$")
+
+
 def has_bridge_marker(text: Optional[str]) -> bool:
     if not text:
         return False
+    if _SYNTHETIC_SYNC_BUBBLE_RE.match(text.strip()):
+        return True
     return bool(BRIDGE_MARKER_RE.search(text))
 
 
@@ -528,16 +533,19 @@ def _parse_tool_line_for_agy(line: str) -> Tuple[str, str]:
         return ("search", f"- **`search`** `{s[7:].strip()[:140]}`")
     if s.startswith("invoke_subagent:"):
         return ("invoke_subagent", f"- **`invoke_subagent`** {s[16:].strip()[:140]}")
+    if s.startswith("progress:"):
+        return ("progress", f"- *阶段进度*：{s[9:].strip()[:220]}")
     if s.startswith("tool:"):
         rest = s[5:].strip()
         return (rest or "tool", f"- **`{rest or 'tool'}`**")
     return ("tool", f"- `{s[:160]}`")
 
 
-def _format_agy_turn_tool_md(turn: Dict[str, Any]) -> str:
-    """Render a peer turn's tool activity as a collapsed Antigravity-style internal tool step."""
+def _format_agy_turn_tool_md(turn: Dict[str, Any], extra_progress: Optional[List[str]] = None) -> str:
+    """Render a peer turn's tool activity & intermediate progress as ONE collapsed Antigravity-style step."""
     t_events = turn.get("tool_events") or []
-    if not t_events:
+    prog_notes = [p.strip() for p in (extra_progress or []) if p and p.strip()]
+    if not t_events and not prog_notes:
         return ""
 
     _, label = _app_tag_and_label(str(turn.get("origin_app") or ""))
@@ -555,6 +563,7 @@ def _format_agy_turn_tool_md(turn: Dict[str, Any]) -> str:
 
     rows: List[str] = []
     counts: Dict[str, int] = {}
+    progress_count = 0
     seen_edit_paths: set[str] = set()
     for ln in raw_lines:
         tname, md_row = _parse_tool_line_for_agy(ln)
@@ -563,12 +572,22 @@ def _format_agy_turn_tool_md(turn: Dict[str, Any]) -> str:
         if tname == "other":
             rows.append(f"- *{md_row}*")
             continue
+        if tname == "progress":
+            progress_count += 1
+            rows.append(md_row)
+            continue
         if tname in ("edit_file", "write_file"):
             p = ln.split(":", 1)[1].strip() if ":" in ln else ""
             if p:
                 seen_edit_paths.add(p)
         counts[tname] = counts.get(tname, 0) + 1
         rows.append(md_row)
+
+    for note in prog_notes:
+        compact = " ".join(note.split())[:220]
+        if compact:
+            progress_count += 1
+            rows.append(f"- *阶段进度*：{compact}")
 
     # Ensure any touched_files not already listed in raw_lines appear as edit_file rows
     for p in touched_files:
@@ -585,11 +604,16 @@ def _format_agy_turn_tool_md(turn: Dict[str, Any]) -> str:
         f"<code>{k}</code> ×{v}" if v > 1 else f"<code>{k}</code>"
         for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
     )
-    shown_rows = rows[:18]
-    if len(rows) > 18:
-        shown_rows.append(f"- *…其余 {len(rows) - 18} 次调用省略*")
+    shown_rows = rows[:24]
+    if len(rows) > 24:
+        shown_rows.append(f"- *…其余 {len(rows) - 24} 步执行记录省略*")
 
-    summary = f"<code>{label}</code> · {total_calls} 次工具调用" + (f"（{breakdown}）" if breakdown else "")
+    parts: List[str] = [f"<code>{label}</code>"]
+    if total_calls > 0:
+        parts.append(f"{total_calls} 次工具调用" + (f"（{breakdown}）" if breakdown else ""))
+    if progress_count > 0:
+        parts.append(f"{progress_count} 条阶段进度")
+    summary = " · ".join(parts)
     return f"<details>\n<summary>{summary}</summary>\n\n" + "\n".join(shown_rows) + "\n\n</details>"
 
 
@@ -597,6 +621,7 @@ def _format_agy_turn_assistant_md(
     turn: Dict[str, Any],
     omit_note: str = "",
     include_tools: bool = False,
+    final_only: bool = True,
 ) -> str:
     """Format a single peer turn's assistant reply in clean native Antigravity style with a minimal origin badge."""
     _, label = _app_tag_and_label(str(turn.get("origin_app") or ""))
@@ -614,7 +639,13 @@ def _format_agy_turn_assistant_md(
         strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
         for e in (turn.get("assistant_events") or [])
     ]
-    a_body = "\n\n".join(b for b in a_bodies if b)
+    a_bodies = [b for b in a_bodies if b]
+    extra_progress: List[str] = []
+    if final_only and len(a_bodies) > 1:
+        extra_progress = a_bodies[:-1]
+        a_body = a_bodies[-1]
+    else:
+        a_body = "\n\n".join(a_bodies)
     if not a_body and not include_tools:
         return ""
 
@@ -625,7 +656,7 @@ def _format_agy_turn_assistant_md(
         sections.append(omit_note)
     sections.append(badge)
     if include_tools:
-        t_md = _format_agy_turn_tool_md(turn)
+        t_md = _format_agy_turn_tool_md(turn, extra_progress=extra_progress)
         if t_md:
             sections.append(t_md)
     if a_body:
@@ -686,8 +717,14 @@ def build_agy_inject_steps(
             if (omitted_turns > 0 and idx == (1 if skip_first_user else 0))
             else ""
         )
-        t_md = _format_agy_turn_tool_md(turn)
-        a_md = _format_agy_turn_assistant_md(turn, omit_note=omit_note, include_tools=False)
+        raw_asst = [
+            strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
+            for e in (turn.get("assistant_events") or [])
+        ]
+        raw_asst = [b for b in raw_asst if b]
+        extra_progress = raw_asst[:-1] if len(raw_asst) > 1 else []
+        t_md = _format_agy_turn_tool_md(turn, extra_progress=extra_progress)
+        a_md = _format_agy_turn_assistant_md(turn, omit_note=omit_note, include_tools=False, final_only=True)
         rendered_triples.append((u_text, t_md, a_md))
 
     # Enforce total UI char budget cleanly

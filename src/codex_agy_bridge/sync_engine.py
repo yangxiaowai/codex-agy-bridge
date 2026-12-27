@@ -865,7 +865,11 @@ class SyncEngine:
         visible sync markers and ZERO duplicate round-trips!
         """
         if hydrate and events and self.agy.has_ls_credentials:
-            trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, events)
+            # If history truncation sliced an earlier turn leaving leading non-user fragments,
+            # align the hydrated window to the first real user message so Step 0 is ALWAYS a real user turn!
+            first_u_idx = next((i for i, e in enumerate(events) if str(e.get("role") or "") == "user"), None)
+            hydrate_events = events[first_u_idx:] if (first_u_idx is not None and first_u_idx > 0) else events
+            trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, hydrate_events)
             thash = hash_user_text(trigger)
             self.store.register_pending_agy_push_by_hash(
                 text_hash=thash,
@@ -1885,9 +1889,44 @@ class SyncEngine:
                         }
                     )
                     continue
+                trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, delta_events)
+                # CRITICAL UX GUARD: Never send synthetic `[Codex 同步记录 (...)]` user bubbles
+                # into Antigravity via `send-message --as-user`!
+                # - If delta_events has NO user message and only tool_summary rows (e.g. historical
+                #   tool backfill for an already-synced turn), advance cursor silently.
+                # - If delta_events has an assistant continuation with no user prompt, defer it so
+                #   Antigravity's PreInvocation/SessionStart injects it as a clean systemMessage
+                #   without inventing a fake user bubble!
+                if not skip_first_user:
+                    has_non_tool = any(str(e.get("role") or "") != "tool_summary" for e in delta_events)
+                    if not has_non_tool:
+                        self.store.update_binding_cursors(
+                            APP_ANTIGRAVITY,
+                            native_id,
+                            synced_seq=int(delta_events[-1]["seq"]),
+                        )
+                        results.append(
+                            {
+                                "app_kind": APP_ANTIGRAVITY,
+                                "native_id": native_id,
+                                "ok": True,
+                                "skipped": True,
+                                "reason": "skipped_orphan_tool_summary_live_push",
+                            }
+                        )
+                    else:
+                        results.append(
+                            {
+                                "app_kind": APP_ANTIGRAVITY,
+                                "native_id": native_id,
+                                "ok": True,
+                                "skipped": True,
+                                "reason": "deferred_no_user_bubble_live_push",
+                            }
+                        )
+                    continue
                 prev_live = self.agy.get_live_conversation(native_id) or {}
                 prev_ut = str((prev_live.get("state") or {}).get("updateTime") or "")
-                trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, delta_events)
                 self.store.register_pending_agy_push(
                     conversation_id=native_id,
                     shared_id=shared_id,

@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Turn-Atomic Codex→Antigravity Sync (Zero Mid-Turn `[Codex 同步记录]` Fragment Bubbles)**:
+  - Upgraded `CodexAdapter._read_from_history_db()` to join `thread_turns`, skipping `status='inProgress'` turns until completion and folding intermediate mid-turn commentary (`item_id != final_agent_item_id`) alongside tool calls into a single collapsed `<details>` execution summary (`Codex · N 次工具调用 · M 条阶段进度`) directly above the final assistant reply.
+  - Guarded Antigravity live push (`mirror_to_local_peers()` & `_create_agy_peer_conversation()`) so assistant-only or orphan `tool_summary` deltas NEVER emit synthetic `[Codex 同步记录 (...)]` user bubbles — every synced turn renders cleanly as 1 real User bubble → 1 collapsed execution block → 1 final answer.
 - **Session Tidying, Ghost-Chat Filtering, Shared-Project-Only Auto-Sync & Time/Size Filters**:
   - Filtered empty-title ghost rows from `conversation_summaries.db` and intersected Antigravity discovery with live `ListConversations(includeArchived=false)` so deleted/archived/batch-run rows never inflate project counts.
   - Added `auto_sync_only_shared_projects = True` default in `RemoteSyncConfig` (and `require_agy_project` guard in `sync_project()`) so background `Auto-Sync` only mirrors projects present in both apps and never dumps Codex-only projects into Antigravity's fallback default project.
