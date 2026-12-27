@@ -274,6 +274,18 @@ async function callBackend(tool: string, args: Record<string, unknown> = {}): Pr
     const r = await fetch('/api/devices', { headers });
     return r.json();
   }
+  if (tool === 'bridge_archive_session') {
+    const r = await fetch('/api/session/archive', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_delete_session') {
+    const r = await fetch('/api/session/delete', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
+  if (tool === 'bridge_cleanup_sessions') {
+    const r = await fetch('/api/cleanup', { method: 'POST', headers, body: JSON.stringify(args) });
+    return r.json();
+  }
   if (tool === 'bridge_health') {
     const r = await fetch('/api/health', { headers });
     return r.json();
@@ -301,6 +313,23 @@ let targetApp: AppKind = 'codex';
 let lastTimelineEvents: BridgeEvent[] = [];
 let lastTimelineTitle = '';
 let pendingLockAction: { sharedId: string; mode: 'release' | 'steal' } | null = null;
+let pendingDeleteAction: { label: string; args: Record<string, unknown> } | null = null;
+let timeFilterDays: 7 | 30 | 0 = (() => {
+  try {
+    const v = Number(window.localStorage.getItem('bridge_time_days') ?? '30');
+    return v === 7 || v === 30 || v === 0 ? v : 30;
+  } catch {
+    return 30;
+  }
+})();
+let hideTinyProjects: boolean = (() => {
+  try {
+    const v = window.localStorage.getItem('bridge_hide_tiny');
+    return v === null ? true : v === '1';
+  } catch {
+    return true;
+  }
+})();
 const realAppIcons: Partial<Record<AppKind, string>> = {};
 const folderOpenState: Record<'both' | 'codex' | 'antigravity', boolean> = {
   both: true,
@@ -309,6 +338,12 @@ const folderOpenState: Record<'both' | 'codex' | 'antigravity', boolean> = {
 };
 const projectOpenState: Record<string, boolean> = {};
 const projectBucketOpenState: Record<string, boolean> = {};
+
+function isWithinTimeWindow(updatedAtMs: number): boolean {
+  if (!timeFilterDays || timeFilterDays <= 0) return true;
+  if (!updatedAtMs || updatedAtMs <= 0) return true;
+  return Date.now() - updatedAtMs <= timeFilterDays * 86400_000;
+}
 
 type ProjectBucketItem =
   | { kind: 'shared'; updated_at_ms: number; session: SharedSession }
@@ -343,6 +378,7 @@ function getProjectSessionBuckets(
       if (b.app_kind === 'codex') boundCodexIds.add(b.native_id);
       else boundAgyIds.add(b.native_id);
     }
+    if (!q && !isWithinTimeWindow(s.updated_at_ms || 0)) continue;
     if (!matchQuery(s.title, s.shared_id)) continue;
     const contrib: AppKind[] =
       s.contributing_apps && s.contributing_apps.length > 0
@@ -359,6 +395,7 @@ function getProjectSessionBuckets(
   for (const t of stateData.codex_threads) {
     if (boundCodexIds.has(t.native_id) || t.shared_id) continue;
     if (!matchWs(t.workspace_path)) continue;
+    if (!q && !isWithinTimeWindow(t.updated_at_ms || 0)) continue;
     if (!matchQuery(t.title, t.native_id)) continue;
     buckets.codex.push({ kind: 'native', updated_at_ms: t.updated_at_ms || 0, item: t });
   }
@@ -366,6 +403,7 @@ function getProjectSessionBuckets(
   for (const c of stateData.antigravity_conversations) {
     if (boundAgyIds.has(c.native_id) || c.shared_id) continue;
     if (!matchWs(c.workspace_path)) continue;
+    if (!q && !isWithinTimeWindow(c.updated_at_ms || 0)) continue;
     if (!matchQuery(c.title, c.native_id)) continue;
     buckets.antigravity.push({ kind: 'native', updated_at_ms: c.updated_at_ms || 0, item: c });
   }
@@ -469,6 +507,9 @@ const modeSubtitle = $<HTMLParagraphElement>('mode-subtitle');
 const pairDialog = $<HTMLDialogElement>('pair-dialog');
 const projectSyncDialog = $<HTMLDialogElement>('project-sync-dialog');
 const lockDialog = $<HTMLDialogElement>('lock-dialog');
+const tidyDialog = $<HTMLDialogElement>('tidy-dialog');
+const deleteDialog = $<HTMLDialogElement>('delete-dialog');
+const hideTinyBtn = $<HTMLButtonElement>('btn-hide-tiny');
 
 // ------------------------------------------------------------------
 // Utilities
@@ -698,25 +739,47 @@ function renderList(): void {
   const filterRoots = activeProjectRoots();
 
   if (activeTab === 'projects') {
+    let hiddenOldOrTiny = 0;
     const projs = projectsCache.filter((p) => {
       if (selectedProjectKey && p.project_key !== selectedProjectKey) return false;
-      if (!q) return true;
-      const nameMatch =
-        (p.display_name || '').toLowerCase().includes(q) ||
-        (p.codex_name || '').toLowerCase().includes(q) ||
-        (p.agy_name || '').toLowerCase().includes(q) ||
-        (p.workspace_paths || [p.workspace_path]).some((r) => r.toLowerCase().includes(q));
-      if (nameMatch) return true;
-      const b = getProjectSessionBuckets(p, q);
-      return b.both.length + b.codex.length + b.antigravity.length > 0;
+      if (q) {
+        const nameMatch =
+          (p.display_name || '').toLowerCase().includes(q) ||
+          (p.codex_name || '').toLowerCase().includes(q) ||
+          (p.agy_name || '').toLowerCase().includes(q) ||
+          (p.workspace_paths || [p.workspace_path]).some((r) => r.toLowerCase().includes(q));
+        if (nameMatch) return true;
+        const b = getProjectSessionBuckets(p, q);
+        return b.both.length + b.codex.length + b.antigravity.length > 0;
+      }
+      const b = getProjectSessionBuckets(p, '');
+      const visibleCount = b.both.length + b.codex.length + b.antigravity.length;
+      if (!selectedProjectKey && timeFilterDays > 0 && visibleCount === 0) {
+        hiddenOldOrTiny++;
+        return false;
+      }
+      if (!selectedProjectKey && hideTinyProjects && visibleCount <= 1 && (p.shared_count || 0) === 0) {
+        hiddenOldOrTiny++;
+        return false;
+      }
+      return true;
     });
     if (projs.length === 0) {
-      sessionListEl.appendChild(el('p', 'card-meta', 'No shared or local projects detected yet.'));
+      sessionListEl.appendChild(
+        el(
+          'p',
+          'card-meta',
+          hiddenOldOrTiny > 0
+            ? `No projects in current filter (${hiddenOldOrTiny} older/1-chat project(s) hidden — click "All" or toggle "Hide 1-chat").`
+            : 'No shared or local projects detected yet.',
+        ),
+      );
       return;
     }
 
     const toolbar = el('div', 'folder-toolbar');
-    toolbar.appendChild(el('span', 'folder-toolbar-hint', `${projs.length} project(s) · per-project collapsible cards`));
+    const hiddenHint = hiddenOldOrTiny > 0 ? ` · ${hiddenOldOrTiny} hidden` : '';
+    toolbar.appendChild(el('span', 'folder-toolbar-hint', `${projs.length} project(s)${hiddenHint}`));
     const toggleAllBtn = el('button', 'btn btn-ghost btn-xs');
     toggleAllBtn.type = 'button';
     toolbar.appendChild(toggleAllBtn);
@@ -882,6 +945,7 @@ function renderList(): void {
   if (activeTab === 'shared') {
     const items = stateData.shared_sessions.filter((s) => {
       if (filterRoots && s.workspace_path && !filterRoots.has(s.workspace_path)) return false;
+      if (!q && !isWithinTimeWindow(s.updated_at_ms || 0)) return false;
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
@@ -1015,6 +1079,7 @@ function renderList(): void {
     activeTab === 'codex' ? stateData.codex_threads : stateData.antigravity_conversations;
   const filtered = nativeList.filter((item) => {
     if (filterRoots && item.workspace_path && !filterRoots.has(item.workspace_path)) return false;
+    if (!q && !isWithinTimeWindow(item.updated_at_ms || 0)) return false;
     if (!q) return true;
     return (
       item.title.toLowerCase().includes(q) ||
@@ -1162,6 +1227,45 @@ function renderDetail(data: any): void {
     });
     detailPeersEl.appendChild(promoteBtn);
   }
+
+  // Per-session quick Archive (reversible) & Delete (confirmed modal) actions
+  const actionArgs: Record<string, unknown> = isShared
+    ? { shared_id: sess.shared_id }
+    : {
+        app_kind: sess.app_kind || (selection?.mode === 'standalone' ? selection.appKind : 'codex'),
+        native_id: sess.native_id || (selection?.mode === 'standalone' ? selection.nativeId : ''),
+      };
+  const archiveBtn = el('button', 'btn btn-ghost btn-xs', 'Archive');
+  archiveBtn.type = 'button';
+  archiveBtn.title = 'Reversibly archive this conversation from sidebars';
+  archiveBtn.addEventListener('click', async () => {
+    archiveBtn.disabled = true;
+    try {
+      const res = await callBackend('bridge_archive_session', { ...actionArgs, archived: true });
+      if (res?.ok) {
+        showToast(`Archived "${cleanDisplayTitle(lastTimelineTitle)}"`);
+        selection = null;
+        detailStageEl.classList.add('hidden');
+        emptyStageEl.classList.remove('hidden');
+        workspaceEl.classList.remove('has-selection');
+        await refreshAll();
+      } else {
+        showToast(res?.error || 'Archive failed');
+      }
+    } finally {
+      archiveBtn.disabled = false;
+    }
+  });
+  const deleteBtn = el('button', 'btn btn-danger-ghost btn-xs', 'Delete');
+  deleteBtn.type = 'button';
+  deleteBtn.title = 'Permanently delete this conversation';
+  deleteBtn.addEventListener('click', () => {
+    pendingDeleteAction = { label: cleanDisplayTitle(lastTimelineTitle), args: actionArgs };
+    $<HTMLParagraphElement>('delete-dialog-desc').textContent =
+      `Permanently delete "${cleanDisplayTitle(lastTimelineTitle)}"${isShared ? ' from both Codex and Antigravity' : ''}? Use Archive instead if you want to keep its history.`;
+    deleteDialog.showModal();
+  });
+  detailPeersEl.append(archiveBtn, deleteBtn);
 
   // Lock Telemetry Bar
   lockActionsEl.replaceChildren();
@@ -1360,6 +1464,63 @@ async function setAutoSync(enabled: boolean, runNow = false): Promise<void> {
   }
 }
 
+function syncFilterControlsUI(): void {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.time-pill')) {
+    const d = Number(btn.dataset.days || '0');
+    const active = d === timeFilterDays;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+  hideTinyBtn.classList.toggle('active', hideTinyProjects);
+  hideTinyBtn.setAttribute('aria-pressed', String(hideTinyProjects));
+}
+
+async function runTidyPreview(): Promise<void> {
+  const box = $<HTMLDivElement>('tidy-preview-box');
+  box.textContent = 'Scanning Codex & Antigravity sessions…';
+  const codexDays = Math.max(0, Number($<HTMLInputElement>('tidy-codex-days').value || '30'));
+  const agyDays = Math.max(0, Number($<HTMLInputElement>('tidy-agy-days').value || '14'));
+  const removeDups = $<HTMLInputElement>('tidy-remove-dups').checked;
+  const res = await callBackend('bridge_cleanup_sessions', {
+    codex_archive_days: codexDays,
+    agy_archive_days: agyDays,
+    remove_duplicates: removeDups,
+    dry_run: true,
+  });
+  if (!res?.ok) {
+    box.textContent = res?.error || 'Preview failed.';
+    return;
+  }
+  const sm = res.summary || {};
+  box.replaceChildren();
+  const grid = el('div', 'tidy-stat-grid');
+  const addStat = (label: string, val: number) => {
+    const row = el('div', 'tidy-stat');
+    row.append(el('span', '', label), el('strong', '', String(val)));
+    grid.appendChild(row);
+  };
+  addStat(`Archive Codex (>${codexDays}d)`, Number(sm.codex_to_archive || 0));
+  addStat(`Archive AGY (>${agyDays}d)`, Number(sm.agy_to_archive || 0));
+  addStat('Delete Codex dups', Number(sm.codex_duplicates_to_delete || 0));
+  addStat('Delete AGY dups', Number(sm.agy_duplicates_to_delete || 0));
+  box.appendChild(grid);
+
+  const dups = [...(res.codex_duplicate_preview || []), ...(res.agy_duplicate_preview || [])];
+  if (dups.length > 0) {
+    box.appendChild(el('span', '', 'Duplicate copies to remove:'));
+    const ul = el('ul', 'tidy-sample-list');
+    for (const d of dups.slice(0, 6)) {
+      ul.appendChild(el('li', '', cleanDisplayTitle(d.title || d.native_id)));
+    }
+    box.appendChild(ul);
+  }
+}
+
+function openTidyModal(): void {
+  tidyDialog.showModal();
+  runTidyPreview().catch(() => {});
+}
+
 function openProjectSyncModal(): void {
   const wsSel = $<HTMLSelectElement>('project-sync-ws');
   wsSel.replaceChildren();
@@ -1500,11 +1661,40 @@ function setupEventListeners(): void {
       runHandoff(false);
     }
   });
+  $('btn-tidy-open').addEventListener('click', openTidyModal);
+  $('btn-tidy-preview').addEventListener('click', () => {
+    runTidyPreview().catch(() => {});
+  });
   $('btn-project-sync-open').addEventListener('click', openProjectSyncModal);
   $('btn-pair-open').addEventListener('click', openPairModal);
   $('btn-empty-pair').addEventListener('click', openPairModal);
   $('btn-back-mobile').addEventListener('click', () => {
     workspaceEl.classList.remove('has-selection');
+  });
+
+  syncFilterControlsUI();
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.time-pill')) {
+    btn.addEventListener('click', () => {
+      const d = Number(btn.dataset.days || '0');
+      timeFilterDays = d === 7 || d === 30 ? d : 0;
+      try {
+        window.localStorage.setItem('bridge_time_days', String(timeFilterDays));
+      } catch {
+        // ignore storage restrictions in sandboxed iframes
+      }
+      syncFilterControlsUI();
+      renderList();
+    });
+  }
+  hideTinyBtn.addEventListener('click', () => {
+    hideTinyProjects = !hideTinyProjects;
+    try {
+      window.localStorage.setItem('bridge_hide_tiny', hideTinyProjects ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    syncFilterControlsUI();
+    renderList();
   });
 
   $('search-input').addEventListener('input', (e) => {
@@ -1604,6 +1794,51 @@ function setupEventListeners(): void {
     });
     showToast('Write lock released');
     await refreshAll();
+  });
+
+  tidyDialog.addEventListener('close', async () => {
+    const val = tidyDialog.returnValue;
+    tidyDialog.returnValue = '';
+    if (val !== 'confirm') return;
+    const codexDays = Math.max(0, Number($<HTMLInputElement>('tidy-codex-days').value || '30'));
+    const agyDays = Math.max(0, Number($<HTMLInputElement>('tidy-agy-days').value || '14'));
+    const removeDups = $<HTMLInputElement>('tidy-remove-dups').checked;
+    showToast('Tidying outdated & duplicate conversations…');
+    const res = await callBackend('bridge_cleanup_sessions', {
+      codex_archive_days: codexDays,
+      agy_archive_days: agyDays,
+      remove_duplicates: removeDups,
+      dry_run: false,
+    });
+    if (res?.ok) {
+      const sm = res.summary || {};
+      showToast(
+        `Tidied: archived CX ${sm.codex_archived || 0}, AGY ${sm.agy_archived || 0}; deleted dups ${(sm.codex_duplicates_deleted || 0) + (sm.agy_duplicates_deleted || 0)}`,
+      );
+      await refreshAll();
+    } else {
+      showToast(res?.error || 'Cleanup finished with warnings');
+      await refreshAll();
+    }
+  });
+
+  deleteDialog.addEventListener('close', async () => {
+    const val = deleteDialog.returnValue;
+    deleteDialog.returnValue = '';
+    const act = pendingDeleteAction;
+    pendingDeleteAction = null;
+    if (val !== 'confirm' || !act) return;
+    const res = await callBackend('bridge_delete_session', act.args);
+    if (res?.ok) {
+      showToast(`Deleted "${act.label}"`);
+      selection = null;
+      detailStageEl.classList.add('hidden');
+      emptyStageEl.classList.remove('hidden');
+      workspaceEl.classList.remove('has-selection');
+      await refreshAll();
+    } else {
+      showToast(res?.error || 'Delete failed');
+    }
   });
 
   // Safari fallback for closedby="any" light dismiss

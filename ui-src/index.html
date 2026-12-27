@@ -69,6 +69,9 @@
           <button id="btn-sync-now" type="button" class="btn btn-ghost hidden" title="Sync across devices now">
             <svg class="btn-ico" aria-hidden="true"><use href="#icon-sync"/></svg><span>Devices</span>
           </button>
+          <button id="btn-tidy-open" type="button" class="btn btn-ghost" title="Archive outdated conversations & remove duplicates">
+            <span>Tidy</span>
+          </button>
           <button id="btn-project-sync-open" type="button" class="btn btn-subtle" title="Share & sync conversations under one project">
             <svg class="btn-ico" aria-hidden="true"><use href="#icon-folder"/></svg><span>Sync Project</span>
           </button>
@@ -113,6 +116,22 @@
             <select id="workspace-filter" class="workspace-select" aria-label="Filter by shared project">
               <option value="">All Shared Projects</option>
             </select>
+            <div class="filter-row" aria-label="Time window and project filters">
+              <div class="time-pills" role="group" aria-label="Time range">
+                <button type="button" class="time-pill" data-days="7" aria-pressed="false">7d</button>
+                <button type="button" class="time-pill active" data-days="30" aria-pressed="true">30d</button>
+                <button type="button" class="time-pill" data-days="0" aria-pressed="false">All</button>
+              </div>
+              <button
+                id="btn-hide-tiny"
+                type="button"
+                class="hide-tiny-btn active"
+                aria-pressed="true"
+                title="Hide inactive single-conversation projects"
+              >
+                Hide 1-chat
+              </button>
+            </div>
             <div class="tabs" role="tablist" aria-label="Session categories">
               <button type="button" class="tab active" data-tab="projects" role="tab" aria-selected="true">
                 Projects <span class="count" id="cnt-projects">0</span>
@@ -269,6 +288,52 @@
       <form method="dialog" class="dialog-footer">
         <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Keep Lock</button>
         <button type="submit" value="confirm" class="btn btn-danger">Force Release</button>
+      </form>
+    </dialog>
+
+    <!-- Native Modal Dialog: Batch Tidy / Archive Outdated & Remove Duplicates -->
+    <dialog id="tidy-dialog" closedby="any" aria-labelledby="tidy-dialog-title">
+      <h1 id="tidy-dialog-title" class="dialog-title">Tidy &amp; Archive Sessions</h1>
+      <p class="dialog-desc">
+        Safely archive outdated conversations (hidden from sidebars, always recoverable) and
+        remove exact duplicate copies. Pinned, starred, and active sessions are never touched.
+      </p>
+      <form id="tidy-form" method="dialog" class="dialog-form">
+        <div class="tidy-field-row">
+          <label class="field">
+            <span>Archive Codex older than (days)</span>
+            <input id="tidy-codex-days" type="number" min="0" max="365" value="30" />
+          </label>
+          <label class="field">
+            <span>Archive Antigravity older than (days)</span>
+            <input id="tidy-agy-days" type="number" min="0" max="365" value="14" />
+          </label>
+        </div>
+        <label class="tidy-check">
+          <input id="tidy-remove-dups" type="checkbox" checked />
+          <span>Delete exact duplicate conversations (keeps newest/richest copy)</span>
+        </label>
+        <div id="tidy-preview-box" class="tidy-preview-box" aria-live="polite">
+          Click <strong>Preview</strong> to scan outdated &amp; duplicate conversations.
+        </div>
+        <div class="dialog-footer">
+          <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
+          <button id="btn-tidy-preview" type="button" class="btn btn-subtle">Preview</button>
+          <button id="btn-tidy-apply" type="submit" value="confirm" class="btn btn-primary">Run Tidy</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Native Modal Dialog: Confirm Single-Session Permanent Delete -->
+    <dialog id="delete-dialog" closedby="closerequest" aria-labelledby="delete-dialog-title">
+      <h1 id="delete-dialog-title" class="dialog-title">Delete Conversation?</h1>
+      <p id="delete-dialog-desc" class="dialog-desc">
+        This permanently removes the selected conversation. To hide it safely while keeping its
+        history, use Archive instead.
+      </p>
+      <form method="dialog" class="dialog-footer">
+        <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger">Delete Permanently</button>
       </form>
     </dialog>
 

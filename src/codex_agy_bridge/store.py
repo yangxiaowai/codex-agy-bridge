@@ -794,6 +794,43 @@ class BridgeStore:
             )
             return True
 
+    def archive_shared_session(self, shared_id: str, archived: bool = True) -> bool:
+        """Mark a shared session as archived (or unarchived) in bridge.sqlite."""
+        with self._tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT shared_id FROM shared_sessions WHERE shared_id = ?", (shared_id,)
+            ).fetchone()
+            if not row:
+                return False
+            lclk = self._next_lamport(conn)
+            conn.execute(
+                "UPDATE shared_sessions SET archived = ?, lamport_clock = ? WHERE shared_id = ?",
+                (1 if archived else 0, lclk, shared_id),
+            )
+            self._append_journal(
+                conn,
+                shared_id,
+                "session_archived" if archived else "session_unarchived",
+                actor_app="user",
+                actor_native_id="bridge",
+            )
+            return True
+
+    def delete_shared_session(self, shared_id: str) -> bool:
+        """Permanently remove a shared session and its bindings/events/leases from bridge.sqlite."""
+        with self._tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT shared_id FROM shared_sessions WHERE shared_id = ?", (shared_id,)
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute("DELETE FROM session_leases WHERE shared_id = ?", (shared_id,))
+            conn.execute("DELETE FROM message_queue WHERE shared_id = ?", (shared_id,))
+            conn.execute("DELETE FROM shared_events WHERE shared_id = ?", (shared_id,))
+            conn.execute("DELETE FROM session_bindings WHERE shared_id = ?", (shared_id,))
+            conn.execute("DELETE FROM shared_sessions WHERE shared_id = ?", (shared_id,))
+            return True
+
     def find_binding(self, app_kind: str, native_id: str) -> Optional[Dict[str, Any]]:
         conn = self._connect()
         try:

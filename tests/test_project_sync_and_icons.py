@@ -630,6 +630,154 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
             ["✦ Oldest AGY Task", "✦ Middle AGY Task", "✦ Newest AGY Task"],
         )
 
+    def test_agy_ghost_empty_rows_filtered_and_auto_sync_skips_single_app_projects(self) -> None:
+        # 1. Seed 1 real AGY chat + 2 empty ghost rows in proj_a, and a Codex-only thread in proj_b
+        _seed_agy_summaries(
+            self.cfg.agy_home,
+            [
+                ("ag-real-1", "Real Active Chat", str(self.proj_a), "proj-alpha-uuid"),
+                ("ag-ghost-1", "", str(self.proj_a), "proj-alpha-uuid"),
+                ("ag-ghost-2", "   ", str(self.proj_a), "proj-alpha-uuid"),
+                ("ag-archived-db", "Already Archived In Live LS", str(self.proj_a), "proj-alpha-uuid"),
+            ],
+        )
+        # Empty preview on ghosts too
+        aconn = sqlite3.connect(str(self.cfg.agy_home / "conversation_summaries.db"))
+        aconn.execute("UPDATE conversation_summaries SET preview = '' WHERE conversation_id IN ('ag-ghost-1', 'ag-ghost-2')")
+        aconn.commit()
+        aconn.close()
+
+        # Without LS creds: empty ghosts MUST be filtered out
+        no_ls_list = self.engine.agy.list_conversations(limit=50)
+        no_ls_ids = {c["native_id"] for c in no_ls_list}
+        self.assertIn("ag-real-1", no_ls_ids)
+        self.assertNotIn("ag-ghost-1", no_ls_ids)
+        self.assertNotIn("ag-ghost-2", no_ls_ids)
+
+        # With LS creds: archived/deleted DB rows not in ListConversations MUST also be filtered out
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(
+                self.engine.agy,
+                "list_live_conversations",
+                return_value={
+                    "ag-real-1": {
+                        "id": "ag-real-1",
+                        "annotations": {"title": "Real Active Chat"},
+                        "metadata": {"projectId": "proj-alpha-uuid"},
+                        "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-27T12:00:00Z"},
+                    }
+                },
+            ),
+        ):
+            live_list = self.engine.agy.list_conversations(limit=50)
+        self.assertEqual([c["native_id"] for c in live_list], ["ag-real-1"])
+
+        # 2. Auto-Sync default `auto_sync_only_shared_projects=True` MUST NOT dump Codex-only proj_b into AGY!
+        _seed_codex_state_and_rollout(
+            self.cfg.codex_home,
+            [
+                ("cx-shared-1", "Shared Project Thread", str(self.proj_a), "hello alpha"),
+                ("cx-only-b", "Codex Only Project Thread", str(self.proj_b), "hello beta"),
+            ],
+        )
+        created_ag_ws: list[str] = []
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(
+                self.engine.agy,
+                "list_live_conversations",
+                return_value={
+                    "ag-real-1": {
+                        "id": "ag-real-1",
+                        "annotations": {"title": "Real Active Chat"},
+                        "metadata": {"projectId": "proj-alpha-uuid"},
+                        "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-27T12:00:00Z"},
+                    }
+                },
+            ),
+            mock.patch.object(self.engine.codex, "ensure_project", return_value={"ok": True, "project_id": "cx-p-a"}),
+            mock.patch.object(self.engine.codex, "create_thread_with_context", return_value={"ok": True, "thread_id": "cx-new-1"}),
+            mock.patch.object(
+                self.engine.agy,
+                "create_conversation",
+                side_effect=lambda **kw: (created_ag_ws.append(str(kw.get("workspace_path") or "")), {"ok": True, "conversation_id": f"ag-new-{len(created_ag_ws)}"})[1],
+            ),
+            mock.patch.object(self.engine.codex, "set_thread_name", return_value={"ok": True}),
+            mock.patch.object(self.engine.agy, "update_conversation_title", return_value=True),
+            mock.patch.object(self.engine.agy, "wait_until_hydrated", return_value={"ok": True}),
+        ):
+            self.engine.configure_auto_sync(enabled=True)
+            self.engine.run_auto_sync_pass()
+
+        # proj_a synced to AGY, Codex-only proj_b was NEVER dumped into AGY fallback project!
+        self.assertEqual(len(created_ag_ws), 1)
+        self.assertEqual(created_ag_ws[0], str(self.proj_a.resolve()))
+
+    def test_cleanup_archive_and_duplicate_deletion_preserves_pinned_and_caller(self) -> None:
+        now_ms = int(time.time() * 1000)
+        old40 = now_ms - 40 * 86400_000
+        old20 = now_ms - 20 * 86400_000
+        fresh = now_ms - 3600_000
+
+        fake_cx = [
+            {"native_id": "cx-old", "title": "Old Project Task", "workspace_path": str(self.proj_a), "updated_at_ms": old40, "pinned": False, "native_active": False, "tokens_used": 100},
+            {"native_id": "cx-old-pinned", "title": "Pinned Old Task", "workspace_path": str(self.proj_a), "updated_at_ms": old40, "pinned": True, "native_active": False, "tokens_used": 100},
+            {"native_id": "cx-dup-keep", "title": "Duplicate Investigation", "workspace_path": str(self.proj_a), "updated_at_ms": fresh, "pinned": False, "native_active": False, "tokens_used": 500},
+            {"native_id": "cx-dup-drop", "title": "✦ Duplicate Investigation", "workspace_path": str(self.proj_a), "updated_at_ms": fresh - 60_000, "pinned": False, "native_active": False, "tokens_used": 0},
+        ]
+        fake_ag = [
+            {"native_id": "ag-old", "title": "Old AGY Chat", "workspace_path": str(self.proj_a), "project_id": "p1", "updated_at_ms": old20, "pinned": False, "starred": False, "native_active": False, "step_count": 4},
+            {"native_id": "ag-caller", "title": "Current Active Chat", "workspace_path": str(self.proj_a), "project_id": "p1", "updated_at_ms": old20, "pinned": False, "starred": False, "native_active": False, "step_count": 10},
+            {"native_id": "ag-dup-keep", "title": "Duplicate AGY Thread", "workspace_path": str(self.proj_a), "project_id": "p1", "updated_at_ms": fresh, "pinned": False, "starred": False, "native_active": False, "step_count": 12},
+            {"native_id": "ag-dup-drop", "title": "❖ Duplicate AGY Thread", "workspace_path": str(self.proj_a), "project_id": "p1", "updated_at_ms": fresh - 60_000, "pinned": False, "starred": False, "native_active": False, "step_count": 2},
+        ]
+
+        archived_cx_batches: list[list[str]] = []
+        archived_ag: list[str] = []
+        deleted_cx: list[str] = []
+        deleted_ag: list[str] = []
+
+        with (
+            mock.patch.dict("os.environ", {"ANTIGRAVITY_CONVERSATION_ID": "ag-caller"}),
+            mock.patch.object(self.engine.codex, "list_threads", return_value=fake_cx),
+            mock.patch.object(self.engine.agy, "list_conversations", return_value=fake_ag),
+            mock.patch.object(
+                self.engine.codex,
+                "archive_threads_batch",
+                side_effect=lambda ids: (archived_cx_batches.append(list(ids)), {"ok": True, "archived_ids": list(ids), "archived_count": len(ids), "errors": []})[1],
+            ),
+            mock.patch.object(
+                self.engine.agy,
+                "archive_conversation",
+                side_effect=lambda cid, archived=True: (archived_ag.append(cid), {"ok": True})[1],
+            ),
+            mock.patch.object(
+                self.engine.codex,
+                "delete_thread",
+                side_effect=lambda tid: (deleted_cx.append(tid), {"ok": True})[1],
+            ),
+            mock.patch.object(
+                self.engine.agy,
+                "delete_conversation",
+                side_effect=lambda cid: (deleted_ag.append(cid), {"ok": True})[1],
+            ),
+        ):
+            preview = self.engine.cleanup_sessions(codex_archive_days=30, agy_archive_days=14, remove_duplicates=True, dry_run=True)
+            self.assertTrue(preview["ok"])
+            self.assertEqual(preview["summary"]["codex_to_archive"], 1)
+            self.assertEqual(preview["summary"]["agy_to_archive"], 1)
+            self.assertEqual(preview["summary"]["codex_duplicates_to_delete"], 1)
+            self.assertEqual(preview["summary"]["agy_duplicates_to_delete"], 1)
+            self.assertEqual(archived_cx_batches, [])
+
+            applied = self.engine.cleanup_sessions(codex_archive_days=30, agy_archive_days=14, remove_duplicates=True, dry_run=False)
+            self.assertTrue(applied["ok"])
+            self.assertEqual(archived_cx_batches, [["cx-old"]])
+            self.assertEqual(archived_ag, ["ag-old"])
+            self.assertEqual(deleted_cx, ["cx-dup-drop"])
+            self.assertEqual(deleted_ag, ["ag-dup-drop"])
+
 
 if __name__ == "__main__":
     unittest.main()

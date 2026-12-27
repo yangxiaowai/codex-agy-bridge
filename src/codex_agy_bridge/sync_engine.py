@@ -924,6 +924,7 @@ class SyncEngine:
         project_id: str = "",
         project_key: str = "",
         since_ms: int = 0,
+        require_agy_project: bool = False,
     ) -> Dict[str, Any]:
         """Share and synchronize all conversations under a merged project across Codex & Antigravity.
 
@@ -1117,7 +1118,7 @@ class SyncEngine:
                 elif created_cx.get("error"):
                     errors.append({"shared_id": sid, "step": "create_missing_codex", "error": created_cx["error"]})
 
-            if not has_local_ag and direction in ("both", "to_antigravity"):
+            if not has_local_ag and direction in ("both", "to_antigravity") and (resolved_pid or not require_agy_project):
                 all_ev = self.store.list_events(shared_id=sid, limit=500)
                 created_ag = self._create_agy_peer_conversation(
                     shared_id=sid,
@@ -1213,7 +1214,7 @@ class SyncEngine:
                     )
 
         # 3. Mirror unbound Codex threads -> Antigravity (oldest first -> newest last, atomic multi-turn chat format!)
-        if direction in ("both", "to_antigravity"):
+        if direction in ("both", "to_antigravity") and (resolved_pid or not require_agy_project):
             for t in unbound_codex:
                 tid = str(t["native_id"])
                 if self.store.find_binding(APP_CODEX, tid):
@@ -1413,6 +1414,16 @@ class SyncEngine:
                     }
                 )
 
+                # When auto_sync_only_shared_projects=True (default), skip single-app projects that
+                # have no counterpart in the other app yet so Auto-Sync never dumps Codex-only
+                # projects into Antigravity's default fallback project.
+                contrib_apps = set(p.get("contributing_apps") or [])
+                has_both_apps = (APP_CODEX in contrib_apps and APP_ANTIGRAVITY in contrib_apps) or (
+                    bool(p.get("codex_project_id")) and bool(p.get("agy_project_id"))
+                )
+                if rcfg.auto_sync_only_shared_projects and not has_both_apps and int(p.get("shared_count") or 0) == 0:
+                    continue
+
                 needs_work = (
                     int(p.get("codex_unbound") or 0) > 0
                     or int(p.get("antigravity_unbound") or 0) > 0
@@ -1435,6 +1446,7 @@ class SyncEngine:
                     limit=per_proj_cap,
                     push_agy=effective_push,
                     since_ms=since_ms,
+                    require_agy_project=rcfg.auto_sync_only_shared_projects,
                 )
                 sm = sres.get("summary") or {}
                 to_cx = int(sm.get("to_codex") or 0)
@@ -1475,6 +1487,295 @@ class SyncEngine:
             }
         finally:
             self._auto_sync_lock.release()
+
+    # ------------------------------------------------------------------
+    # Session Archiving, Deletion & Batch Tidy / Cleanup
+    # ------------------------------------------------------------------
+
+    def archive_session(
+        self,
+        shared_id: Optional[str] = None,
+        app_kind: Optional[str] = None,
+        native_id: Optional[str] = None,
+        archived: bool = True,
+    ) -> Dict[str, Any]:
+        """Reversibly archive a shared session (across both apps) or a standalone conversation."""
+        sid = (shared_id or "").strip()
+        if not sid and app_kind and native_id:
+            b = self.store.find_binding(app_kind, native_id)
+            if b:
+                sid = str(b["shared_id"])
+
+        results: List[Dict[str, Any]] = []
+        if sid:
+            my_did = self.store.device["device_id"]
+            for b in self.store.get_bindings_for_shared(sid):
+                if b.get("device_id") and b["device_id"] != my_did:
+                    continue
+                if b["app_kind"] == APP_CODEX and archived:
+                    results.append({"app_kind": APP_CODEX, **self.codex.archive_thread(b["native_id"])})
+                elif b["app_kind"] == APP_ANTIGRAVITY:
+                    results.append(
+                        {"app_kind": APP_ANTIGRAVITY, **self.agy.archive_conversation(b["native_id"], archived=archived)}
+                    )
+            self.store.archive_shared_session(sid, archived=archived)
+            return {"ok": True, "shared_id": sid, "archived": archived, "results": results}
+
+        if app_kind == APP_CODEX and native_id:
+            res = self.codex.archive_thread(native_id)
+            return {"ok": bool(res.get("ok")), "app_kind": APP_CODEX, "native_id": native_id, **res}
+        if app_kind == APP_ANTIGRAVITY and native_id:
+            res = self.agy.archive_conversation(native_id, archived=archived)
+            return {"ok": bool(res.get("ok")), "app_kind": APP_ANTIGRAVITY, "native_id": native_id, **res}
+        return {"ok": False, "error": "Provide shared_id or (app_kind, native_id)"}
+
+    def delete_session(
+        self,
+        shared_id: Optional[str] = None,
+        app_kind: Optional[str] = None,
+        native_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Permanently delete a standalone conversation or a shared session (never deleting the active caller chat)."""
+        caller_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        sid = (shared_id or "").strip()
+        if not sid and app_kind and native_id:
+            b = self.store.find_binding(app_kind, native_id)
+            if b:
+                sid = str(b["shared_id"])
+
+        results: List[Dict[str, Any]] = []
+        if sid:
+            my_did = self.store.device["device_id"]
+            bindings = self.store.get_bindings_for_shared(sid)
+            if caller_cid and any(b["app_kind"] == APP_ANTIGRAVITY and b["native_id"] == caller_cid for b in bindings):
+                return {"ok": False, "error": "Refusing to delete the currently active conversation."}
+            for b in bindings:
+                if b.get("device_id") and b["device_id"] != my_did:
+                    continue
+                if b["app_kind"] == APP_CODEX:
+                    results.append({"app_kind": APP_CODEX, **self.codex.delete_thread(b["native_id"])})
+                elif b["app_kind"] == APP_ANTIGRAVITY:
+                    results.append({"app_kind": APP_ANTIGRAVITY, **self.agy.delete_conversation(b["native_id"])})
+            self.store.delete_shared_session(sid)
+            return {"ok": True, "shared_id": sid, "deleted": True, "results": results}
+
+        if app_kind == APP_ANTIGRAVITY and native_id:
+            if caller_cid and native_id == caller_cid:
+                return {"ok": False, "error": "Refusing to delete the currently active conversation."}
+            res = self.agy.delete_conversation(native_id)
+            self.store.unbind_native_session(APP_ANTIGRAVITY, native_id)
+            return {"ok": bool(res.get("ok")), "app_kind": APP_ANTIGRAVITY, "native_id": native_id, **res}
+        if app_kind == APP_CODEX and native_id:
+            res = self.codex.delete_thread(native_id)
+            self.store.unbind_native_session(APP_CODEX, native_id)
+            return {"ok": bool(res.get("ok")), "app_kind": APP_CODEX, "native_id": native_id, **res}
+        return {"ok": False, "error": "Provide shared_id or (app_kind, native_id)"}
+
+    def cleanup_sessions(
+        self,
+        codex_archive_days: float = 30.0,
+        agy_archive_days: float = 14.0,
+        remove_duplicates: bool = True,
+        dry_run: bool = True,
+    ) -> Dict[str, Any]:
+        """Preview or run safe batch tidying: archive outdated sessions & delete exact duplicates.
+
+        Strictly preserves pinned/starred conversations, running/writer-locked threads,
+        and the currently active Antigravity conversation.
+        """
+        now = now_ms()
+        caller_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        cx_cutoff = int(now - float(codex_archive_days) * 86400_000) if codex_archive_days and codex_archive_days > 0 else 0
+        ag_cutoff = int(now - float(agy_archive_days) * 86400_000) if agy_archive_days and agy_archive_days > 0 else 0
+
+        cx_threads = self.codex.list_threads(limit=1000)
+        ag_convs = self.agy.list_conversations(limit=500)
+
+        # 1. Exact duplicate detection (run BEFORE archiving so duplicates are cleanly removed, not archived)
+        cx_dup_deletes: List[Dict[str, Any]] = []
+        ag_dup_deletes: List[Dict[str, Any]] = []
+        dup_cx_ids: set[str] = set()
+        dup_ag_ids: set[str] = set()
+
+        if remove_duplicates:
+            cx_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            for t in cx_threads:
+                clean = strip_origin_title_prefix(str(t.get("title") or "")).strip().lower()
+                if len(clean) < 6:
+                    continue
+                cx_groups.setdefault((str(t.get("workspace_path") or ""), clean), []).append(t)
+            for group in cx_groups.values():
+                if len(group) < 2:
+                    continue
+                # Prefer keeping pinned, active, shared-bound, token-bearing, newest thread
+                group.sort(
+                    key=lambda x: (
+                        bool(x.get("pinned")),
+                        bool(x.get("native_active")),
+                        bool(self.store.find_binding(APP_CODEX, x["native_id"])),
+                        int(x.get("tokens_used") or 0) > 0,
+                        int(x.get("updated_at_ms") or 0),
+                    ),
+                    reverse=True,
+                )
+                for extra in group[1:]:
+                    if extra.get("pinned") or extra.get("native_active"):
+                        continue
+                    dup_cx_ids.add(extra["native_id"])
+                    cx_dup_deletes.append(
+                        {"native_id": extra["native_id"], "title": extra["title"], "workspace_path": extra["workspace_path"]}
+                    )
+
+            ag_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            for c in ag_convs:
+                clean = strip_origin_title_prefix(str(c.get("title") or "")).strip().lower()
+                if len(clean) < 6:
+                    continue
+                scope = str(c.get("project_id") or c.get("workspace_path") or "")
+                ag_groups.setdefault((scope, clean), []).append(c)
+            for group in ag_groups.values():
+                if len(group) < 2:
+                    continue
+                group.sort(
+                    key=lambda x: (
+                        x["native_id"] == caller_cid,
+                        bool(x.get("pinned")),
+                        bool(x.get("starred")),
+                        bool(x.get("native_active")),
+                        bool(self.store.find_binding(APP_ANTIGRAVITY, x["native_id"])),
+                        int(x.get("step_count") or 0),
+                        int(x.get("updated_at_ms") or 0),
+                    ),
+                    reverse=True,
+                )
+                for extra in group[1:]:
+                    if (
+                        extra["native_id"] == caller_cid
+                        or extra.get("pinned")
+                        or extra.get("starred")
+                        or extra.get("native_active")
+                    ):
+                        continue
+                    dup_ag_ids.add(extra["native_id"])
+                    ag_dup_deletes.append(
+                        {"native_id": extra["native_id"], "title": extra["title"], "project_id": extra.get("project_id", "")}
+                    )
+
+        # 2. Outdated conversations -> reversible Archive (excluding duplicates, pinned, starred, active, caller)
+        cx_to_archive: List[Dict[str, Any]] = []
+        if cx_cutoff > 0:
+            for t in cx_threads:
+                tid = t["native_id"]
+                ts = int(t.get("updated_at_ms") or 0)
+                if tid in dup_cx_ids or ts <= 0 or ts >= cx_cutoff:
+                    continue
+                if t.get("pinned") or t.get("native_active"):
+                    continue
+                cx_to_archive.append(
+                    {"native_id": tid, "title": t["title"], "workspace_path": t["workspace_path"], "updated_at_ms": ts}
+                )
+
+        ag_to_archive: List[Dict[str, Any]] = []
+        if ag_cutoff > 0:
+            for c in ag_convs:
+                cid = c["native_id"]
+                ts = int(c.get("updated_at_ms") or 0)
+                if cid in dup_ag_ids or cid == caller_cid or ts <= 0 or ts >= ag_cutoff:
+                    continue
+                if c.get("pinned") or c.get("starred") or c.get("native_active"):
+                    continue
+                ag_to_archive.append(
+                    {"native_id": cid, "title": c["title"], "project_id": c.get("project_id", ""), "updated_at_ms": ts}
+                )
+
+        summary = {
+            "codex_to_archive": len(cx_to_archive),
+            "agy_to_archive": len(ag_to_archive),
+            "codex_duplicates_to_delete": len(cx_dup_deletes),
+            "agy_duplicates_to_delete": len(ag_dup_deletes),
+            "codex_archive_days": codex_archive_days,
+            "agy_archive_days": agy_archive_days,
+        }
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "summary": summary,
+                "codex_archive_preview": cx_to_archive[:25],
+                "agy_archive_preview": ag_to_archive[:25],
+                "codex_duplicate_preview": cx_dup_deletes[:25],
+                "agy_duplicate_preview": ag_dup_deletes[:25],
+            }
+
+        # Execute safely!
+        archived_cx_ids: set[str] = set()
+        archived_ag_ids: set[str] = set()
+        deleted_cx_ids: set[str] = set()
+        deleted_ag_ids: set[str] = set()
+        errors: List[Dict[str, Any]] = []
+
+        if cx_to_archive:
+            bres = self.codex.archive_threads_batch([x["native_id"] for x in cx_to_archive])
+            archived_cx_ids.update(bres.get("archived_ids") or [])
+            errors.extend(bres.get("errors") or [])
+
+        for item in ag_to_archive:
+            ares = self.agy.archive_conversation(item["native_id"], archived=True)
+            if ares.get("ok"):
+                archived_ag_ids.add(item["native_id"])
+            else:
+                errors.append({"app_kind": APP_ANTIGRAVITY, "native_id": item["native_id"], "error": ares.get("error")})
+
+        for item in cx_dup_deletes:
+            dres = self.codex.delete_thread(item["native_id"])
+            if dres.get("ok"):
+                deleted_cx_ids.add(item["native_id"])
+                self.store.unbind_native_session(APP_CODEX, item["native_id"])
+            else:
+                errors.append({"app_kind": APP_CODEX, "native_id": item["native_id"], "error": dres.get("error")})
+
+        for item in ag_dup_deletes:
+            dres = self.agy.delete_conversation(item["native_id"])
+            if dres.get("ok"):
+                deleted_ag_ids.add(item["native_id"])
+                self.store.unbind_native_session(APP_ANTIGRAVITY, item["native_id"])
+            else:
+                errors.append({"app_kind": APP_ANTIGRAVITY, "native_id": item["native_id"], "error": dres.get("error")})
+
+        # Archive or prune shared sessions whose local bindings were all archived/removed
+        shared_archived = 0
+        for s in self.store.list_shared_sessions(limit=500):
+            bindings = s.get("bindings") or []
+            if not bindings:
+                self.store.archive_shared_session(s["shared_id"], archived=True)
+                shared_archived += 1
+                continue
+            all_archived = True
+            for b in bindings:
+                if b["app_kind"] == APP_CODEX and b["native_id"] not in archived_cx_ids and b["native_id"] not in deleted_cx_ids:
+                    all_archived = False
+                    break
+                if b["app_kind"] == APP_ANTIGRAVITY and b["native_id"] not in archived_ag_ids and b["native_id"] not in deleted_ag_ids:
+                    all_archived = False
+                    break
+            if all_archived:
+                self.store.archive_shared_session(s["shared_id"], archived=True)
+                shared_archived += 1
+
+        return {
+            "ok": len(errors) == 0,
+            "dry_run": False,
+            "summary": {
+                **summary,
+                "codex_archived": len(archived_cx_ids),
+                "agy_archived": len(archived_ag_ids),
+                "codex_duplicates_deleted": len(deleted_cx_ids),
+                "agy_duplicates_deleted": len(deleted_ag_ids),
+                "shared_archived": shared_archived,
+                "errors": len(errors),
+            },
+            "errors": errors[:20],
+        }
 
     # ------------------------------------------------------------------
     # Direct Native In-Chat Mirroring (Codex Rollout + Optional AGY Live Push)

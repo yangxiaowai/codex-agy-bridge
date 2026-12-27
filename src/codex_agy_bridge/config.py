@@ -156,6 +156,7 @@ class RemoteSyncConfig:
     auto_sync_max_projects: int = 12
     auto_sync_max_per_project: int = 15
     auto_sync_recent_hours: float = 24.0
+    auto_sync_only_shared_projects: bool = True
     codex_sections_enabled: bool = False
     agy_group_ids: Dict[str, str] = field(default_factory=dict)
 
@@ -177,6 +178,7 @@ class RemoteSyncConfig:
             "auto_sync_max_projects": self.auto_sync_max_projects,
             "auto_sync_max_per_project": self.auto_sync_max_per_project,
             "auto_sync_recent_hours": self.auto_sync_recent_hours,
+            "auto_sync_only_shared_projects": self.auto_sync_only_shared_projects,
             "codex_sections_enabled": self.codex_sections_enabled,
             "agy_group_ids": dict(self.agy_group_ids or {}),
         }
@@ -202,6 +204,7 @@ class RemoteSyncConfig:
             auto_sync_max_projects=max(1, int(data.get("auto_sync_max_projects") or 12)),
             auto_sync_max_per_project=max(1, int(data.get("auto_sync_max_per_project") or 15)),
             auto_sync_recent_hours=max(0.0, float(data.get("auto_sync_recent_hours", 24.0))),
+            auto_sync_only_shared_projects=bool(data.get("auto_sync_only_shared_projects", True)),
             codex_sections_enabled=bool(data.get("codex_sections_enabled", False)),
             agy_group_ids=groups,
         )

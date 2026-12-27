@@ -241,11 +241,13 @@ class CodexAdapter:
             norm_filter = normalize_workspace_path(workspace_path) if workspace_path else ""
             sql_limit = int(limit * 6) if norm_filter else int(limit)
             params.append(sql_limit)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            pinned_sel = ", COALESCE(is_pinned, 0) AS is_pinned" if "is_pinned" in cols else ", 0 AS is_pinned"
             rows = conn.execute(
                 f"""
                 SELECT id, rollout_path, created_at, updated_at, created_at_ms, updated_at_ms,
                        source, thread_source, originator, model_provider, model, cwd,
-                       title, name, preview, first_user_message, archived, history_mode, tokens_used
+                       title, name, preview, first_user_message, archived, history_mode, tokens_used{pinned_sel}
                   FROM threads
                   {where}
                  ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
@@ -274,6 +276,8 @@ class CodexAdapter:
                         "model": r["model"] or "",
                         "rollout_path": r["rollout_path"] or "",
                         "archived": bool(r["archived"]),
+                        "pinned": bool(r["is_pinned"]),
+                        "tokens_used": int(r["tokens_used"] or 0),
                         "created_at_ms": created_ms,
                         "updated_at_ms": updated_ms,
                         "native_active": bool(self.is_thread_writer_locked(tid)),
@@ -1460,6 +1464,56 @@ class CodexAdapter:
         if err:
             return {"ok": False, "error": err}
         return {"ok": True, "thread_id": thread_id, "name": clean}
+
+    def archive_thread(self, thread_id: str) -> Dict[str, Any]:
+        """Archive an idle Codex thread via official `thread/archive` RPC (reversible in Codex)."""
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {"ok": False, "locked": True, "error": f"Codex thread #{thread_id[:8]} is currently active"}
+        res, err = self._run_rpc_session([("thread/archive", {"threadId": thread_id})], timeout_sec=10.0)
+        if err or (res and res[0].get("error")):
+            return {"ok": False, "error": err or str(res[0].get("error"))}
+        return {"ok": True, "thread_id": thread_id, "archived": True}
+
+    def archive_threads_batch(self, thread_ids: List[str], chunk_size: int = 25) -> Dict[str, Any]:
+        """Batch-archive idle Codex threads cleanly in minimal app-server sessions."""
+        archived: List[str] = []
+        skipped_locked: List[str] = []
+        errors: List[Dict[str, str]] = []
+        eligible: List[str] = []
+        for tid in thread_ids:
+            if self.is_thread_writer_locked(tid) is True:
+                skipped_locked.append(tid)
+            else:
+                eligible.append(tid)
+        for i in range(0, len(eligible), max(1, chunk_size)):
+            chunk = eligible[i : i + max(1, chunk_size)]
+            calls = [("thread/archive", {"threadId": tid}) for tid in chunk]
+            res, err = self._run_rpc_session(calls, timeout_sec=max(15.0, len(chunk) * 0.8))
+            if err:
+                for tid in chunk:
+                    errors.append({"thread_id": tid, "error": err})
+                continue
+            for tid, item in zip(chunk, res):
+                if item.get("error"):
+                    errors.append({"thread_id": tid, "error": str(item["error"])})
+                else:
+                    archived.append(tid)
+        return {
+            "ok": len(errors) == 0,
+            "archived_ids": archived,
+            "archived_count": len(archived),
+            "skipped_locked": skipped_locked,
+            "errors": errors,
+        }
+
+    def delete_thread(self, thread_id: str) -> Dict[str, Any]:
+        """Permanently delete an idle Codex thread via official `thread/delete` RPC."""
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {"ok": False, "locked": True, "error": f"Codex thread #{thread_id[:8]} is currently active"}
+        res, err = self._run_rpc_session([("thread/delete", {"threadId": thread_id})], timeout_sec=12.0)
+        if err or (res and res[0].get("error")):
+            return {"ok": False, "error": err or str(res[0].get("error"))}
+        return {"ok": True, "thread_id": thread_id, "deleted": True}
 
     # ------------------------------------------------------------------
     # Codex Desktop Native Foldable Sections (threadSection/* RPCs)

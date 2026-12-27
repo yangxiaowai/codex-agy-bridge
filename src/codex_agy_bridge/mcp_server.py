@@ -307,6 +307,47 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
+            "name": "bridge_archive_session",
+            "title": "Archive Session",
+            "description": "Reversibly archive a shared session (across Codex & Antigravity) or a standalone conversation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shared_id": {"type": "string"},
+                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "native_id": {"type": "string"},
+                    "archived": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "bridge_delete_session",
+            "title": "Delete Session",
+            "description": "Permanently delete a duplicate/outdated conversation or shared session (never deletes active caller chat).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shared_id": {"type": "string"},
+                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "native_id": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "bridge_cleanup_sessions",
+            "title": "Tidy / Cleanup Outdated & Duplicate Sessions",
+            "description": "Preview (dry_run=true) or execute safe batch tidying: archive outdated Codex/Antigravity sessions and remove exact duplicate copies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "codex_archive_days": {"type": "number", "default": 30},
+                    "agy_archive_days": {"type": "number", "default": 14},
+                    "remove_duplicates": {"type": "boolean", "default": True},
+                    "dry_run": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
             "name": "bridge_health",
             "title": "Bridge Runtime Health",
             "description": "Internal UI health probe.",
@@ -547,6 +588,54 @@ class BridgeMCPServer:
                 )
                 data = {"ok": ok}
             return self._ok_result(f"Unbind result: {data.get('ok')}", data)
+
+        if name == "bridge_archive_session":
+            data = self.daemon.request("POST", "/api/session/archive", body=args, timeout=15.0)
+            if not data:
+                data = self.engine.archive_session(
+                    shared_id=args.get("shared_id"),
+                    app_kind=args.get("app_kind"),
+                    native_id=args.get("native_id"),
+                    archived=bool(args.get("archived", True)),
+                )
+            if not data.get("ok"):
+                return self._err_result(str(data.get("error") or "Archive failed"), data)
+            return self._ok_result("Archived session.", data)
+
+        if name == "bridge_delete_session":
+            data = self.daemon.request("POST", "/api/session/delete", body=args, timeout=15.0)
+            if not data:
+                data = self.engine.delete_session(
+                    shared_id=args.get("shared_id"),
+                    app_kind=args.get("app_kind"),
+                    native_id=args.get("native_id"),
+                )
+            if not data.get("ok"):
+                return self._err_result(str(data.get("error") or "Delete failed"), data)
+            return self._ok_result("Deleted session.", data)
+
+        if name == "bridge_cleanup_sessions":
+            data = self.daemon.request("POST", "/api/cleanup", body=args, timeout=60.0)
+            if not data:
+                data = self.engine.cleanup_sessions(
+                    codex_archive_days=float(args.get("codex_archive_days", 30.0)),
+                    agy_archive_days=float(args.get("agy_archive_days", 14.0)),
+                    remove_duplicates=bool(args.get("remove_duplicates", True)),
+                    dry_run=bool(args.get("dry_run", True)),
+                )
+            sm = data.get("summary") or {}
+            if data.get("dry_run"):
+                txt = (
+                    f"[Dry run] Archive: Codex={sm.get('codex_to_archive', 0)}, AGY={sm.get('agy_to_archive', 0)}; "
+                    f"Delete exact duplicates: Codex={sm.get('codex_duplicates_to_delete', 0)}, AGY={sm.get('agy_duplicates_to_delete', 0)}."
+                )
+            else:
+                txt = (
+                    f"Cleanup done: archived Codex={sm.get('codex_archived', 0)}, AGY={sm.get('agy_archived', 0)}, "
+                    f"shared={sm.get('shared_archived', 0)}; deleted duplicates Codex={sm.get('codex_duplicates_deleted', 0)}, "
+                    f"AGY={sm.get('agy_duplicates_deleted', 0)}."
+                )
+            return self._ok_result(txt, data)
 
         if name == "bridge_handoff":
             data = self.daemon.request("POST", "/api/handoff", body=args, timeout=25.0)

@@ -566,6 +566,39 @@ class BridgeDaemon:
                         self._send_json(HTTPStatus.OK, {"ok": ok})
                         return
 
+                    if path == "/api/session/archive":
+                        res = daemon.engine.archive_session(
+                            shared_id=body.get("shared_id"),
+                            app_kind=body.get("app_kind"),
+                            native_id=body.get("native_id"),
+                            archived=bool(body.get("archived", True)),
+                        )
+                        daemon.broadcaster.publish("state_changed", {"action": "archive_session"})
+                        self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                        return
+
+                    if path == "/api/session/delete":
+                        res = daemon.engine.delete_session(
+                            shared_id=body.get("shared_id"),
+                            app_kind=body.get("app_kind"),
+                            native_id=body.get("native_id"),
+                        )
+                        daemon.broadcaster.publish("state_changed", {"action": "delete_session"})
+                        self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                        return
+
+                    if path == "/api/cleanup":
+                        res = daemon.engine.cleanup_sessions(
+                            codex_archive_days=float(body.get("codex_archive_days", 30.0)),
+                            agy_archive_days=float(body.get("agy_archive_days", 14.0)),
+                            remove_duplicates=bool(body.get("remove_duplicates", True)),
+                            dry_run=bool(body.get("dry_run", True)),
+                        )
+                        if not body.get("dry_run", True):
+                            daemon.broadcaster.publish("state_changed", {"action": "cleanup_sessions"})
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
                     if path == "/api/lock/acquire":
                         res = daemon.engine.locks.acquire(
                             shared_id=str(body["shared_id"]),

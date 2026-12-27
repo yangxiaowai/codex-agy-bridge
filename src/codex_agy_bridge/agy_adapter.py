@@ -70,6 +70,12 @@ class AgyAdapter:
 
     def __init__(self, config: BridgeConfig) -> None:
         self.config = config
+        self._live_cache: Optional[Dict[str, Dict[str, Any]]] = None
+        self._live_cache_ts: float = 0.0
+
+    def _invalidate_live_cache(self) -> None:
+        self._live_cache = None
+        self._live_cache_ts = 0.0
 
     @property
     def ls_address(self) -> str:
@@ -116,19 +122,94 @@ class AgyAdapter:
     def get_live_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         return self._call_conversation_service("GetConversation", {"conversationId": conversation_id})
 
+    def _is_host_agy_home(self) -> bool:
+        """True only when config.agy_home matches the running Antigravity host's own home directory."""
+        default_home = Path(os.environ.get("ANTIGRAVITY_HOME", "~/.gemini/antigravity")).expanduser()
+        try:
+            return self.config.agy_home.expanduser().resolve() == default_home.resolve()
+        except OSError:
+            return str(self.config.agy_home) == str(default_home)
+
+    def list_live_conversations(
+        self,
+        include_archived: bool = False,
+        limit: int = 300,
+        use_cache: bool = True,
+    ) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Fetch live interactive conversations from Antigravity ConversationService (returns None if unavailable)."""
+        if not self.has_ls_credentials or not self._is_host_agy_home():
+            return None
+        if not include_archived and use_cache and self._live_cache is not None and (time.monotonic() - self._live_cache_ts) < 5.0:
+            return self._live_cache
+        out: Dict[str, Dict[str, Any]] = {}
+        page_token = ""
+        pages = 0
+        while len(out) < limit and pages < 10:
+            body: Dict[str, Any] = {
+                "pageSize": min(100, max(1, limit - len(out))),
+                "includeArchived": bool(include_archived),
+            }
+            if page_token:
+                body["pageToken"] = page_token
+            res = self._call_conversation_service("ListConversations", body, timeout_sec=5.0)
+            if not isinstance(res, dict):
+                return None if pages == 0 else out
+            for c in res.get("conversations") or []:
+                cid = str(c.get("id") or "").strip()
+                if cid:
+                    out[cid] = c
+            page_token = str(res.get("nextPageToken") or "").strip()
+            pages += 1
+            if not page_token:
+                break
+        if not include_archived:
+            self._live_cache = out
+            self._live_cache_ts = time.monotonic()
+        return out
+
+    def archive_conversation(self, conversation_id: str, archived: bool = True) -> Dict[str, Any]:
+        """Archive or unarchive an Antigravity conversation via ConversationService (reversible)."""
+        if not self.has_ls_credentials:
+            return {"ok": False, "error": "Antigravity ConversationService credentials unavailable"}
+        res = self._call_conversation_service(
+            "UpdateConversation",
+            {"conversationId": conversation_id, "annotations": {"archived": bool(archived)}},
+            timeout_sec=8.0,
+        )
+        if res is None:
+            return {"ok": False, "error": f"Failed to archive Antigravity conversation #{conversation_id[:8]}"}
+        self._invalidate_live_cache()
+        return {"ok": True, "conversation_id": conversation_id, "archived": bool(archived)}
+
+    def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        """Permanently delete an Antigravity conversation via ConversationService."""
+        if not self.has_ls_credentials:
+            return {"ok": False, "error": "Antigravity ConversationService credentials unavailable"}
+        res = self._call_conversation_service(
+            "DeleteConversation",
+            {"conversationId": conversation_id},
+            timeout_sec=8.0,
+        )
+        if res is None:
+            return {"ok": False, "error": f"Failed to delete Antigravity conversation #{conversation_id[:8]}"}
+        self._invalidate_live_cache()
+        return {"ok": True, "conversation_id": conversation_id, "deleted": True}
+
     def list_projects(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Discover Antigravity projects and their workspace roots from conversation_summaries.db (RO)."""
+        live_map = self.list_live_conversations(include_archived=False)
         conn = _open_ro_sqlite(self.config.agy_summaries_db)
         if conn is None:
             return []
         try:
             rows = conn.execute(
                 """
-                SELECT project_id, workspace_uris, last_modified_time
+                SELECT conversation_id, project_id, workspace_uris, last_modified_time
                   FROM conversation_summaries
                  WHERE killed = 0
                    AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)
                    AND nesting_depth = 0
+                   AND (TRIM(COALESCE(title, '')) != '' OR TRIM(COALESCE(preview, '')) != '')
                  ORDER BY last_modified_time DESC
                  LIMIT 600
                 """
@@ -136,9 +217,20 @@ class AgyAdapter:
             by_pid: Dict[str, Dict[str, Any]] = {}
             by_ws: Dict[str, Dict[str, Any]] = {}
             for r in rows:
+                cid = str(r["conversation_id"] or "")
+                if live_map is not None and cid not in live_map:
+                    continue
                 pid = str(r["project_id"] or "").strip()
                 ws_list = self._parse_workspace_uris(r["workspace_uris"])
                 ts_ms = _iso_to_ms(r["last_modified_time"])
+                if live_map is not None and cid in live_map:
+                    live_c = live_map[cid]
+                    live_ts = _iso_to_ms(str((live_c.get("state") or {}).get("updateTime") or ""))
+                    if live_ts > 0:
+                        ts_ms = max(ts_ms, live_ts)
+                    live_pid = str((live_c.get("metadata") or {}).get("projectId") or "").strip()
+                    if live_pid and not pid:
+                        pid = live_pid
                 if pid and pid != "outside-of-project":
                     entry = by_pid.setdefault(
                         pid,
@@ -238,6 +330,7 @@ class AgyAdapter:
                 body["prompt"] = [{"text": strip_nul_and_surrogates(prompt_text)}]
             res = self._call_conversation_service("CreateConversation", body, timeout_sec=10.0)
             if res and isinstance(res.get("conversation"), dict):
+                self._invalidate_live_cache()
                 conv = res["conversation"]
                 return {"ok": True, "conversation_id": conv.get("id", ""), "conversation": conv, "project_id": pid}
 
@@ -392,8 +485,14 @@ class AgyAdapter:
         workspace_path: Optional[str] = None,
         query: str = "",
         include_subagents: bool = False,
+        include_archived: bool = False,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
+        live_map = (
+            self.list_live_conversations(include_archived=include_archived)
+            if (not include_subagents and self.has_ls_credentials)
+            else None
+        )
         conn = _open_ro_sqlite(self.config.agy_summaries_db)
         if conn is None:
             return []
@@ -403,13 +502,14 @@ class AgyAdapter:
             if not include_subagents:
                 clauses.append("(parent_conversation_id = '' OR parent_conversation_id IS NULL)")
                 clauses.append("nesting_depth = 0")
+                clauses.append("(TRIM(COALESCE(title, '')) != '' OR TRIM(COALESCE(preview, '')) != '')")
             if query:
                 like = f"%{query}%"
                 clauses.append("(title LIKE ? OR preview LIKE ? OR conversation_id LIKE ?)")
                 params.extend([like, like, like])
             where = "WHERE " + " AND ".join(clauses)
-            # Fetch a slightly wider slice if workspace filtering is requested in Python
-            sql_limit = int(limit * 4) if workspace_path else int(limit)
+            # Fetch a wider slice when workspace filtering or live-set filtering is active
+            sql_limit = max(int(limit * 6), 300) if (workspace_path or live_map is not None) else int(limit)
             params.append(sql_limit)
             rows = conn.execute(
                 f"""
@@ -425,34 +525,96 @@ class AgyAdapter:
 
             norm_filter = normalize_workspace_path(workspace_path) if workspace_path else ""
             out: List[Dict[str, Any]] = []
+            seen_ids: set[str] = set()
             for r in rows:
                 cid = str(r["conversation_id"])
+                if live_map is not None and cid not in live_map:
+                    continue
                 ws_list = self._parse_workspace_uris(r["workspace_uris"])
                 primary_ws = ws_list[0] if ws_list else ""
                 if norm_filter and norm_filter not in ws_list:
                     continue
                 status = str(r["status"] or "")
                 updated_ms = _iso_to_ms(r["last_modified_time"])
+                title = (r["title"] or r["preview"] or cid[:8]).strip()[:160]
+                pid = str(r["project_id"] or "")
+                pinned = False
+                starred = False
+                archived = False
+                if live_map is not None and cid in live_map:
+                    lc = live_map[cid]
+                    ann = lc.get("annotations") or {}
+                    st = lc.get("state") or {}
+                    meta = lc.get("metadata") or {}
+                    live_title = str(ann.get("title") or st.get("summary") or "").strip()
+                    if live_title:
+                        title = live_title[:160]
+                    live_ts = _iso_to_ms(str(st.get("updateTime") or ""))
+                    if live_ts > 0:
+                        updated_ms = live_ts
+                    if meta.get("projectId"):
+                        pid = str(meta["projectId"])
+                    pinned = bool(ann.get("pinned"))
+                    starred = bool(ann.get("starred"))
+                    archived = bool(ann.get("archived"))
+                    if st.get("runState") == "RUN_STATE_RUNNING":
+                        status = "RUNNING"
+                seen_ids.add(cid)
                 out.append(
                     {
                         "app_kind": APP_ANTIGRAVITY,
                         "native_id": cid,
-                        "title": (r["title"] or r["preview"] or cid[:8]).strip()[:160],
+                        "title": title,
                         "preview": (r["preview"] or "")[:240],
                         "workspace_path": primary_ws,
                         "workspaces": ws_list,
                         "originator": r["source"] or "Antigravity App",
-                        "project_id": r["project_id"] or "",
+                        "project_id": pid,
                         "step_count": int(r["step_count"] or 0),
                         "model": "",
                         "updated_at_ms": updated_ms,
                         "created_at_ms": _iso_to_ms(r["last_user_input_time"]) or updated_ms,
                         "native_active": "RUNNING" in status,
+                        "pinned": pinned,
+                        "starred": starred,
+                        "archived": archived,
                     }
                 )
-                if len(out) >= limit:
-                    break
-            return out
+            # Also include very fresh live conversations not yet flushed to conversation_summaries.db
+            if live_map is not None and not norm_filter:
+                q_low = query.strip().lower()
+                for cid, lc in live_map.items():
+                    if cid in seen_ids:
+                        continue
+                    ann = lc.get("annotations") or {}
+                    st = lc.get("state") or {}
+                    meta = lc.get("metadata") or {}
+                    title = str(ann.get("title") or st.get("summary") or cid[:8]).strip()[:160]
+                    if q_low and q_low not in title.lower() and q_low not in cid.lower():
+                        continue
+                    upd_ms = _iso_to_ms(str(st.get("updateTime") or "")) or _iso_to_ms(str(meta.get("createTime") or ""))
+                    out.append(
+                        {
+                            "app_kind": APP_ANTIGRAVITY,
+                            "native_id": cid,
+                            "title": title,
+                            "preview": "",
+                            "workspace_path": "",
+                            "workspaces": [],
+                            "originator": "Antigravity App",
+                            "project_id": str(meta.get("projectId") or ""),
+                            "step_count": 0,
+                            "model": "",
+                            "updated_at_ms": upd_ms,
+                            "created_at_ms": _iso_to_ms(str(meta.get("createTime") or "")) or upd_ms,
+                            "native_active": st.get("runState") == "RUN_STATE_RUNNING",
+                            "pinned": bool(ann.get("pinned")),
+                            "starred": bool(ann.get("starred")),
+                            "archived": bool(ann.get("archived")),
+                        }
+                    )
+            out.sort(key=lambda item: int(item.get("updated_at_ms") or 0), reverse=True)
+            return out[:limit]
         except sqlite3.Error:
             return []
         finally:
