@@ -29,13 +29,25 @@ or left sidebar.
   `app_kind` + `native_id` (for standalone sessions) to inspect chronological
   messages with software/thread origin badges.
 
-### 3. Pair & Synchronize Two Conversations
+### 3. Pair & Synchronize Two Conversations (Direct Native In-Chat Sync)
 - Call `bridge_bind_sessions` passing `codex_thread_id` and/or
   `agy_conversation_id`. Existing turns are harvested into the shared ledger
-  immediately.
-- Once bound, **Antigravity (`PreInvocation` / `Stop`)** and **Codex
-  (`UserPromptSubmit` / `Stop`)** hooks automatically enforce exclusive write
-  locks and inject incremental peer deltas before each turn.
+  and immediately mirrored into local idle Codex threads as native chat bubbles.
+- Once bound:
+  - **Into Codex**: Completed Antigravity (or remote-device Codex) turns
+    automatically mirror into idle paired Codex threads (`rollout-*.jsonl` +
+    `thread/resume` projector) as real native user/assistant bubbles with origin
+    badges (`🟣 [Antigravity · @Device · #id]`) AND full model memory at zero
+    token cost. If Codex is actively writer-locked, `UserPromptSubmit` injects
+    the delta automatically on the next prompt.
+  - **Into Antigravity**: `SessionStart` and `PreInvocation` render full,
+    origin-badged `🟢 Codex` conversation cards inline in Antigravity's native
+    chat canvas (`metadata.user_markdown`) while persisting full
+    `<peer_session_sync>` memory for the model. Optional Sidecar live push
+    (`codex-agy-bridge mirror --agy-live-push on`) pushes idle updates
+    immediately at zero token cost via `PreInvocation` short-circuit.
+- Call `bridge_mirror_now` anytime to force an immediate native in-chat mirror
+  pass across local bindings.
 
 ### 4. Seamless Handoff & Concurrent Lock Control
 - Call `bridge_handoff` with `target_app` (`"codex"` or `"antigravity"`) and

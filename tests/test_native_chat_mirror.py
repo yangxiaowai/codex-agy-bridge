@@ -1,0 +1,482 @@
+"""Tests for v0.2.0 direct native in-chat mirroring (Codex rollout projection, Antigravity cards/live push, and multi-device mirror)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from codex_agy_bridge import APP_ANTIGRAVITY, APP_CODEX
+from codex_agy_bridge.config import BridgeConfig, RemoteSyncConfig
+from codex_agy_bridge.daemon import BridgeDaemon
+from codex_agy_bridge.hooks_agy import process_agy_hook
+from codex_agy_bridge.hooks_codex import process_codex_hook
+from codex_agy_bridge.security import (
+    BRIDGE_MIRROR_TURN_PREFIX,
+    build_agy_mirror_push_trigger,
+    build_agy_user_markdown,
+    format_codex_mirror_turn,
+    group_events_into_mirror_turns,
+    is_bridge_mirror_push,
+)
+from codex_agy_bridge.sync_engine import SyncEngine
+
+
+def _write_agy_transcript(agy_home: Path, conv_id: str, lines: list[dict]) -> Path:
+    tpath = agy_home / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    with open(tpath, "w", encoding="utf-8") as fh:
+        for obj in lines:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    return tpath
+
+
+def _seed_codex_rollout(codex_home: Path, thread_id: str, cwd: str, turns: list[tuple[str, str]] | None = None) -> Path:
+    sessions_dir = codex_home / "sessions" / "2026" / "12" / "27"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    rpath = sessions_dir / f"rollout-2026-12-27T12-00-00-{thread_id}.jsonl"
+    recs = [
+        {
+            "timestamp": "2026-12-27T04:00:00.000Z",
+            "ordinal": 0,
+            "type": "session_meta",
+            "payload": {"id": thread_id, "cwd": cwd},
+        }
+    ]
+    ordinal = 0
+    for idx, (u_text, a_text) in enumerate(turns or [], start=1):
+        ordinal += 1
+        recs.append(
+            {
+                "timestamp": f"2026-12-27T04:0{idx}:00.000Z",
+                "ordinal": ordinal,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "id": f"msg-native-u-{idx}",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": u_text}],
+                },
+            }
+        )
+        ordinal += 1
+        recs.append(
+            {
+                "timestamp": f"2026-12-27T04:0{idx}:05.000Z",
+                "ordinal": ordinal,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "id": f"msg-native-a-{idx}",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": a_text}],
+                },
+            }
+        )
+    with open(rpath, "w", encoding="utf-8") as fh:
+        for r in recs:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    # Also register thread in state_5.sqlite so get_thread_meta finds rollout_path
+    state_db = codex_home / "state_5.sqlite"
+    conn = sqlite3.connect(str(state_db))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS threads (
+            id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+            created_at_ms INTEGER, updated_at_ms INTEGER, source TEXT, thread_source TEXT,
+            originator TEXT, model_provider TEXT, model TEXT, cwd TEXT, title TEXT, name TEXT,
+            preview TEXT, first_user_message TEXT, archived INTEGER, history_mode TEXT, tokens_used INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO threads VALUES (
+            ?, ?, 1798300000, 1798300010, 1798300000000, 1798300010000,
+            'vscode', 'cli', 'Codex Desktop', 'openai', 'gpt-6.2-sol', ?, 'Mirror Thread',
+            'Mirror Thread', 'Hello', 'Hello', 0, 'paginated', 100
+        )
+        """,
+        (thread_id, str(rpath), cwd),
+    )
+    conn.commit()
+    conn.close()
+    return rpath
+
+
+class TestNativeChatMirror(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bridge_mirror_test_"))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.cfg = BridgeConfig(
+            bridge_home=self.tmp / "bridge",
+            codex_home=self.tmp / "codex",
+            agy_home=self.tmp / "agy",
+            agy_config_home=self.tmp / "agy_cfg",
+            codex_bin=None,  # Pure unit tests don't require external codex binary
+            agentapi_bin=None,
+            device_id_override="dev-mbp-mirror",
+            device_name_override="MacBook Pro",
+        )
+        self.engine = SyncEngine(self.cfg)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_codex_rollout_mirror_anti_echo_idempotency_and_no_double_inject(self) -> None:
+        cid = "agy-conv-mirror-01"
+        tid = "codex-tid-mirror-01"
+        rpath = _seed_codex_rollout(self.cfg.codex_home, tid, str(self.repo))
+        tpath = _write_agy_transcript(
+            self.cfg.agy_home,
+            cid,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Remember codeword ORION-99 and fix parser.py", "created_at": "2026-12-27T05:00:00Z"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon",
+                    "tool_calls": [{"name": "edit_file", "args": {"Path": "src/parser.py"}}],
+                    "content": "Done! Noted ORION-99 and fixed edge case in src/parser.py.",
+                    "created_at": "2026-12-27T05:00:05Z",
+                },
+            ],
+        )
+
+        # Binding immediately harvests AGY and mirrors natively into idle Codex rollout!
+        bound = self.engine.bind_sessions(codex_thread_id=tid, agy_conversation_id=cid, workspace_path=str(self.repo))
+        sid = bound["shared_id"]
+        mirror_entries = bound["mirror"]["mirrored"]
+        self.assertEqual(len(mirror_entries), 1)
+        self.assertTrue(mirror_entries[0]["ok"])
+        self.assertEqual(mirror_entries[0]["mirrored_turns"], 1)
+
+        # Inspect rollout file: must contain structured task_started, UserMessage, AgentMessage, response_item, task_complete
+        raw_lines = [json.loads(ln) for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        ordinals = [r["ordinal"] for r in raw_lines]
+        self.assertEqual(ordinals, list(range(len(raw_lines))))
+
+        user_items = [r for r in raw_lines if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed" and r["payload"]["item"]["type"] == "UserMessage"]
+        asst_items = [r for r in raw_lines if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed" and r["payload"]["item"]["type"] == "AgentMessage"]
+        self.assertEqual(len(user_items), 1)
+        self.assertEqual(len(asst_items), 1)
+        u_txt = user_items[0]["payload"]["item"]["content"][0]["text"]
+        a_txt = asst_items[0]["payload"]["item"]["content"][0]["text"]
+        self.assertIn("🟣 [Antigravity · @MacBook Pro", u_txt)
+        self.assertIn("ORION-99", u_txt)
+        self.assertNotIn("<!--", u_txt)  # Clean visible bubbles without HTML comments!
+        self.assertIn("**🟣 Antigravity**", a_txt)
+        self.assertIn("src/parser.py", a_txt)
+        self.assertNotIn("<!--", a_txt)
+
+        # Anti-echo: reading Codex thread events back must return ZERO echoed AGY events
+        self.assertEqual(self.engine.codex.read_thread_events(tid), [])
+
+        # Idempotency: re-running mirror does NOT duplicate rollout records
+        count_before = len(raw_lines)
+        self.engine.mirror_to_local_peers(sid)
+        count_after = len([ln for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        self.assertEqual(count_before, count_after)
+
+        # No double context injection: Codex UserPromptSubmit sees synced_seq already caught up!
+        enter_out = process_codex_hook({"thread_id": tid}, event_override="UserPromptSubmit", config=self.cfg, engine=self.engine)
+        self.assertEqual(enter_out, {})
+        process_codex_hook({"thread_id": tid}, event_override="Stop", config=self.cfg, engine=self.engine)
+
+        # Now add Turn 2 in Antigravity and fire AGY Stop hook -> auto-mirrors Turn 2 into Codex!
+        _write_agy_transcript(
+            self.cfg.agy_home,
+            cid,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Remember codeword ORION-99 and fix parser.py", "created_at": "2026-12-27T05:00:00Z"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Done! Noted ORION-99 and fixed edge case in src/parser.py.", "created_at": "2026-12-27T05:00:05Z"},
+                {"step_index": 2, "type": "USER_INPUT", "content": "Now write tests for parser.py", "created_at": "2026-12-27T05:02:00Z"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Added test_parser.py with 5 cases.", "created_at": "2026-12-27T05:02:10Z"},
+            ],
+        )
+        process_agy_hook({"hookEventName": "Stop", "conversationId": cid, "transcriptPath": str(tpath)}, config=self.cfg, engine=self.engine)
+        raw_lines2 = [json.loads(ln) for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        user_items2 = [r for r in raw_lines2 if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed" and r["payload"]["item"]["type"] == "UserMessage"]
+        self.assertEqual(len(user_items2), 2)
+        self.assertIn("Now write tests for parser.py", user_items2[1]["payload"]["item"]["content"][0]["text"])
+
+    def test_codex_writer_lock_defers_rollout_and_falls_back_to_prompt_hook(self) -> None:
+        cid = "agy-conv-locked-01"
+        tid = "codex-tid-locked-01"
+        rpath = _seed_codex_rollout(self.cfg.codex_home, tid, str(self.repo))
+        _write_agy_transcript(
+            self.cfg.agy_home,
+            cid,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Important lock-fallback fact: DELTA-42", "created_at": "2026-12-27T05:05:00Z"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Acknowledged DELTA-42.", "created_at": "2026-12-27T05:05:04Z"},
+            ],
+        )
+        # Simulate Codex Desktop holding active writer flock during bind
+        with mock.patch.object(self.engine.codex, "is_thread_writer_locked", return_value=True):
+            bound = self.engine.bind_sessions(codex_thread_id=tid, agy_conversation_id=cid, workspace_path=str(self.repo))
+        self.assertTrue(bound["mirror"]["mirrored"][0]["locked"])
+        # Rollout file remains untouched (only session_meta)
+        self.assertEqual(len(rpath.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Next Codex UserPromptSubmit STILL receives full model memory via additionalContext!
+        hook_out = process_codex_hook({"thread_id": tid}, event_override="UserPromptSubmit", config=self.cfg, engine=self.engine)
+        ctx = hook_out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("DELTA-42", ctx)
+        self.assertIn("<peer_session_sync", ctx)
+
+    def test_antigravity_rich_native_cards_session_start_and_zero_token_live_push(self) -> None:
+        cid = "agy-conv-cards-01"
+        tid = "codex-tid-cards-01"
+        long_codex_reply = "A" * 500 + " — detailed multi-paragraph Codex solution with full code context!"
+        _seed_codex_rollout(
+            self.cfg.codex_home,
+            tid,
+            str(self.repo),
+            turns=[("Refactor auth middleware to use Ed25519", long_codex_reply)],
+        )
+        bound = self.engine.bind_sessions(codex_thread_id=tid, agy_conversation_id=cid, workspace_path=str(self.repo))
+        sid = bound["shared_id"]
+
+        # 1. Antigravity SessionStart immediately surfaces the FULL rich card (no 220-char truncation!) + model memory
+        ss_out = process_agy_hook({"hookEventName": "SessionStart", "conversationId": cid}, config=self.cfg, engine=self.engine)
+        sys_msg = ss_out["injectSteps"][0]["systemMessage"]
+        self.assertIn("<peer_session_sync", sys_msg["systemMessage"])
+        self.assertIn("Ed25519", sys_msg["systemMessage"])
+        umd = sys_msg["metadata"]["user_markdown"]
+        self.assertIn("🟢", umd)
+        self.assertIn("Codex", umd)
+        self.assertIn("detailed multi-paragraph Codex solution", umd)  # Full content preserved (> 220 chars)!
+
+        # 2. Simulate new Codex turn + zero-token live push via Sidecar
+        self.engine.store.append_events(
+            sid,
+            [
+                {
+                    "dedup_key": "codex:live:u2",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "origin_device_name": "Mac mini",
+                    "model": "gpt-6.2-sol",
+                    "role": "user",
+                    "content_md": "Verify Ed25519 benchmark latency",
+                    "created_at_ms": 1798358000000,
+                },
+                {
+                    "dedup_key": "codex:live:a2",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "origin_device_name": "Mac mini",
+                    "model": "gpt-6.2-sol",
+                    "role": "assistant",
+                    "content_md": "Benchmark completed: 0.08ms/verify on Apple Silicon.",
+                    "created_at_ms": 1798358005000,
+                },
+            ],
+            advance_origin_binding=True,
+        )
+
+        # Test Sidecar mirror push trigger generation & Antigravity PreInvocation zero-token short-circuit
+        self.cfg.agy_live_push_override = True
+        self.cfg.agentapi_bin = "/fake/agentapi"
+        sent_triggers: list[tuple[str, str]] = []
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.agy, "is_conversation_running", return_value=False),
+            mock.patch.object(
+                self.engine.agy,
+                "send_message_as_user",
+                side_effect=lambda conv, txt: (sent_triggers.append((conv, txt)), {"ok": True})[1],
+            ),
+        ):
+            mres = self.engine.mirror_to_local_peers(sid)
+        self.assertEqual(len(sent_triggers), 1)
+        self.assertEqual(sent_triggers[0][0], cid)
+        self.assertTrue(is_bridge_mirror_push(sent_triggers[0][1]))
+
+        # Antigravity PreInvocation catches the mirror trigger -> injects full card + model memory & terminates cleanly!
+        pre_out = process_agy_hook(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": cid,
+                "invocationNum": 0,
+                "lastUserInput": sent_triggers[0][1],
+            },
+            config=self.cfg,
+            engine=self.engine,
+        )
+        self.assertEqual(pre_out["terminationBehavior"], "terminate")
+        self.assertEqual(len(pre_out["injectSteps"]), 1)
+        self.assertIn("systemMessage", pre_out["injectSteps"][0])
+        self.assertNotIn("errorMessage", pre_out["injectSteps"][0])  # Clean silent zero-token push!
+        self.assertIn("0.08ms/verify", pre_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+        self.assertIn("0.08ms/verify", pre_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Antigravity Stop hook with TERMINAL_CUSTOM_HOOK does NOT harvest or echo back
+        stop_out = process_agy_hook(
+            {
+                "hookEventName": "Stop",
+                "conversationId": cid,
+                "terminationReason": "TERMINAL_CUSTOM_HOOK",
+            },
+            config=self.cfg,
+            engine=self.engine,
+        )
+        self.assertEqual(stop_out, {})
+        # synced_seq advanced, so next user prompt does not duplicate the pushed turn
+        self.assertEqual(self.engine.store.count_unsynced_peer_events(sid, APP_ANTIGRAVITY, cid), 0)
+
+    def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
+        # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
+        mini_root = self.tmp / "mini"
+        mbp_root = self.tmp / "mbp"
+        mini_cfg = BridgeConfig(
+            bridge_home=mini_root / "bridge",
+            codex_home=mini_root / "codex",
+            agy_home=mini_root / "agy",
+            codex_bin=None,
+            device_id_override="dev-mac-mini",
+            device_name_override="Mac mini",
+        )
+        mini_cfg.save_remote_config(RemoteSyncConfig(mode="hub", hub_host="127.0.0.1", hub_port=0, sync_token="tok-mirror-hub"))
+        mini_engine = SyncEngine(mini_cfg)
+
+        mini_codex_tid = "codex-mini-thread-01"
+        mini_rpath = _seed_codex_rollout(mini_cfg.codex_home, mini_codex_tid, str(self.repo))
+        sess = mini_engine.bind_sessions(codex_thread_id=mini_codex_tid, title="Cross-Mac Feature", workspace_path=str(self.repo))
+        sid = sess["shared_id"]
+
+        daemon = BridgeDaemon(config=mini_cfg, engine=mini_engine, host="127.0.0.1", port=0, enable_bg_sync=False)
+        hub_port = daemon.start_background()
+        try:
+            mbp_cfg = BridgeConfig(
+                bridge_home=mbp_root / "bridge",
+                codex_home=mbp_root / "codex",
+                agy_home=mbp_root / "agy",
+                codex_bin=None,
+                device_id_override="dev-mbp",
+                device_name_override="MacBook Pro",
+            )
+            mbp_cfg.save_remote_config(
+                RemoteSyncConfig(mode="spoke", hub_url=f"http://127.0.0.1:{hub_port}", sync_token="tok-mirror-hub")
+            )
+            mbp_engine = SyncEngine(mbp_cfg)
+            self.assertTrue(mbp_engine.remote.sync_once()["ok"])
+
+            # MBP binds its Antigravity conversation to the SAME shared_id and completes a turn!
+            mbp_agy_cid = "agy-mbp-conv-01"
+            tpath = _write_agy_transcript(
+                mbp_cfg.agy_home,
+                mbp_agy_cid,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "From MBP Antigravity: switch cache to LRU", "created_at": "2026-12-27T06:00:00Z"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Switched cache to bounded LRU on MBP.", "created_at": "2026-12-27T06:00:08Z"},
+                ],
+            )
+            mbp_engine.bind_sessions(agy_conversation_id=mbp_agy_cid, shared_id=sid, workspace_path=str(self.repo))
+            # Push completed turn to Mac mini Hub
+            mbp_engine.complete_turn_exit(APP_ANTIGRAVITY, mbp_agy_cid, explicit_transcript_path=str(tpath))
+
+            # Give Mac mini's async mirror thread a brief moment to write into Mac mini's Codex rollout
+            deadline = time.time() + 3.0
+            mirrored = False
+            while time.time() < deadline:
+                txt = mini_rpath.read_text(encoding="utf-8")
+                if "From MBP Antigravity: switch cache to LRU" in txt:
+                    mirrored = True
+                    break
+                time.sleep(0.05)
+
+            self.assertTrue(mirrored, "Mac mini Codex rollout did not receive auto-mirrored MBP Antigravity turn!")
+            mini_lines = [json.loads(ln) for ln in mini_rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            user_bubbles = [
+                r["payload"]["item"]["content"][0]["text"]
+                for r in mini_lines
+                if r["type"] == "event_msg"
+                and r["payload"].get("type") == "item_completed"
+                and r["payload"]["item"]["type"] == "UserMessage"
+            ]
+            self.assertEqual(len(user_bubbles), 1)
+            self.assertIn("🟣 [Antigravity · @MacBook Pro", user_bubbles[0])
+            self.assertIn("switch cache to LRU", user_bubbles[0])
+        finally:
+            daemon.stop()
+
+
+class TestRealCodexNativeProjectionE2E(unittest.TestCase):
+    """Runs against real local `codex app-server` in an isolated temp CODEX_HOME when available."""
+
+    def test_real_codex_handoff_projects_native_ui_bubbles(self) -> None:
+        codex_bin = BridgeConfig().codex_bin
+        if not codex_bin:
+            self.skipTest("codex CLI not installed in this environment")
+
+        tmp = Path(tempfile.mkdtemp(prefix="bridge_real_codex_mirror_"))
+        try:
+            repo = tmp / "repo"
+            repo.mkdir()
+            cfg = BridgeConfig(
+                bridge_home=tmp / "bridge",
+                codex_home=tmp / "codex_home",
+                agy_home=tmp / "agy_home",
+                codex_bin=codex_bin,
+                device_id_override="dev-e2e-mbp",
+                device_name_override="MacBook Pro",
+            )
+            eng = SyncEngine(cfg)
+            cid = "agy-real-e2e-01"
+            _write_agy_transcript(
+                cfg.agy_home,
+                cid,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "Codeword ZENITH-2026: design the WebSocket heartbeat", "created_at": "2026-12-27T07:00:00Z"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Designed 15s ping/pong heartbeat for ZENITH-2026.", "created_at": "2026-12-27T07:00:06Z"},
+                ],
+            )
+            ho = eng.handoff(
+                target_app=APP_CODEX,
+                source_app=APP_ANTIGRAVITY,
+                source_native_id=cid,
+                workspace_path=str(repo),
+            )
+            self.assertTrue(ho.get("ok"), f"handoff failed: {ho}")
+            tid = ho["target_native_id"]
+            self.assertEqual(ho["mirror"]["mirrored_turns"], 1)
+            self.assertTrue(ho["mirror"]["projected"])
+
+            # Verify Codex's OWN thread_history_1.sqlite now contains real projected native chat bubbles!
+            hist_db = cfg.codex_history_db
+            self.assertTrue(hist_db.is_file(), "thread_history_1.sqlite not created by Codex projector")
+            conn = sqlite3.connect(f"file:{hist_db}?mode=ro", uri=True)
+            turns = conn.execute("SELECT turn_id, status FROM thread_turns WHERE thread_id = ?", (tid,)).fetchall()
+            items = conn.execute("SELECT item_type, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC", (tid,)).fetchall()
+            conn.close()
+
+            self.assertEqual(len(turns), 1)
+            self.assertTrue(turns[0][0].startswith(BRIDGE_MIRROR_TURN_PREFIX))
+            self.assertEqual([i[0] for i in items], ["userMessage", "agentMessage"])
+            self.assertIn("🟣 [Antigravity · @MacBook Pro", items[0][1])
+            self.assertIn("ZENITH-2026", items[0][1])
+            self.assertIn("**🟣 Antigravity**", items[1][1])
+            self.assertIn("15s ping/pong heartbeat", items[1][1])
+
+            # Verify anti-echo: reading Codex thread back yields ZERO echoed events!
+            self.assertEqual(eng.codex.read_thread_events(tid), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

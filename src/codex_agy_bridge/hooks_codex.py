@@ -68,7 +68,7 @@ def process_codex_hook(
         sid = binding["shared_id"]
         sess = eng.store.get_shared_session(sid)
         peers = [
-            f"{b['app_kind']} #{short_id(b['native_id'])}"
+            f"{b['app_kind']}{'@' + b['device_name'] if b.get('device_name') else ''} #{short_id(b['native_id'])}"
             for b in (sess or {}).get("bindings", [])
             if not (b["app_kind"] == APP_CODEX and b["native_id"] == thread_id)
         ]
@@ -78,7 +78,8 @@ def process_codex_hook(
                 "hookEventName": "SessionStart",
                 "additionalContext": (
                     f"[codex-agy-bridge] This Codex thread is bound to shared session {sid} "
-                    f"(paired peer: {peer_str}). Cross-app context deltas sync automatically on each prompt."
+                    f"(paired peer: {peer_str}). Peer messages mirror natively into this thread "
+                    f"when idle and sync deltas automatically before each prompt."
                 ),
             }
         }

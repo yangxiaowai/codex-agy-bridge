@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <b>Share live sessions, enforce SSH-style exclusive write locks, inspect origin-badged merged histories, and switch seamlessly between OpenAI Codex and Google Antigravity — on one Mac or across MacBook Pro ⇄ Mac mini.</b>
+  <b>Mirror live conversations directly into both OpenAI Codex and Google Antigravity native chat threads with clear origin badges, shared model memory, SSH-style exclusive write locks, and MacBook Pro ⇄ Mac mini multi-device sync.</b>
 </p>
 
 ---
@@ -30,11 +30,11 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 
 | Pain Point | Without Bridge | With `codex-agy-bridge` |
 | :--- | :--- | :--- |
-| **Fragmented History** | Codex and Antigravity keep separate, incompatible local stores | **Unified Timeline**: browse all shared & standalone sessions with `[App · @Device · #id · Model · git]` badges |
-| **Re-explaining Context** | Manually copy-pasting diffs & summaries when switching models or quotas | **Automatic Delta Sync**: lifecycle hooks pull only unseen peer turns before your next prompt |
+| **Fragmented History** | Codex and Antigravity keep separate, incompatible local stores | **Direct Native In-Chat Mirroring**: peer turns appear directly inside both apps' native conversations with `[App · @Device · #id · Model · git]` badges (plus a unified Console) |
+| **Re-explaining Context** | Manually copy-pasting diffs & summaries when switching models or quotas | **Shared Model Memory (Zero Tokens)**: Antigravity turns project natively into Codex rollout history & Antigravity receives full `<peer_session_sync>` memory automatically |
 | **Concurrent Overwrites** | Two apps or two Macs editing the same repo/session collide silently | **SSH-Style Exclusive Write Lease**: hard-blocks concurrent turns on both ends (with queueing, TTL recovery & force-steal) |
-| **Multi-Machine Drift** | Different checkout paths on MacBook Pro vs Mac mini don't match | **Hub-Spoke + Folder Sync**: matches repos via normalized Git `repo_fingerprint` and syncs live over Tailscale/LAN/SSH or iCloud/Syncthing |
-| **Fragile Hacks** | Directly mutating private SQLite/Protobuf files breaks on updates | **Strictly Read-Only Native Stores**: uses documented `codex app-server`, `ConversationService`, `agentapi`, and hooks only |
+| **Multi-Machine Drift** | Different checkout paths on MacBook Pro vs Mac mini don't match | **Hub-Spoke + Folder Sync**: matches repos via normalized Git `repo_fingerprint`, syncs over Tailscale/LAN/SSH or iCloud/Syncthing, and auto-mirrors into the remote Mac's native Codex chats |
+| **Fragile Hacks** | Directly mutating private SQLite/Protobuf files breaks on updates | **Strictly Safe Native Integration**: Antigravity `.db` & Codex SQLite are strictly read-only; uses Codex's own `thread/resume` rollout projector, `ConversationService`, `agentapi`, and official lifecycle hooks |
 
 <p align="center">
   <picture>
@@ -48,18 +48,21 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 
 ## Key Features
 
+- **Direct Native In-Chat Mirroring (`v0.2.0`)**:
+  - **Into Codex (Automatic, Zero Tokens)**: When Antigravity (or a remote Mac's Codex) finishes a turn and the paired local Codex thread is idle, the bridge appends Codex's standard rollout turn records (`task_started`, `response_item`, `item_completed`, `task_complete`) with deterministic `bridge-sync-*` IDs and triggers `codex app-server` `thread/resume`. Codex's own official projector populates `thread_history_1.sqlite` automatically — rendering clean `🟣 [Antigravity · @MacBook Pro · #id]` user & assistant bubbles directly inside Codex Desktop/CLI **and** loading them into Codex's model history (zero direct SQLite writes, zero echo loops, zero double-injection). If Codex currently holds the writer lock, mirroring defers safely and `UserPromptSubmit` injects the delta on your next prompt.
+  - **Into Antigravity (Native Inline Cards + Optional Zero-Token Live Push)**: `SessionStart` and `PreInvocation` render full, origin-badged `🟢 Codex` conversation cards (prompts, replies, touched files, device & git metadata) directly inside Antigravity's native chat stream via `systemMessage.metadata.user_markdown` while persisting full `<peer_session_sync>` memory for Gemini. Optional opt-in live push (`codex-agy-bridge mirror --agy-live-push on`) immediately pushes idle updates via Sidecar `agentapi send-message --as-user` + a zero-token `PreInvocation` short-circuit (`terminationBehavior: "terminate"`).
 - **Zero Runtime Dependencies**: Pure Python 3.9+ standard library core (`/usr/bin/python3`) + pre-built single-file UI (`ui/app.html`). Zero `pip install` or Node.js required at runtime — works reliably even under restricted GUI/Sidecar `PATH`.
 - **Dual-End Hard Write Locking**:
-  - **Antigravity**: `PreInvocation` hook returns `terminationBehavior: "terminate"` + inline error banner when locked, and renders synced peer history directly in chat via `systemMessage.metadata.user_markdown`.
-  - **Codex**: `UserPromptSubmit` hook returns `decision: "block"` when locked, and injects peer deltas via `additionalContext` (plus `codex app-server` `thread/inject_items` for persistent handoffs).
+  - **Antigravity**: `PreInvocation` hook returns `terminationBehavior: "terminate"` + inline lock banner when locked.
+  - **Codex**: `UserPromptSubmit` hook returns `decision: "block"` when locked, and injects any unmirrored deltas via `additionalContext`.
   - **Anti-Orphan Protection**: Combines OS `fcntl.flock`, TTL heartbeats, 15 s pre-turn grace window, and local-scoped runtime probes (`thread-writer-locks/` & `ConversationService/GetConversation`).
 - **Dual-Mode Console UI**:
   - **Antigravity Embedded MCP App** (`aux_pane` right panel + `global` left sidebar view) built with `@modelcontextprotocol/ext-apps` inheriting live host themes.
   - **Standalone Companion Web Console** (`http://127.0.0.1:<port>/` with real-time SSE) for Codex Desktop & SSH workflows.
 - **Two Multi-Device Sync Modes**:
-  - **Hub-Spoke (Tailscale / LAN / SSH Tunnel)**: Always-on machine (e.g. **Mac mini**) acts as authoritative lock & sync Hub for **MacBook Pro** and other Spokes.
+  - **Hub-Spoke (Tailscale / LAN / SSH Tunnel)**: Always-on machine (e.g. **Mac mini**) acts as authoritative lock & sync Hub for **MacBook Pro** and other Spokes — and automatically mirrors incoming remote turns straight into local paired Codex chats!
   - **Append-Only Folder Sync (iCloud Drive / Syncthing / Dropbox)**: Each device appends only to its own `devices/<device_id>.events.jsonl` — SQLite WAL is never synced over cloud drives.
-- **Security by Design**: Peer-framed `<peer_history_data>` isolation against cross-model indirect prompt injection, deterministic `<!-- codex-agy-bridge:sync ... -->` anti-echo markers, secret redaction, and `0600` Bearer-authenticated loopback APIs. See [SECURITY.md](./SECURITY.md).
+- **Security by Design**: Peer-framed `<peer_history_data>` isolation against cross-model indirect prompt injection, deterministic `bridge-sync-*` & `<!-- codex-agy-bridge:... -->` anti-echo guards, secret redaction, and `0600` Bearer-authenticated loopback APIs. See [SECURITY.md](./SECURITY.md).
 
 ---
 
@@ -200,8 +203,10 @@ flowchart TB
 ./bin/codex-agy-bridge lock steal <shared_id> --app codex --id <thread_id>
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "Run pytest after finishing"
 
-# Seamless handoff across runtimes
+# Seamless handoff & direct native in-chat mirroring
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex -p "Review the latest diff"
+./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]
+./bin/codex-agy-bridge mirror --agy-live-push on   # optional instant zero-token push into idle Antigravity chat
 
 # Multi-device sync controls
 ./bin/codex-agy-bridge device show
@@ -223,7 +228,8 @@ flowchart TB
 | `bridge_list_sessions` | Lists paired shared sessions (`✓`/`↻` sync state & locks), standalone Codex threads, and Antigravity conversations |
 | `bridge_read_timeline` | Reads origin-badged merged events with `after_seq`/`before_seq` pagination |
 | `bridge_bind_sessions` / `bridge_unbind_session` | Pairs or unpairs native sessions into a federated `SharedSession` |
-| `bridge_handoff` | Switches and syncs context to Codex or Antigravity (respects locks or queues safely) |
+| `bridge_handoff` | Switches and syncs context to Codex (with native chat bubbles) or Antigravity (respects locks or queues safely) |
+| `bridge_mirror_now` | Immediately mirrors unsynced peer messages into local native Codex threads (and optionally live-pushes to Antigravity) |
 | `bridge_lock_control` | Inspects, acquires, releases, or force-steals exclusive write leases |
 | `bridge_queue_message` | Queues a follow-up prompt while a peer runtime or device holds the lock |
 | `bridge_sync_now` / `bridge_devices` | Triggers cross-device sync and lists connected devices (`MacBook Pro`, `Mac mini`, etc.) |

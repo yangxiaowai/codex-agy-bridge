@@ -140,6 +140,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ho.add_argument("--steal", action="store_true")
     p_ho.add_argument("--json", action="store_true")
 
+    # mirror (direct native in-chat mirroring)
+    p_mir = sub.add_parser("mirror", help="Mirror peer turns directly into local native Codex/Antigravity chats or configure mirror settings")
+    p_mir.add_argument("--shared-id", default=None, help="Specific shared_id to mirror (defaults to all pending local sessions)")
+    p_mir.add_argument("--push-agy", action="store_true", help="Also push zero-token mirror card into idle local Antigravity chat via Sidecar")
+    p_mir.add_argument("--codex-native", choices=["on", "off"], default=None, help="Persistently enable/disable automatic Codex native rollout mirroring")
+    p_mir.add_argument("--agy-live-push", choices=["on", "off"], default=None, help="Persistently enable/disable automatic Sidecar live push into Antigravity")
+
     # serve
     p_srv = sub.add_parser("serve", help="Run the HTTP/SSE Bridge Daemon & Companion Web UI")
     p_srv.add_argument("--host", default=None)
@@ -245,7 +252,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.rem_cmd == "sync":
             daemon_res = DaemonClient(config).request("POST", "/api/sync/now", body={}, timeout=10.0)
-            res = daemon_res or SyncEngine(config).remote.sync_once()
+            if daemon_res:
+                res = daemon_res
+            else:
+                eng = SyncEngine(config)
+                res = eng.remote.sync_once()
+                res["mirror"] = eng.mirror_all_pending_local_peers()
             _print_json(res)
             return 0 if res.get("ok") else 1
 
@@ -286,6 +298,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  UI Bundle   : {res['ui_bundle'] or 'MISSING'}")
             print(f"  Codex       : bin={res['codex']['binary']} | state_db={res['codex']['state_db_readable']} | hooks={res['codex']['hooks_registered']} | mcp={res['codex']['mcp_registered']}")
             print(f"  Antigravity : agentapi={res['antigravity']['agentapi']} | summaries_db={res['antigravity']['summaries_db_readable']} | plugin={res['antigravity']['plugin_installed']}")
+            print(f"  Native Sync : codex_rollout={'ON' if config.mirror_codex_native else 'OFF'} | agy_in_chat=ON (live_push={'ON' if config.agy_live_push else 'on-next-turn'})")
             d = res["daemon"]
             print(f"  Daemon      : {'ONLINE ' + str((d['info'] or {}).get('port')) if d['online'] else 'offline (hooks use direct SQLite fallback)'}")
         return 0
@@ -423,6 +436,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         item = engine.store.enqueue_message(args.shared_id, args.target, args.message)
         _print_json(item)
         return 0
+
+    if args.cmd == "mirror":
+        if args.codex_native is not None or args.agy_live_push is not None:
+            cur = config.load_remote_config()
+            if args.codex_native is not None:
+                cur.mirror_codex_native = args.codex_native == "on"
+            if args.agy_live_push is not None:
+                cur.agy_live_push = args.agy_live_push == "on"
+            config.save_remote_config(cur)
+            _print_json(
+                {
+                    "ok": True,
+                    "mirror_codex_native": cur.mirror_codex_native,
+                    "agy_live_push": cur.agy_live_push,
+                }
+            )
+            return 0
+
+        daemon_res = DaemonClient(config).request(
+            "POST",
+            "/api/mirror",
+            body={"shared_id": args.shared_id, "force_agy_push": args.push_agy},
+            timeout=15.0,
+        )
+        if daemon_res:
+            res = daemon_res
+        elif args.shared_id:
+            res = engine.mirror_to_local_peers(args.shared_id, force_agy_push=args.push_agy)
+        else:
+            res = engine.mirror_all_pending_local_peers(force_agy_push=args.push_agy)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "handoff":
         daemon_res = DaemonClient(config).request(

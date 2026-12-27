@@ -1,8 +1,8 @@
 {
   "name": "codex-agy-bridge",
   "displayName": "Codex ⇄ Antigravity Session Bridge",
-  "version": "0.1.0",
-  "description": "Federated Codex and Antigravity session bridge with shared origin-badged conversation timelines, SSH-style exclusive write locks, automatic delta sync, and one-click handoff.",
+  "version": "0.2.0",
+  "description": "Federated multi-device Codex and Antigravity session bridge with direct native in-chat mirroring, origin badges, SSH-style exclusive write locks, shared model memory, and dual-mode console UI.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "yangxiaowai",

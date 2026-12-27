@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 from . import APP_ANTIGRAVITY
 from .config import BridgeConfig
 from .daemon import DaemonClient
-from .security import short_id
+from .security import is_bridge_mirror_push, short_id
 from .sync_engine import SyncEngine
 
 
@@ -43,19 +43,36 @@ def process_agy_hook(
         return engine or SyncEngine(cfg)
 
     if event == "SessionStart":
-        eng = _get_engine()
-        binding = eng.store.find_binding(APP_ANTIGRAVITY, conv_id)
-        if not binding:
+        req_body = {"app_kind": APP_ANTIGRAVITY, "native_id": conv_id}
+        res = daemon.request("POST", "/api/hooks/passive_sync", body=req_body, timeout=3.0)
+        if res is None:
+            res = _get_engine().prepare_passive_sync(APP_ANTIGRAVITY, conv_id)
+        if not res.get("bound"):
             return {}
-        sid = binding["shared_id"]
-        sess = eng.store.get_shared_session(sid)
+
+        sid = str(res["shared_id"])
+        sess = res.get("session") or {}
         peers = [
-            f"{b['app_kind']} #{short_id(b['native_id'])}"
-            for b in (sess or {}).get("bindings", [])
+            f"{b['app_kind']}{'@' + b['device_name'] if b.get('device_name') else ''} #{short_id(b['native_id'])}"
+            for b in sess.get("bindings", [])
             if not (b["app_kind"] == APP_ANTIGRAVITY and b["native_id"] == conv_id)
         ]
         peer_str = ", ".join(peers) if peers else "unpaired"
-        md = f"> **Session Bridge 已连接** · 共享会话 `{short_id(sid)}` · 对端: `{peer_str}`"
+        model_ctx = str(res.get("model_context") or "")
+        user_md = str(res.get("user_markdown") or "")
+        if model_ctx:
+            return {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": model_ctx,
+                            "metadata": {"user_markdown": user_md} if user_md else {},
+                        }
+                    }
+                ]
+            }
+
+        md = f"> **⇄ Session Bridge 已连接** · 共享会话 `{short_id(sid)}` · 对端: `{peer_str}`"
         return {
             "injectSteps": [
                 {
@@ -85,6 +102,30 @@ def process_agy_hook(
                 if not daemon.request("POST", "/api/lock/heartbeat", body=hb_body, timeout=0.8):
                     eng.locks.heartbeat(binding["shared_id"], APP_ANTIGRAVITY, conv_id)
             return {}
+
+        # Zero-token live mirror push short-circuit (Sidecar `agentapi send-message --as-user`):
+        # renders full peer conversation cards + persists model memory, then terminates BEFORE LLM call!
+        last_input = str(payload.get("lastUserInput") or "")
+        if is_bridge_mirror_push(last_input):
+            req_body = {"app_kind": APP_ANTIGRAVITY, "native_id": conv_id}
+            res = daemon.request("POST", "/api/hooks/passive_sync", body=req_body, timeout=3.0)
+            if res is None:
+                res = _get_engine().prepare_passive_sync(APP_ANTIGRAVITY, conv_id)
+            if not res.get("bound"):
+                return {}
+            model_ctx = str(res.get("model_context") or "")
+            user_md = str(res.get("user_markdown") or "")
+            steps = []
+            if model_ctx:
+                steps.append(
+                    {
+                        "systemMessage": {
+                            "systemMessage": model_ctx,
+                            "metadata": {"user_markdown": user_md} if user_md else {},
+                        }
+                    }
+                )
+            return {"injectSteps": steps, "terminationBehavior": "terminate"}
 
         req_body = {
             "app_kind": APP_ANTIGRAVITY,
@@ -130,6 +171,9 @@ def process_agy_hook(
         return {}
 
     if event == "Stop":
+        # Never harvest or bounce back turns that our own PreInvocation hook terminated (mirror push / lock block)
+        if str(payload.get("terminationReason") or "") == "TERMINAL_CUSTOM_HOOK":
+            return {}
         tpath = payload.get("transcriptPath")
         req_body = {
             "app_kind": APP_ANTIGRAVITY,

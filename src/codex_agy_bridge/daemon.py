@@ -245,6 +245,8 @@ class BridgeDaemon:
                             "bridge_home": str(daemon.config.bridge_home),
                             "device": daemon.engine.store.device,
                             "remote_mode": remote_cfg.mode,
+                            "mirror_codex_native": daemon.config.mirror_codex_native,
+                            "agy_live_push": daemon.config.agy_live_push,
                         },
                     )
                     return
@@ -355,6 +357,12 @@ class BridgeDaemon:
                         stats = daemon.engine.store.merge_sync_snapshot(body, sync_leases=False)
                         if stats["events_inserted"] > 0 or stats["sessions_merged"] > 0:
                             daemon.broadcaster.publish("state_changed", {"action": "remote_push", "stats": stats})
+                        if stats["events_inserted"] > 0:
+                            # Asynchronously mirror newly replicated remote turns into local Codex/AGY chats!
+                            threading.Thread(
+                                target=daemon.engine.mirror_all_pending_local_peers,
+                                daemon=True,
+                            ).start()
                         self._send_json(
                             HTTPStatus.OK,
                             {"ok": True, "stats": stats, "lamport_clock": daemon.engine.store.current_lamport()},
@@ -423,8 +431,30 @@ class BridgeDaemon:
                 try:
                     if path == "/api/sync/now":
                         res = daemon.engine.remote.sync_once()
+                        mirror_res = daemon.engine.mirror_all_pending_local_peers()
+                        res["mirror"] = mirror_res
                         daemon.broadcaster.publish("state_changed", {"action": "manual_sync", "result": res})
                         self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/api/mirror":
+                        sid = body.get("shared_id")
+                        force_agy = bool(body.get("force_agy_push", False))
+                        if sid:
+                            res = daemon.engine.mirror_to_local_peers(str(sid), force_agy_push=force_agy)
+                        else:
+                            res = daemon.engine.mirror_all_pending_local_peers(force_agy_push=force_agy)
+                        daemon.broadcaster.publish("state_changed", {"action": "mirror", "shared_id": sid})
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/api/hooks/passive_sync":
+                        res = daemon.engine.prepare_passive_sync(
+                            app_kind=str(body["app_kind"]),
+                            native_id=str(body["native_id"]),
+                            advance_cursor=bool(body.get("advance_cursor", True)),
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, **res})
                         return
 
                     if path == "/api/bind":
@@ -571,6 +601,7 @@ class BridgeDaemon:
                     pulled_ev = int(((res.get("hub") or {}).get("pulled") or {}).get("events_inserted") or 0)
                     folder_ev = int((res.get("folder") or {}).get("imported_events") or 0)
                     if pulled_ev > 0 or folder_ev > 0:
+                        self.engine.mirror_all_pending_local_peers()
                         self.broadcaster.publish(
                             "state_changed",
                             {"action": "bg_sync", "events_inserted": pulled_ev + folder_ev},

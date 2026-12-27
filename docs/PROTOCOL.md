@@ -108,12 +108,29 @@ Peer machines read other devices' `*.events.jsonl` incrementally using persisten
 
 ---
 
-## 5. Security Framing & Anti-Echo Contract
+## 5. Direct Native In-Chat Mirroring Protocol (v0.2.0)
 
-1. **Anti-Echo Marker**: Every injected model payload begins with:
-   ```html
-   <!-- codex-agy-bridge:sync shared_id=<uuid> target=<app> seq=<start>..<end> -->
-   ```
-   Transcript harvesters drop any record matching `<!--\s*codex-agy-bridge:(?:sync|handoff)\b[^>]*-->` to eliminate A → B → A sync loops.
+### 5.1 Codex Native Rollout Projection
+When a paired local Codex thread is idle (`is_thread_writer_locked(tid) is not True`), the bridge mirrors unsynced peer turns directly into Codex's `rollout-*.jsonl` under an advisory bridge mutex (`~/.codex-agy-bridge/locks/codex-rollout-<tid>.lock`):
+
+1. Groups chronological peer events into deterministic turns with `turn_id = "bridge-sync-<shared8>-<seq_start>-<seq_end>"`.
+2. Scans existing rollout lines to preserve strictly monotonic `ordinal` numbering and skip already-mirrored `turn_id` values (idempotency).
+3. Appends Codex's standard turn records (`task_started`, `response_item:message(user)`, `event_msg:item_completed(UserMessage)`, `event_msg:item_completed(AgentMessage)`, `response_item:message(assistant)`, `task_complete`) using `bridge-sync-*` / `msg-bridge-sync-*` IDs — keeping visible chat bubbles clean with origin badges (`🟣 [Antigravity · @Device · #id]`, `**🟣 Antigravity** · @Device · model`) and zero raw HTML comments.
+4. Invokes `codex app-server` `thread/resume` (`persistExtendedHistory: true`) so **Codex's own projector** populates `thread_history_1.sqlite` (`thread_turns` & `thread_items`) at zero LLM token cost and zero direct SQLite writes, then advances `synced_seq` to prevent redundant `UserPromptSubmit` context injection.
+5. If Codex holds an active writer flock, rollout mirroring defers safely and `UserPromptSubmit` injects the delta via `additionalContext` on the next prompt.
+
+### 5.2 Antigravity Native Inline Cards & Optional Zero-Token Live Push
+Antigravity's private protobuf databases (`conversations/*.db`) are **never** mutated directly:
+
+1. **Default (`SessionStart` + `PreInvocation`)**: Injects a persistent `systemMessage` containing `<peer_session_sync>` (model memory) paired with `metadata.user_markdown` rendering full origin-badged `🟢 Codex` conversation cards inline inside Antigravity's native chat stream.
+2. **Optional Live Push (`agy_live_push = true`)**: When an Antigravity conversation is idle and the Sidecar has `agentapi` + LS credentials, the bridge sends a compact trigger containing `<!-- codex-agy-bridge:mirror shared_id=... seq=... -->` via `agentapi send-message --as-user`. `PreInvocation` intercepts the marker, injects the full `systemMessage` + `metadata.user_markdown`, advances `synced_seq`, and returns `terminationBehavior: "terminate"` before any LLM call (zero tokens). `Stop` ignores `TERMINAL_CUSTOM_HOOK` to prevent echo loops.
+
+---
+
+## 6. Security Framing & Anti-Echo Contract
+
+1. **Anti-Echo Guards**:
+   - Injected model payloads and live-push triggers carry `<!-- codex-agy-bridge:(sync|handoff|mirror) ... -->`, dropped by transcript harvesters.
+   - Codex mirrored turns use deterministic `bridge-sync-*` (`turn_id` / `item_id`) and `msg-bridge-sync-*` (`response_item.id`) prefixes, filtered out cleanly by `CodexAdapter` without polluting visible chat bubbles.
 2. **Peer Data Framing**: Synchronized turns and tool summaries are wrapped inside `<peer_history_data>...</peer_history_data>` with closing-tag escaping (`&lt;/peer_history_data&gt;`), backtick neutralization, and secret redaction (`sk-*`, `AIza*`, `ghp_*`, CSRF/Bearer tokens).
-3. **Read-Only Native Guarantee**: Antigravity `conversations/*.db` and Codex `state_5.sqlite` / `thread_history_1.sqlite` are opened strictly read-only (`mode=ro`). All writes use documented protocol APIs (`codex app-server`, `codex queue`, `ConversationService`, `agentapi`, and hooks).
+3. **Read-Only Native Database Guarantee**: Antigravity `conversations/*.db` and Codex `state_5.sqlite` / `thread_history_1.sqlite` are opened strictly read-only (`mode=ro`). All updates use documented protocol APIs (`codex app-server`, `codex queue`, `ConversationService`, `agentapi`, lifecycle hooks, and Codex's official rollout projector).

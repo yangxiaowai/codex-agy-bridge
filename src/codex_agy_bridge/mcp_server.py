@@ -190,6 +190,29 @@ def _tool_specs() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "bridge_mirror_now",
+            "title": "Mirror Into Native Chats",
+            "description": (
+                "Immediately mirror unsynced peer messages directly into local native Codex "
+                "threads (as native chat bubbles + model memory) and optionally live-push "
+                "into local Antigravity conversations."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shared_id": {
+                        "type": "string",
+                        "description": "Optional shared session ID (omitting mirrors all pending local bindings).",
+                    },
+                    "force_agy_push": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Also trigger zero-token Sidecar live push into idle Antigravity chat.",
+                    },
+                },
+            },
+        },
+        {
             "name": "bridge_sync_now",
             "title": "Sync Across Devices Now",
             "description": (
@@ -229,10 +252,27 @@ class BridgeMCPServer:
     def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         args = args or {}
 
+        if name == "bridge_mirror_now":
+            sid = args.get("shared_id")
+            force_agy = bool(args.get("force_agy_push", False))
+            data = self.daemon.request(
+                "POST",
+                "/api/mirror",
+                body={"shared_id": sid, "force_agy_push": force_agy},
+                timeout=15.0,
+            )
+            if not data:
+                if sid:
+                    data = self.engine.mirror_to_local_peers(str(sid), force_agy_push=force_agy)
+                else:
+                    data = self.engine.mirror_all_pending_local_peers(force_agy_push=force_agy)
+            return self._ok_result(json.dumps(data, ensure_ascii=False), data)
+
         if name == "bridge_sync_now":
             data = self.daemon.request("POST", "/api/sync/now", body={}, timeout=10.0)
             if not data:
                 data = self.engine.remote.sync_once()
+                data["mirror"] = self.engine.mirror_all_pending_local_peers()
             return self._ok_result(json.dumps(data, ensure_ascii=False), data)
 
         if name == "bridge_devices":

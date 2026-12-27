@@ -9,7 +9,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import APP_ANTIGRAVITY, APP_CODEX
 
 BRIDGE_MARKER_PREFIX = "<!-- codex-agy-bridge:sync"
-BRIDGE_MARKER_RE = re.compile(r"<!--\s*codex-agy-bridge:(?:sync|handoff)\b[^>]*-->")
+BRIDGE_MIRROR_PUSH_PREFIX = "<!-- codex-agy-bridge:mirror"
+BRIDGE_MIRROR_TURN_PREFIX = "bridge-sync-"
+BRIDGE_MIRROR_MSG_PREFIX = "msg-bridge-sync-"
+BRIDGE_MARKER_RE = re.compile(r"<!--\s*codex-agy-bridge:(?:sync|handoff|mirror)\b[^>]*-->")
+BRIDGE_MIRROR_PUSH_RE = re.compile(r"<!--\s*codex-agy-bridge:mirror\b[^>]*-->")
 
 _SECRET_PATTERNS = (
     (re.compile(r"\b(sk-[A-Za-z0-9_-]{20,})\b"), "[REDACTED_OPENAI_KEY]"),
@@ -34,6 +38,19 @@ def has_bridge_marker(text: Optional[str]) -> bool:
     if not text:
         return False
     return bool(BRIDGE_MARKER_RE.search(text))
+
+
+def is_bridge_mirror_push(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    return bool(BRIDGE_MIRROR_PUSH_RE.search(text))
+
+
+def is_bridge_mirror_id(value: Optional[str]) -> bool:
+    if not value:
+        return False
+    s = str(value)
+    return s.startswith(BRIDGE_MIRROR_TURN_PREFIX) or s.startswith(BRIDGE_MIRROR_MSG_PREFIX)
 
 
 def strip_nul_and_surrogates(text: str) -> str:
@@ -182,11 +199,212 @@ def build_model_delta_payload(
     }
 
 
+def _app_dot_and_label(app_kind: str) -> Tuple[str, str]:
+    if app_kind == APP_CODEX:
+        return "🟢", "Codex"
+    if app_kind == APP_ANTIGRAVITY:
+        return "🟣", "Antigravity"
+    return "⚪", str(app_kind or "Peer")
+
+
+def group_events_into_mirror_turns(
+    shared_id: str,
+    events: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Group chronological peer events into clean native chat turns for Codex rollout mirroring.
+
+    Each turn carries a deterministic id (`bridge-sync-<shared8>-<seq_start>-<seq_end>`) so
+    repeated mirror passes are strictly idempotent and anti-echo harvesting ignores mirrored bubbles.
+    """
+    if not events:
+        return []
+
+    turns: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+
+    def flush() -> None:
+        nonlocal current
+        if current is None:
+            return
+        s_start = current["seq_start"]
+        s_end = current["seq_end"]
+        current["turn_id"] = f"{BRIDGE_MIRROR_TURN_PREFIX}{short_id(shared_id)}-{s_start}-{s_end}"
+        turns.append(current)
+        current = None
+
+    for ev in events:
+        role = str(ev.get("role") or "assistant")
+        seq = int(ev.get("seq") or 0)
+        ts_ms = int(ev.get("created_at_ms") or 0)
+        origin_key = (
+            str(ev.get("origin_app") or ""),
+            str(ev.get("origin_device_id") or ""),
+            str(ev.get("origin_native_id") or ""),
+        )
+        # Start a new turn on each user prompt OR if the originating app/session switches
+        if current is None or role == "user" or current["origin_key"] != origin_key:
+            if current is not None and (role == "user" or current["origin_key"] != origin_key):
+                flush()
+            current = {
+                "origin_key": origin_key,
+                "origin_app": str(ev.get("origin_app") or ""),
+                "origin_native_id": str(ev.get("origin_native_id") or ""),
+                "origin_device_name": str(ev.get("origin_device_name") or ""),
+                "origin_client": str(ev.get("origin_client") or ""),
+                "model": str(ev.get("model") or ""),
+                "git_branch": str(ev.get("git_branch") or ""),
+                "git_sha": str(ev.get("git_sha") or ""),
+                "seq_start": seq,
+                "seq_end": seq,
+                "started_at_ms": ts_ms,
+                "completed_at_ms": ts_ms,
+                "user_events": [],
+                "tool_events": [],
+                "assistant_events": [],
+            }
+        else:
+            current["seq_end"] = max(current["seq_end"], seq)
+            if ts_ms:
+                current["completed_at_ms"] = max(current["completed_at_ms"], ts_ms)
+            if not current["model"] and ev.get("model"):
+                current["model"] = str(ev["model"])
+            if not current["git_branch"] and ev.get("git_branch"):
+                current["git_branch"] = str(ev["git_branch"])
+            if not current["git_sha"] and ev.get("git_sha"):
+                current["git_sha"] = str(ev["git_sha"])
+
+        if role == "user":
+            current["user_events"].append(ev)
+        elif role == "tool_summary":
+            current["tool_events"].append(ev)
+        else:
+            current["assistant_events"].append(ev)
+
+    flush()
+    return turns
+
+
+def format_codex_mirror_turn(turn: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Format a grouped peer turn into clean Codex native user & assistant chat bubbles.
+
+    No raw HTML comments are embedded in the bubble text; anti-echo relies on the
+    deterministic `bridge-sync-` turn/item/message IDs stored in Codex rollout & history DB.
+    """
+    dot, label = _app_dot_and_label(turn.get("origin_app", ""))
+    dev = (turn.get("origin_device_name") or "").strip()
+    nid = short_id(str(turn.get("origin_native_id") or ""))
+    model = (turn.get("model") or "").strip()
+    git_branch = (turn.get("git_branch") or "").strip()
+    git_sha = (turn.get("git_sha") or "").strip()
+    ts_str = format_timestamp(int(turn.get("started_at_ms") or 0))
+
+    # User bubble
+    user_text: Optional[str] = None
+    u_events = turn.get("user_events") or []
+    if u_events:
+        hdr_parts = [label]
+        if dev:
+            hdr_parts.append(f"@{dev}")
+        hdr_parts.append(f"#{nid}")
+        if ts_str:
+            hdr_parts.append(ts_str)
+        u_header = f"{dot} [{' · '.join(hdr_parts)}]"
+        u_bodies = [
+            strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
+            for e in u_events
+        ]
+        u_body = "\n\n".join(b for b in u_bodies if b)
+        if u_body:
+            if len(u_body) > 16000:
+                u_body = u_body[:16000] + "\n...[truncated for Codex native display]"
+            user_text = f"{u_header}\n{u_body}"
+
+    # Assistant bubble (combines tool summaries + assistant responses)
+    asst_text: Optional[str] = None
+    a_events = turn.get("assistant_events") or []
+    t_events = turn.get("tool_events") or []
+    if a_events or t_events:
+        meta_parts = [f"**{dot} {label}**"]
+        if dev:
+            meta_parts.append(f"`@{dev}`")
+        if model:
+            meta_parts.append(f"`{model}`")
+        meta_parts.append(f"`#{nid}`")
+        if git_branch or git_sha:
+            g = f"{git_branch}@{git_sha}" if (git_branch and git_sha) else (git_branch or git_sha)
+            meta_parts.append(f"`git:{g}`")
+        a_header = " · ".join(meta_parts)
+
+        sections: List[str] = [a_header]
+        if t_events:
+            touched: List[str] = []
+            tool_lines: List[str] = []
+            for te in t_events:
+                for p in te.get("changed_files") or []:
+                    if str(p) not in touched:
+                        touched.append(str(p))
+                for ln in strip_nul_and_surrogates(redact_secrets(str(te.get("content_md") or ""))).splitlines():
+                    ln = ln.strip()
+                    if ln:
+                        tool_lines.append(ln)
+            act_bits: List[str] = []
+            if touched:
+                files_s = ", ".join(f"`{p}`" for p in touched[:8])
+                if len(touched) > 8:
+                    files_s += f" (+{len(touched) - 8} more)"
+                act_bits.append(f"Files: {files_s}")
+            if tool_lines:
+                cmds_s = " · ".join(f"`{c[:90]}`" for c in tool_lines[:5])
+                if len(tool_lines) > 5:
+                    cmds_s += f" (+{len(tool_lines) - 5} more)"
+                act_bits.append(f"Tools: {cmds_s}")
+            if act_bits:
+                sections.append("> 🛠️ " + " | ".join(act_bits))
+
+        a_bodies = [
+            strip_nul_and_surrogates(redact_secrets(str(e.get("content_md") or ""))).strip()
+            for e in a_events
+        ]
+        a_body = "\n\n".join(b for b in a_bodies if b)
+        if a_body:
+            if len(a_body) > 20000:
+                a_body = a_body[:20000] + "\n...[truncated for Codex native display]"
+            sections.append(a_body)
+        if len(sections) > 1:
+            asst_text = "\n\n".join(sections)
+
+    return user_text, asst_text
+
+
+def build_agy_mirror_push_trigger(shared_id: str, events: List[Dict[str, Any]]) -> str:
+    """Build a compact zero-token live-push trigger sent via Sidecar `agentapi send-message --as-user`.
+
+    Antigravity's PreInvocation hook recognizes the mirror comment marker, injects the full
+    native conversation card + model memory, and terminates before calling the LLM (zero tokens).
+    """
+    seq_start = events[0]["seq"] if events else 0
+    seq_end = events[-1]["seq"] if events else 0
+    origins = []
+    for ev in events:
+        dot, lbl = _app_dot_and_label(str(ev.get("origin_app") or ""))
+        dev = (ev.get("origin_device_name") or "").strip()
+        tag = f"{dot} {lbl}@{dev}" if dev else f"{dot} {lbl}"
+        if tag not in origins:
+            origins.append(tag)
+    origin_str = " / ".join(origins) or "Peer"
+    marker = f"{BRIDGE_MIRROR_PUSH_PREFIX} shared_id={shared_id} seq={seq_start}..{seq_end} -->"
+    return (
+        f"⇄ Synced {len(events)} message(s) from {origin_str} (`shared #{short_id(shared_id)}`)\n"
+        f"{marker}"
+    )
+
+
 def build_agy_user_markdown(
     shared_id: str,
     events: List[Dict[str, Any]],
+    char_budget: int = 24000,
 ) -> str:
-    """Build clean inline Markdown rendered directly in Antigravity chat canvas."""
+    """Build rich, full-content inline Markdown cards rendered directly in Antigravity's native chat canvas."""
     if not events:
         return ""
 
@@ -194,30 +412,64 @@ def build_agy_user_markdown(
     seq_end = events[-1]["seq"]
     origins = []
     for ev in events:
-        app_lbl = "Codex" if ev.get("origin_app") == APP_CODEX else ("Antigravity" if ev.get("origin_app") == APP_ANTIGRAVITY else str(ev.get("origin_app", "peer")))
+        dot, app_lbl = _app_dot_and_label(str(ev.get("origin_app") or ""))
         dev = (ev.get("origin_device_name") or "").strip()
-        tag = f"{app_lbl}@{dev}" if dev else app_lbl
+        tag = f"{dot} {app_lbl} (`@{dev}`)" if dev else f"{dot} {app_lbl}"
         if tag not in origins:
             origins.append(tag)
     origin_label = " / ".join(origins)
 
-    lines = [
-        f"> **Session Bridge 增量同步** · 来自 **{origin_label}** · 共享会话 `{short_id(shared_id)}` (`seq #{seq_start}..#{seq_end}`, 共 {len(events)} 条)",
-        ">",
-    ]
-    for ev in events[-8:]:
-        role = ev.get("role", "assistant")
-        icon = "👤" if role == "user" else ("🤖" if role == "assistant" else "🛠️")
-        app_dot = "🟢" if ev.get("origin_app") == APP_CODEX else "🟣"
+    header = (
+        f"---\n"
+        f"### ⇄ 会话同步 · 来自 {origin_label} · 共享会话 `{short_id(shared_id)}` (`seq #{seq_start}..#{seq_end}`, 共 {len(events)} 条)\n"
+    )
+    footer = "\n---"
+
+    available = max(4000, char_budget - len(header) - len(footer))
+    blocks: List[str] = []
+
+    for ev in reversed(events):
+        role = str(ev.get("role") or "assistant")
+        dot, _ = _app_dot_and_label(str(ev.get("origin_app") or ""))
+        role_badge = "👤 发送" if role == "user" else ("🤖 回复" if role == "assistant" else "🛠️ 工具活动")
         origin_hdr = format_origin_header(ev)
-        snippet = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or ""))).strip()
-        preview = re.sub(r"\s+", " ", snippet)
-        if len(preview) > 220:
-            preview = preview[:220] + "…"
-        lines.append(f"> {app_dot} {icon} **{origin_hdr}**: {preview}")
-    if len(events) > 8:
-        lines.append(f"> _…另有 {len(events) - 8} 条更早记录，可在右侧 **Session Bridge** 面板查看完整合流时间线。_")
-    return "\n".join(lines)
+        body = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or ""))).strip()
+        changed = ev.get("changed_files") or []
+
+        max_single = 2000 if role == "tool_summary" else 6000
+        if len(body) > max_single:
+            body = body[:max_single] + f"\n\n*…已截断（`seq #{ev['seq']}` 完整原文可用 `bridge_read_timeline` 查看）*"
+
+        card_lines = [f"**{dot} {origin_hdr}** · `{role_badge}`"]
+        if changed:
+            files_s = ", ".join(f"`{p}`" for p in changed[:10])
+            if len(changed) > 10:
+                files_s += f" (+{len(changed) - 10} more)"
+            card_lines.append(f"> 📁 *Touched:* {files_s}")
+
+        if role == "user":
+            quoted = "\n".join(f"> {ln}" if ln.strip() else ">" for ln in body.splitlines())
+            card_lines.append(quoted)
+        elif role == "tool_summary":
+            quoted = "\n".join(f"> `{ln}`" for ln in body.splitlines()[:10] if ln.strip())
+            card_lines.append(quoted)
+        else:
+            card_lines.append(body)
+
+        block = "\n\n".join(card_lines)
+        if sum(len(b) + 4 for b in blocks) + len(block) > available and blocks:
+            break
+        blocks.append(block)
+
+    blocks.reverse()
+    omitted = len(events) - len(blocks)
+    omit_banner = ""
+    if omitted > 0:
+        omit_banner = (
+            f"\n*…另有 {omitted} 条更早同步记录，可在右侧 **Session Bridge** 面板或调用 `bridge_read_timeline` 查看完整历史。*\n"
+        )
+
+    return header + omit_banner + "\n\n".join(blocks) + footer
 
 
 def build_codex_status_message(shared_id: str, events: List[Dict[str, Any]]) -> str:

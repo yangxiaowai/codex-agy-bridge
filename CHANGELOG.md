@@ -4,6 +4,19 @@ All notable changes to `codex-agy-bridge` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- **Direct Native In-Chat Mirroring into Codex**: Appends structured peer turns (`task_started`, `response_item`, `item_completed`, `task_complete`) with deterministic `bridge-sync-*` IDs to idle Codex `rollout-*.jsonl` files and triggers `codex app-server` `thread/resume` so Codex's own projector populates `thread_history_1.sqlite` with clean origin-badged native chat bubbles (`🟣 [Antigravity · @Device · #id]`, `🟢 [Codex · @Device · #id]`) AND full model memory at zero token cost.
+- **Full Native In-Chat Conversation Cards in Antigravity**: Upgraded `build_agy_user_markdown()` from 220-char single-line previews to full, rich, origin-badged conversation cards rendered inline in Antigravity chat on both `SessionStart` and `PreInvocation`.
+- **Optional Zero-Token Live Push into Idle Antigravity Chats (`agy_live_push`)**: Sidecar sends a `<!-- codex-agy-bridge:mirror ... -->` trigger via `agentapi send-message --as-user` which `PreInvocation` intercepts to inject full native cards + model memory and cleanly terminates before calling the LLM (`TERMINAL_CUSTOM_HOOK`).
+- **Auto-Mirror Across Devices**: Hub `POST /api/sync/push` and Spoke/Folder background sync automatically mirror newly replicated turns straight into local paired Codex rollouts.
+- **New Controls**: `bridge_mirror_now` MCP tool, `POST /api/mirror` & `POST /api/hooks/passive_sync` daemon endpoints, and `codex-agy-bridge mirror` CLI command (`--push-agy`, `--codex-native`, `--agy-live-push`).
+- **E2E Verification Suite (`tests/test_native_chat_mirror.py`)**: Verified Codex rollout projection against real `codex 0.175.0 app-server`, anti-echo isolation, writer-lock deferral fallback, Antigravity zero-token live push, and MacBook Pro ⇄ Mac mini Hub auto-mirroring.
+
+### Fixed
+- Explicitly closed `codex app-server` subprocess pipes (`stdin`/`stdout`/`stderr`) in `CodexAdapter` to eliminate `ResourceWarning` on cleanup.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

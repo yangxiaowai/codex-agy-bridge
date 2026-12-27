@@ -148,6 +148,8 @@ class RemoteSyncConfig:
     sync_dir: str = ""  # Optional iCloud / Syncthing folder for append-only JSONL sync
     sync_interval_sec: float = 5.0
     offline_lock_policy: str = "local_fallback"  # "local_fallback" | "fail_closed"
+    mirror_codex_native: bool = True
+    agy_live_push: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -160,6 +162,8 @@ class RemoteSyncConfig:
             "sync_dir": self.sync_dir,
             "sync_interval_sec": self.sync_interval_sec,
             "offline_lock_policy": self.offline_lock_policy,
+            "mirror_codex_native": self.mirror_codex_native,
+            "agy_live_push": self.agy_live_push,
         }
 
     @classmethod
@@ -174,6 +178,8 @@ class RemoteSyncConfig:
             sync_dir=str(data.get("sync_dir") or ""),
             sync_interval_sec=float(data.get("sync_interval_sec") or 5.0),
             offline_lock_policy=str(data.get("offline_lock_policy") or "local_fallback"),
+            mirror_codex_native=bool(data.get("mirror_codex_native", True)),
+            agy_live_push=bool(data.get("agy_live_push", False)),
         )
 
 
@@ -230,6 +236,30 @@ class BridgeConfig:
     )
     device_id_override: Optional[str] = None
     device_name_override: Optional[str] = None
+    mirror_codex_native_override: Optional[bool] = None
+    agy_live_push_override: Optional[bool] = None
+
+    @property
+    def mirror_codex_native(self) -> bool:
+        if self.mirror_codex_native_override is not None:
+            return self.mirror_codex_native_override
+        env_val = os.environ.get("CODEX_AGY_BRIDGE_MIRROR_CODEX", "").strip().lower()
+        if env_val in ("0", "false", "no", "off"):
+            return False
+        if env_val in ("1", "true", "yes", "on"):
+            return True
+        return self.load_remote_config().mirror_codex_native
+
+    @property
+    def agy_live_push(self) -> bool:
+        if self.agy_live_push_override is not None:
+            return self.agy_live_push_override
+        env_val = os.environ.get("CODEX_AGY_BRIDGE_AGY_LIVE_PUSH", "").strip().lower()
+        if env_val in ("1", "true", "yes", "on"):
+            return True
+        if env_val in ("0", "false", "no", "off"):
+            return False
+        return self.load_remote_config().agy_live_push
 
     @property
     def db_path(self) -> Path:

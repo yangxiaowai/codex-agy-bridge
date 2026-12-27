@@ -16,7 +16,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import APP_CODEX, __version__
 from .config import BridgeConfig, normalize_workspace_path
-from .security import has_bridge_marker, redact_secrets, strip_nul_and_surrogates
+from .security import (
+    BRIDGE_MIRROR_MSG_PREFIX,
+    BRIDGE_MIRROR_TURN_PREFIX,
+    format_codex_mirror_turn,
+    group_events_into_mirror_turns,
+    has_bridge_marker,
+    is_bridge_mirror_id,
+    redact_secrets,
+    strip_nul_and_surrogates,
+)
+
+
+def _ms_to_iso_z(ts_ms: int) -> str:
+    try:
+        dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=datetime.timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    except (OSError, ValueError, OverflowError):
+        return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 def _iso_to_ms(value: Optional[str]) -> int:
@@ -284,6 +301,8 @@ class CodexAdapter:
                 itype = str(r["item_type"] or "")
                 turn_id = str(r["turn_id"] or "")
                 item_id = str(r["item_id"] or "")
+                if is_bridge_mirror_id(turn_id) or is_bridge_mirror_id(item_id):
+                    continue
                 ordinal = int(r["rollout_ordinal"] or 0)
                 ts_ms = int(r["created_at_ms"] or 0)
                 try:
@@ -395,6 +414,8 @@ class CodexAdapter:
                     elif etype == "response_item" and isinstance(payload, dict):
                         ptype = payload.get("type")
                         if ptype == "message":
+                            if is_bridge_mirror_id(payload.get("id")):
+                                continue
                             role = payload.get("role")
                             if role not in ("user", "assistant"):
                                 continue
@@ -547,6 +568,8 @@ class CodexAdapter:
                 if "error" in resp:
                     return results, f"{method} error: {resp['error']}"
                 req_id += 1
+            if calls:
+                time.sleep(0.2)
             return results, None
         except Exception as exc:
             return results, str(exc)
@@ -557,8 +580,263 @@ class CodexAdapter:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1)
                 except Exception:
                     pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+    def resolve_rollout_path(self, thread_id: str) -> Optional[Path]:
+        """Locate the rollout JSONL file for a Codex thread."""
+        meta = self.get_thread_meta(thread_id)
+        if meta and meta.get("rollout_path") and os.path.isfile(meta["rollout_path"]):
+            return Path(meta["rollout_path"])
+        sessions_dir = self.config.codex_home / "sessions"
+        if sessions_dir.is_dir():
+            for match in sessions_dir.rglob(f"*{thread_id}.jsonl"):
+                if match.is_file():
+                    return match
+        return None
+
+    def mirror_events_to_rollout(
+        self,
+        thread_id: str,
+        shared_id: str,
+        events: List[Dict[str, Any]],
+        refresh_projection: bool = True,
+    ) -> Dict[str, Any]:
+        """Mirror peer conversation turns directly into Codex's rollout JSONL and refresh UI projection.
+
+        Appends Codex's standard turn records (`task_started`, `response_item:message`,
+        `event_msg:item_completed` for `UserMessage`/`AgentMessage`, and `task_complete`)
+        strictly when the Codex writer lock is NOT held, then triggers `thread/resume` so
+        Codex's own projector updates `thread_history_1.sqlite` (native chat bubbles + model memory)
+        at zero LLM token cost and zero direct SQLite writes.
+        """
+        if not events:
+            return {"ok": True, "thread_id": thread_id, "mirrored_turns": 0, "mirrored_seq": 0}
+
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {
+                "ok": False,
+                "locked": True,
+                "thread_id": thread_id,
+                "mirrored_turns": 0,
+                "error": f"Codex thread #{thread_id[:8]} currently has an active writer; deferred native rollout mirror.",
+            }
+
+        rpath = self.resolve_rollout_path(thread_id)
+        if rpath is None:
+            return {
+                "ok": False,
+                "missing_rollout": True,
+                "thread_id": thread_id,
+                "mirrored_turns": 0,
+                "error": f"Rollout JSONL not found for Codex thread #{thread_id[:8]}.",
+            }
+
+        self.config.ensure_dirs()
+        side_lock_path = self.config.locks_dir / f"codex-rollout-{thread_id}.lock"
+        lock_fd = os.open(str(side_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        appended_turns = 0
+        max_mirrored_seq = 0
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            # Re-verify writer lock once inside our mutex
+            if self.is_thread_writer_locked(thread_id) is True:
+                return {
+                    "ok": False,
+                    "locked": True,
+                    "thread_id": thread_id,
+                    "mirrored_turns": 0,
+                    "error": f"Codex thread #{thread_id[:8]} became active; deferred native rollout mirror.",
+                }
+
+            last_ordinal = -1
+            existing_turn_ids: set[str] = set()
+            with open(rpath, "r", encoding="utf-8", errors="replace") as rf:
+                for raw_line in rf:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    ord_val = obj.get("ordinal")
+                    if isinstance(ord_val, int):
+                        last_ordinal = max(last_ordinal, ord_val)
+                    payload = obj.get("payload")
+                    if isinstance(payload, dict):
+                        pt = payload.get("turn_id")
+                        if isinstance(pt, str) and pt.startswith(BRIDGE_MIRROR_TURN_PREFIX):
+                            existing_turn_ids.add(pt)
+
+            grouped_turns = group_events_into_mirror_turns(shared_id, events)
+            records_to_write: List[Dict[str, Any]] = []
+
+            for turn in grouped_turns:
+                turn_id = str(turn["turn_id"])
+                max_mirrored_seq = max(max_mirrored_seq, int(turn.get("seq_end") or 0))
+                if turn_id in existing_turn_ids:
+                    continue
+                user_text, asst_text = format_codex_mirror_turn(turn)
+                if not user_text and not asst_text:
+                    continue
+
+                started_ms = int(turn.get("started_at_ms") or int(time.time() * 1000))
+                completed_ms = max(started_ms + 50, int(turn.get("completed_at_ms") or started_ms + 50))
+                dur_ms = max(1, completed_ms - started_ms)
+                ts_start_iso = _ms_to_iso_z(started_ms)
+                ts_end_iso = _ms_to_iso_z(completed_ms)
+
+                turn_recs: List[Dict[str, Any]] = [
+                    {
+                        "timestamp": ts_start_iso,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "task_started",
+                            "turn_id": turn_id,
+                            "root_turn_id": turn_id,
+                            "started_at": started_ms,
+                            "turn_attribution": {
+                                "turn_id": turn_id,
+                                "turn_trigger": "composer",
+                                "root_turn_id": turn_id,
+                            },
+                        },
+                    }
+                ]
+                if user_text:
+                    turn_recs.append(
+                        {
+                            "timestamp": ts_start_iso,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "id": f"{BRIDGE_MIRROR_MSG_PREFIX}u-{turn_id}",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": user_text}],
+                            },
+                        }
+                    )
+                    turn_recs.append(
+                        {
+                            "timestamp": ts_start_iso,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "item_completed",
+                                "thread_id": thread_id,
+                                "turn_id": turn_id,
+                                "item": {
+                                    "type": "UserMessage",
+                                    "id": f"{BRIDGE_MIRROR_TURN_PREFIX}u-{turn_id}",
+                                    "content": [{"type": "text", "text": user_text, "text_elements": []}],
+                                },
+                            },
+                        }
+                    )
+                if asst_text:
+                    turn_recs.append(
+                        {
+                            "timestamp": ts_end_iso,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "item_completed",
+                                "thread_id": thread_id,
+                                "turn_id": turn_id,
+                                "item": {
+                                    "type": "AgentMessage",
+                                    "id": f"{BRIDGE_MIRROR_TURN_PREFIX}a-{turn_id}",
+                                    "content": [{"type": "Text", "text": asst_text}],
+                                    "phase": "final_answer",
+                                },
+                            },
+                        }
+                    )
+                    turn_recs.append(
+                        {
+                            "timestamp": ts_end_iso,
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "status": "completed",
+                                "id": f"{BRIDGE_MIRROR_MSG_PREFIX}a-{turn_id}",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": asst_text}],
+                                "phase": "final_answer",
+                            },
+                        }
+                    )
+                turn_recs.append(
+                    {
+                        "timestamp": ts_end_iso,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "task_complete",
+                            "turn_id": turn_id,
+                            "root_turn_id": turn_id,
+                            "last_agent_message": asst_text,
+                            "started_at": started_ms,
+                            "completed_at": completed_ms,
+                            "duration_ms": dur_ms,
+                        },
+                    }
+                )
+
+                for rec in turn_recs:
+                    last_ordinal += 1
+                    rec["ordinal"] = last_ordinal
+                    records_to_write.append(rec)
+                appended_turns += 1
+
+            if records_to_write:
+                chunk = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records_to_write)
+                with open(rpath, "a", encoding="utf-8") as wf:
+                    wf.write(chunk)
+                    wf.flush()
+                    try:
+                        os.fsync(wf.fileno())
+                    except OSError:
+                        pass
+        except OSError as exc:
+            return {"ok": False, "thread_id": thread_id, "mirrored_turns": 0, "error": str(exc)}
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+        projected = False
+        projection_warning = ""
+        if appended_turns > 0 and refresh_projection and self.config.codex_bin:
+            _, err = self._run_rpc_session(
+                [("thread/resume", {"threadId": thread_id, "persistExtendedHistory": True})],
+                timeout_sec=12.0,
+            )
+            if err:
+                projection_warning = err
+            else:
+                projected = True
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "thread_id": thread_id,
+            "mirrored_turns": appended_turns,
+            "mirrored_seq": max_mirrored_seq,
+            "projected": projected,
+        }
+        if projection_warning:
+            out["projection_warning"] = projection_warning
+        return out
 
     def create_thread_with_context(
         self,
@@ -566,8 +844,10 @@ class CodexAdapter:
         title: str = "",
         initial_context_text: str = "",
         first_prompt: str = "",
+        mirror_events: Optional[List[Dict[str, Any]]] = None,
+        shared_id: str = "",
     ) -> Dict[str, Any]:
-        """Create a persistent Codex thread (source='vscode') with optional injected context in one RPC session."""
+        """Create a persistent Codex thread with native mirrored turns (preferred) or injected context."""
         if not self.config.codex_bin:
             return {"ok": False, "error": "codex binary not found in PATH or ~/.local/bin"}
 
@@ -610,7 +890,11 @@ class CodexAdapter:
                     return msg
             return None
 
+        use_native_mirror = bool(mirror_events and self.config.mirror_codex_native)
         deadline = time.time() + 20.0
+        thread_id = ""
+        thread_source = "vscode"
+        warnings: List[str] = []
         try:
             send(
                 {
@@ -631,26 +915,40 @@ class CodexAdapter:
                 return {"ok": False, "error": f"initialize failed: {r1}"}
             send({"method": "initialized", "params": {}})
 
-            send({"id": 2, "method": "thread/start", "params": {"ephemeral": False, "cwd": norm_cwd}})
+            send(
+                {
+                    "id": 2,
+                    "method": "thread/start",
+                    "params": {"ephemeral": False, "cwd": norm_cwd, "persistExtendedHistory": True},
+                }
+            )
             r2 = recv_id(2, deadline)
             if not r2 or "error" in r2:
                 return {"ok": False, "error": f"thread/start failed: {r2}"}
 
             thread = (r2.get("result") or {}).get("thread") or {}
             thread_id = str(thread.get("id") or "")
+            thread_source = str(thread.get("source") or "vscode")
             if not thread_id:
                 return {"ok": False, "error": "Codex app-server returned empty thread id"}
 
-            warnings: List[str] = []
             req_id = 3
-            if title:
-                send({"id": req_id, "method": "thread/name/set", "params": {"threadId": thread_id, "name": title[:140]}})
+            effective_title = title or f"⇄ Shared {shared_id[:8]}" if shared_id else title
+            if effective_title or use_native_mirror:
+                # thread/name/set also materializes rollout-*.jsonl cleanly without injecting dummy messages
+                send(
+                    {
+                        "id": req_id,
+                        "method": "thread/name/set",
+                        "params": {"threadId": thread_id, "name": (effective_title or "⇄ Shared Session")[:140]},
+                    }
+                )
                 rn = recv_id(req_id, deadline)
                 if not rn or "error" in rn:
                     warnings.append(f"thread/name/set: {rn}")
                 req_id += 1
 
-            if initial_context_text:
+            if not use_native_mirror and initial_context_text:
                 send(
                     {
                         "id": req_id,
@@ -672,7 +970,7 @@ class CodexAdapter:
                     warnings.append(f"thread/inject_items: {ri}")
                 req_id += 1
 
-            if first_prompt:
+            if not use_native_mirror and first_prompt:
                 send(
                     {
                         "id": req_id,
@@ -687,17 +985,7 @@ class CodexAdapter:
                 if not rt or "error" in rt:
                     warnings.append(f"turn/start: {rt}")
 
-            # Brief flush pause so rollout JSONL reaches disk before terminating
             time.sleep(0.25)
-            out: Dict[str, Any] = {
-                "ok": True,
-                "thread_id": thread_id,
-                "source": thread.get("source", "vscode"),
-                "cwd": norm_cwd,
-            }
-            if warnings:
-                out["warnings"] = warnings
-            return out
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         finally:
@@ -707,8 +995,45 @@ class CodexAdapter:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1)
                 except Exception:
                     pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+        mirror_res: Optional[Dict[str, Any]] = None
+        if use_native_mirror and mirror_events and thread_id:
+            mirror_res = self.mirror_events_to_rollout(
+                thread_id=thread_id,
+                shared_id=shared_id or thread_id,
+                events=mirror_events,
+                refresh_projection=True,
+            )
+            if not mirror_res.get("ok") and initial_context_text:
+                # Graceful fallback to inject_items if rollout wasn't available
+                inj = self.inject_context_into_thread(thread_id, initial_context_text)
+                if not inj.get("ok"):
+                    warnings.append(f"mirror fallback: {inj.get('error')}")
+            if first_prompt:
+                q_res = self.queue_message(thread_id, first_prompt)
+                if not q_res.get("ok"):
+                    warnings.append(f"queue first_prompt: {q_res.get('error')}")
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "thread_id": thread_id,
+            "source": thread_source,
+            "cwd": norm_cwd,
+        }
+        if mirror_res is not None:
+            out["mirror"] = mirror_res
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     def inject_context_into_thread(self, thread_id: str, context_text: str) -> Dict[str, Any]:
         """Inject peer history into an existing idle Codex thread without calling the model."""

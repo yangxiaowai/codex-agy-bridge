@@ -11,6 +11,7 @@ from .config import BridgeConfig, detect_git_context, normalize_workspace_path
 from .locks import LeaseLockManager, LockResult
 from .remote_sync import RemoteSyncCoordinator
 from .security import (
+    build_agy_mirror_push_trigger,
     build_agy_user_markdown,
     build_codex_status_message,
     build_model_delta_payload,
@@ -50,10 +51,16 @@ class SyncEngine:
             return self.agy.is_conversation_running(native_id)
         return None
 
-    def _trigger_remote_sync(self) -> Optional[Dict[str, Any]]:
+    def _trigger_remote_sync(self, auto_mirror: bool = True) -> Optional[Dict[str, Any]]:
         if self.remote.is_spoke or self.remote.has_folder_sync:
             try:
-                return self.remote.sync_once()
+                res = self.remote.sync_once()
+                if auto_mirror and res:
+                    pulled = int(((res.get("hub") or {}).get("pulled") or {}).get("events_inserted") or 0)
+                    folder = int((res.get("folder") or {}).get("imported_events") or 0)
+                    if pulled > 0 or folder > 0:
+                        self.mirror_all_pending_local_peers()
+                return res
             except Exception:
                 return None
         return None
@@ -209,11 +216,13 @@ class SyncEngine:
             )
 
         harvested = self.harvest_all_bindings(resolved_sid)
-        self._trigger_remote_sync()
+        self._trigger_remote_sync(auto_mirror=False)
+        mirror_res = self.mirror_to_local_peers(resolved_sid)
         session = self.store.get_shared_session(resolved_sid)
         assert session is not None
         session["lock"] = self.locks.inspect_lock(resolved_sid)
         session["harvested_events"] = harvested
+        session["mirror"] = mirror_res
         return session
 
     def _stamp_local_event_metadata(self, shared_id: str, events: List[Dict[str, Any]]) -> None:
@@ -281,6 +290,186 @@ class SyncEngine:
         return inserted
 
     # ------------------------------------------------------------------
+    # Direct Native In-Chat Mirroring (Codex Rollout + Optional AGY Live Push)
+    # ------------------------------------------------------------------
+
+    def mirror_to_local_peers(
+        self,
+        shared_id: str,
+        exclude_origin: Optional[Tuple[str, str]] = None,
+        force_agy_push: bool = False,
+    ) -> Dict[str, Any]:
+        """Push unsynced peer events directly into local native conversations.
+
+        - Codex bindings (default ON when idle): appends structured peer turns into
+          `rollout-*.jsonl` and refreshes `thread_history_1.sqlite` via `thread/resume`
+          so Antigravity & remote-Codex turns appear as real native chat bubbles with
+          origin badges AND full model memory (advancing `synced_seq` to prevent double
+          context injection on the next prompt).
+        - Antigravity bindings (opt-in `agy_live_push` or explicit `force_agy_push`):
+          sends a zero-token mirror trigger via Sidecar `agentapi send-message --as-user`
+          which `PreInvocation` intercepts to render full native chat cards + model memory
+          and terminates before calling the LLM.
+        """
+        bindings = self.store.get_bindings_for_shared(shared_id)
+        if not bindings:
+            return {"ok": True, "shared_id": shared_id, "mirrored": []}
+
+        my_did = self.store.device["device_id"]
+        results: List[Dict[str, Any]] = []
+
+        for b in bindings:
+            app_kind = str(b["app_kind"])
+            native_id = str(b["native_id"])
+            if exclude_origin and (app_kind, native_id) == exclude_origin:
+                continue
+            if b.get("device_id") and b["device_id"] != my_did:
+                continue
+
+            synced_seq = int(b.get("synced_seq") or 0)
+            delta_events = self.store.list_events(
+                shared_id=shared_id,
+                after_seq=synced_seq,
+                exclude_origin=(app_kind, native_id),
+                limit=200,
+            )
+            if not delta_events:
+                continue
+
+            if app_kind == APP_CODEX and self.config.mirror_codex_native:
+                mres = self.codex.mirror_events_to_rollout(
+                    thread_id=native_id,
+                    shared_id=shared_id,
+                    events=delta_events,
+                    refresh_projection=True,
+                )
+                if mres.get("ok") and int(mres.get("mirrored_seq") or 0) > 0:
+                    # Native rollout now carries both visible bubbles & response_item model memory
+                    self.store.update_binding_cursors(
+                        APP_CODEX,
+                        native_id,
+                        synced_seq=int(mres["mirrored_seq"]),
+                    )
+                results.append({"app_kind": APP_CODEX, "native_id": native_id, **mres})
+
+            elif app_kind == APP_ANTIGRAVITY and (self.config.agy_live_push or force_agy_push):
+                if not self.agy.has_ls_credentials or not self.config.agentapi_bin:
+                    results.append(
+                        {
+                            "app_kind": APP_ANTIGRAVITY,
+                            "native_id": native_id,
+                            "ok": False,
+                            "skipped": True,
+                            "reason": "Antigravity Sidecar LS credentials or agentapi unavailable; will render natively on next turn.",
+                        }
+                    )
+                    continue
+                if self.agy.is_conversation_running(native_id) is True:
+                    results.append(
+                        {
+                            "app_kind": APP_ANTIGRAVITY,
+                            "native_id": native_id,
+                            "ok": False,
+                            "locked": True,
+                            "reason": "Antigravity conversation is currently running; deferred live push.",
+                        }
+                    )
+                    continue
+                trigger = build_agy_mirror_push_trigger(shared_id, delta_events)
+                send_res = self.agy.send_message_as_user(native_id, trigger)
+                results.append(
+                    {
+                        "app_kind": APP_ANTIGRAVITY,
+                        "native_id": native_id,
+                        "mode": "live_push",
+                        "events": len(delta_events),
+                        **send_res,
+                    }
+                )
+
+        return {"ok": True, "shared_id": shared_id, "mirrored": results}
+
+    def mirror_all_pending_local_peers(self, force_agy_push: bool = False) -> Dict[str, Any]:
+        """Scan shared sessions with local bindings behind peer events and mirror them natively."""
+        my_did = self.store.device["device_id"]
+        sessions = self.store.list_shared_sessions(limit=100)
+        per_session: List[Dict[str, Any]] = []
+        for s in sessions:
+            sid = s["shared_id"]
+            has_pending = any(
+                (not b.get("device_id") or b["device_id"] == my_did)
+                and self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"]) > 0
+                for b in s.get("bindings", [])
+            )
+            if has_pending:
+                per_session.append(self.mirror_to_local_peers(sid, force_agy_push=force_agy_push))
+        return {"ok": True, "sessions_checked": len(sessions), "results": per_session}
+
+    def prepare_passive_sync(
+        self,
+        app_kind: str,
+        native_id: str,
+        advance_cursor: bool = True,
+    ) -> Dict[str, Any]:
+        """Compute unsynced peer delta without acquiring a turn write lock.
+
+        Used by Antigravity `SessionStart` and zero-token `PreInvocation` mirror pushes.
+        """
+        binding = self.store.find_binding(app_kind, native_id)
+        if not binding:
+            return {"bound": False, "shared_id": None, "delta_events": []}
+
+        shared_id = str(binding["shared_id"])
+        self._trigger_remote_sync(auto_mirror=False)
+
+        my_did = self.store.device["device_id"]
+        for peer in self.store.get_bindings_for_shared(shared_id):
+            if peer["app_kind"] == app_kind and peer["native_id"] == native_id:
+                continue
+            if peer.get("device_id") and peer["device_id"] != my_did:
+                continue
+            self.harvest_native(shared_id, peer["app_kind"], peer["native_id"])
+
+        binding = self.store.find_binding(app_kind, native_id) or binding
+        synced_seq = int(binding.get("synced_seq") or 0)
+        delta_events = self.store.list_events(
+            shared_id=shared_id,
+            after_seq=synced_seq,
+            exclude_origin=(app_kind, native_id),
+            limit=200,
+        )
+
+        model_context = ""
+        user_markdown = ""
+        status_message = ""
+        stats: Dict[str, Any] = {"total_events": 0, "included_events": 0, "omitted_events": 0}
+        if delta_events:
+            model_context, stats = build_model_delta_payload(
+                shared_id=shared_id,
+                target_app=app_kind,
+                events=delta_events,
+                char_budget=self.config.sync_char_budget,
+            )
+            user_markdown = build_agy_user_markdown(shared_id, delta_events)
+            status_message = build_codex_status_message(shared_id, delta_events)
+            if advance_cursor:
+                self.store.update_binding_cursors(
+                    app_kind, native_id, synced_seq=delta_events[-1]["seq"]
+                )
+
+        sess = self.store.get_shared_session(shared_id)
+        return {
+            "bound": True,
+            "shared_id": shared_id,
+            "session": sess,
+            "delta_events": delta_events,
+            "delta_stats": stats,
+            "model_context": model_context,
+            "user_markdown": user_markdown,
+            "status_message": status_message,
+        }
+
+    # ------------------------------------------------------------------
     # Hook Entry / Exit (Global Cross-Device Lock + Delta Sync)
     # ------------------------------------------------------------------
 
@@ -300,7 +489,7 @@ class SyncEngine:
         shared_id = str(binding["shared_id"])
 
         # Pull latest remote events & leases BEFORE acquiring lock / computing delta
-        self._trigger_remote_sync()
+        self._trigger_remote_sync(auto_mirror=False)
 
         lock_res: LockResult = self.locks.acquire(
             shared_id=shared_id,
@@ -386,14 +575,16 @@ class SyncEngine:
             explicit_transcript_path=explicit_transcript_path,
         )
         released = self.locks.release(shared_id, holder_app=app_kind, holder_native_id=native_id)
-        # Immediately push newly harvested turn to Hub / Folder so peer machines see it right away!
-        self._trigger_remote_sync()
+        # Immediately push newly harvested turn to Hub / Folder and mirror into local peer native chats!
+        self._trigger_remote_sync(auto_mirror=False)
+        mirror_res = self.mirror_to_local_peers(shared_id, exclude_origin=(app_kind, native_id))
         pending_queue = self.store.list_queue(shared_id, status="pending")
         return {
             "bound": True,
             "shared_id": shared_id,
             "harvested": harvested,
             "released": released,
+            "mirror": mirror_res,
             "pending_queue": pending_queue,
         }
 
@@ -575,12 +766,28 @@ class SyncEngine:
         if target_app == APP_CODEX:
             if existing_local_target:
                 tid = existing_local_target["native_id"]
-                if delta_text:
+                mirror_res: Optional[Dict[str, Any]] = None
+                if all_events and self.config.mirror_codex_native:
+                    mirror_res = self.codex.mirror_events_to_rollout(
+                        thread_id=tid,
+                        shared_id=shared_id,
+                        events=all_events,
+                        refresh_projection=True,
+                    )
+                    if mirror_res.get("ok") and int(mirror_res.get("mirrored_seq") or 0) > 0:
+                        self.store.update_binding_cursors(
+                            APP_CODEX, tid, synced_seq=int(mirror_res["mirrored_seq"])
+                        )
+                    elif mirror_res.get("missing_rollout") and delta_text:
+                        inj = self.codex.inject_context_into_thread(tid, delta_text)
+                        if inj.get("ok"):
+                            self.store.update_binding_cursors(APP_CODEX, tid, synced_seq=all_events[-1]["seq"])
+                elif delta_text:
                     inj = self.codex.inject_context_into_thread(tid, delta_text)
                     if inj.get("ok") and all_events:
                         self.store.update_binding_cursors(APP_CODEX, tid, synced_seq=all_events[-1]["seq"])
                 q_res = self.codex.queue_message(tid, prompt) if prompt else {"ok": True}
-                self._trigger_remote_sync()
+                self._trigger_remote_sync(auto_mirror=False)
                 return {
                     "ok": True,
                     "status": "synced_existing",
@@ -588,6 +795,7 @@ class SyncEngine:
                     "target_app": APP_CODEX,
                     "target_native_id": tid,
                     "delta_stats": stats,
+                    "mirror": mirror_res,
                     "queue_result": q_res,
                     "resume_command": f"codex resume {tid}",
                     "hint": f"Open thread '{title}' (#{short_id(tid)}) in Codex Desktop on {self.store.device['device_name']} or run `codex resume {tid}`.",
@@ -597,6 +805,8 @@ class SyncEngine:
                 title=f"⇄ {title}" if not title.startswith("⇄") else title,
                 initial_context_text=delta_text,
                 first_prompt=prompt,
+                mirror_events=all_events if self.config.mirror_codex_native else None,
+                shared_id=shared_id,
             )
             if not created.get("ok"):
                 return {"ok": False, "shared_id": shared_id, "error": created.get("error")}
@@ -608,7 +818,7 @@ class SyncEngine:
                 originator="codex-agy-bridge",
                 synced_seq=all_events[-1]["seq"] if all_events else 0,
             )
-            self._trigger_remote_sync()
+            self._trigger_remote_sync(auto_mirror=False)
             return {
                 "ok": True,
                 "status": "created_and_synced",
@@ -616,8 +826,9 @@ class SyncEngine:
                 "target_app": APP_CODEX,
                 "target_native_id": tid,
                 "delta_stats": stats,
+                "mirror": created.get("mirror"),
                 "resume_command": f"codex resume {tid}",
-                "hint": f"Created Codex thread '⇄ {title}' (#{short_id(tid)}) on {self.store.device['device_name']}.",
+                "hint": f"Created Codex thread '⇄ {title}' (#{short_id(tid)}) on {self.store.device['device_name']} with native mirrored chat bubbles.",
             }
 
         combined_prompt = (
