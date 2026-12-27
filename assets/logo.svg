@@ -1,17 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <linearGradient id="bg-ring" x1="36" y1="36" x2="220" y2="220" gradientUnits="userSpaceOnUse">
+    <linearGradient id="frame-grad" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
       <stop offset="100%" stop-color="#3B82F6"/>
     </linearGradient>
+    <linearGradient id="codex-bg" x1="40" y1="68" x2="118" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="agy-bg" x1="138" y1="68" x2="216" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.06"/>
+    </linearGradient>
   </defs>
-  <rect x="26" y="26" width="204" height="204" rx="46" stroke="url(#bg-ring)" stroke-width="14" fill="none"/>
-  <!-- Left Node (Codex Emerald) -->
-  <circle cx="80" cy="128" r="24" fill="#10B981"/>
-  <!-- Right Node (Antigravity Cobalt) -->
-  <circle cx="176" cy="128" r="24" fill="#3B82F6"/>
-  <!-- Upper Right Arrow -->
-  <path d="M106 106H156M144 92L158 106L144 120" stroke="#10B981" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Lower Left Arrow -->
-  <path d="M150 150H100M112 136L98 150L112 164" stroke="#3B82F6" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Outer Precision Frame -->
+  <rect x="22" y="22" width="212" height="212" rx="50" stroke="url(#frame-grad)" stroke-width="11" fill="none"/>
+
+  <!-- Left Emblem: OpenAI Codex Hexagonal Terminal -->
+  <rect x="44" y="74" width="72" height="72" rx="18" fill="url(#codex-bg)" stroke="#10B981" stroke-width="5"/>
+  <path d="M80 87L100 98.5V121.5L80 133L60 121.5V98.5L80 87Z" stroke="#10B981" stroke-width="5.5" stroke-linejoin="round"/>
+  <path d="M70.5 104L78.5 110.5L70.5 117M81.5 117H90.5" stroke="#10B981" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Right Emblem: Google Antigravity Levitation Delta -->
+  <rect x="140" y="74" width="72" height="72" rx="18" fill="url(#agy-bg)" stroke="#3B82F6" stroke-width="5"/>
+  <path d="M176 89L195.5 131H185.5L176 109.5L166.5 131H156.5L176 89Z" fill="#3B82F6"/>
+  <path d="M161 122C169.5 116 182.5 116 191 122" stroke="#60A5FA" stroke-width="5" stroke-linecap="round"/>
+
+  <!-- Bidirectional Sync Bridge Rails -->
+  <path d="M68 176H188" stroke="url(#frame-grad)" stroke-width="9" stroke-linecap="round"/>
+  <path d="M174 162L189 176L174 190" stroke="#3B82F6" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M82 162L67 176L82 190" stroke="#10B981" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

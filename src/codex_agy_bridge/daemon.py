@@ -9,6 +9,7 @@ import secrets
 import signal
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -102,6 +103,8 @@ class BridgeDaemon:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._sync_stop = threading.Event()
+        self._auto_sync_kick = threading.Event()
+        self._auto_sync_running = False
         self._sync_thread: Optional[threading.Thread] = None
 
     def _sync_token(self) -> str:
@@ -247,6 +250,7 @@ class BridgeDaemon:
                             "remote_mode": remote_cfg.mode,
                             "mirror_codex_native": daemon.config.mirror_codex_native,
                             "agy_live_push": daemon.config.agy_live_push,
+                            "auto_sync": daemon.engine.get_auto_sync_status(running=daemon._auto_sync_running),
                         },
                     )
                     return
@@ -259,6 +263,11 @@ class BridgeDaemon:
                     limit = int((qs.get("limit") or ["100"])[0])
                     projs = daemon.engine.list_projects(limit=limit)
                     self._send_json(HTTPStatus.OK, {"ok": True, "projects": projs})
+                    return
+
+                if path == "/api/auto_sync":
+                    st = daemon.engine.get_auto_sync_status(running=daemon._auto_sync_running)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **st})
                     return
 
                 if path == "/api/sessions":
@@ -475,6 +484,27 @@ class BridgeDaemon:
                         self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                         return
 
+                    if path == "/api/auto_sync":
+                        enabled = body.get("enabled") if "enabled" in body else None
+                        interval_sec = body.get("interval_sec") if "interval_sec" in body else None
+                        max_projects = body.get("max_projects") if "max_projects" in body else None
+                        max_per_project = body.get("max_per_project") if "max_per_project" in body else None
+                        run_now = bool(body.get("run_now", False))
+                        st = daemon.engine.configure_auto_sync(
+                            enabled=enabled,
+                            interval_sec=interval_sec,
+                            max_projects=max_projects,
+                            max_per_project=max_per_project,
+                        )
+                        if st.get("enabled") or run_now:
+                            daemon._auto_sync_kick.set()
+                        daemon.broadcaster.publish(
+                            "auto_sync_changed",
+                            {**st, "running": daemon._auto_sync_running},
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, **st})
+                        return
+
                     if path == "/api/hooks/passive_sync":
                         res = daemon.engine.prepare_passive_sync(
                             app_kind=str(body["app_kind"]),
@@ -619,10 +649,16 @@ class BridgeDaemon:
         return self.port
 
     def _bg_sync_loop(self) -> None:
+        last_remote_ts = 0.0
+        last_auto_ts = 0.0
         while not self._sync_stop.is_set():
             cfg = self.config.load_remote_config()
-            interval = max(1.0, float(cfg.sync_interval_sec or 5.0))
-            if cfg.mode == "spoke" or cfg.sync_dir:
+            now_mono = time.monotonic()
+
+            # 1. Cross-device Hub/Folder background sync
+            remote_interval = max(1.0, float(cfg.sync_interval_sec or 5.0))
+            if (cfg.mode == "spoke" or cfg.sync_dir) and (now_mono - last_remote_ts >= remote_interval):
+                last_remote_ts = now_mono
                 try:
                     res = self.engine.remote.sync_once()
                     pulled_ev = int(((res.get("hub") or {}).get("pulled") or {}).get("events_inserted") or 0)
@@ -637,7 +673,41 @@ class BridgeDaemon:
                         )
                 except Exception:
                     pass
-            self._sync_stop.wait(interval)
+
+            # 2. Hands-free Auto-Sync (automatically syncs projects + sessions across Codex & Antigravity!)
+            kicked = self._auto_sync_kick.is_set()
+            auto_interval = max(5.0, float(cfg.auto_sync_interval_sec or 20.0))
+            auto_due = (self.config.auto_sync_enabled and (now_mono - last_auto_ts >= auto_interval)) or kicked
+            if auto_due:
+                self._auto_sync_kick.clear()
+                last_auto_ts = now_mono
+                self._auto_sync_running = True
+                self.broadcaster.publish(
+                    "auto_sync_changed",
+                    self.engine.get_auto_sync_status(running=True),
+                )
+                try:
+                    ares = self.engine.run_auto_sync_pass()
+                    sm = ares.get("summary") or {}
+                    changed = (
+                        int(sm.get("to_codex") or 0)
+                        + int(sm.get("to_antigravity") or 0)
+                        + int(sm.get("mirrored_sessions") or 0)
+                    )
+                    if changed > 0:
+                        self.broadcaster.publish("state_changed", {"action": "auto_sync", "summary": sm})
+                except Exception:
+                    pass
+                finally:
+                    self._auto_sync_running = False
+                    self.broadcaster.publish(
+                        "auto_sync_changed",
+                        self.engine.get_auto_sync_status(running=False),
+                    )
+
+            # Wait up to 1.5s or wake immediately when user toggles Auto-Sync ON
+            if self._auto_sync_kick.wait(timeout=1.5):
+                continue
 
     def _start_bg_sync_if_enabled(self) -> None:
         if not self.enable_bg_sync:

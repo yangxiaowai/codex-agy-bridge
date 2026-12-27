@@ -150,6 +150,10 @@ class RemoteSyncConfig:
     offline_lock_policy: str = "local_fallback"  # "local_fallback" | "fail_closed"
     mirror_codex_native: bool = True
     agy_live_push: bool = False
+    auto_sync: bool = False
+    auto_sync_interval_sec: float = 20.0
+    auto_sync_max_projects: int = 12
+    auto_sync_max_per_project: int = 15
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -164,6 +168,10 @@ class RemoteSyncConfig:
             "offline_lock_policy": self.offline_lock_policy,
             "mirror_codex_native": self.mirror_codex_native,
             "agy_live_push": self.agy_live_push,
+            "auto_sync": self.auto_sync,
+            "auto_sync_interval_sec": self.auto_sync_interval_sec,
+            "auto_sync_max_projects": self.auto_sync_max_projects,
+            "auto_sync_max_per_project": self.auto_sync_max_per_project,
         }
 
     @classmethod
@@ -180,6 +188,10 @@ class RemoteSyncConfig:
             offline_lock_policy=str(data.get("offline_lock_policy") or "local_fallback"),
             mirror_codex_native=bool(data.get("mirror_codex_native", True)),
             agy_live_push=bool(data.get("agy_live_push", False)),
+            auto_sync=bool(data.get("auto_sync", False)),
+            auto_sync_interval_sec=max(5.0, float(data.get("auto_sync_interval_sec") or 20.0)),
+            auto_sync_max_projects=max(1, int(data.get("auto_sync_max_projects") or 12)),
+            auto_sync_max_per_project=max(1, int(data.get("auto_sync_max_per_project") or 15)),
         )
 
 
@@ -238,6 +250,18 @@ class BridgeConfig:
     device_name_override: Optional[str] = None
     mirror_codex_native_override: Optional[bool] = None
     agy_live_push_override: Optional[bool] = None
+    auto_sync_override: Optional[bool] = None
+
+    @property
+    def auto_sync_enabled(self) -> bool:
+        if self.auto_sync_override is not None:
+            return self.auto_sync_override
+        env_val = os.environ.get("CODEX_AGY_BRIDGE_AUTO_SYNC", "").strip().lower()
+        if env_val in ("1", "true", "yes", "on"):
+            return True
+        if env_val in ("0", "false", "no", "off"):
+            return False
+        return self.load_remote_config().auto_sync
 
     @property
     def mirror_codex_native(self) -> bool:

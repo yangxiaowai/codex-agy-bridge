@@ -157,6 +157,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sp.add_argument("--dry-run", action="store_true", help="Preview conversations to sync without mutating anything")
     p_sp.add_argument("--json", action="store_true")
 
+    # auto-sync (hands-free continuous project & session sync)
+    p_as = sub.add_parser("auto-sync", help="Enable, disable, inspect, or run hands-free automatic project & session sync")
+    p_as.add_argument("action", nargs="?", choices=["on", "off", "status", "run"], default="status")
+    p_as.add_argument("--interval", type=float, default=None, help="Sync sweep interval in seconds (default 20)")
+    p_as.add_argument("--max-projects", type=int, default=None, help="Max active projects per sweep (default 12)")
+    p_as.add_argument("--limit", type=int, default=None, help="Max conversations per project (default 15)")
+
     # mirror (direct native in-chat mirroring)
     p_mir = sub.add_parser("mirror", help="Mirror peer turns directly into local native Codex/Antigravity chats or configure mirror settings")
     p_mir.add_argument("--shared-id", default=None, help="Specific shared_id to mirror (defaults to all pending local sessions)")
@@ -315,7 +322,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  UI Bundle   : {res['ui_bundle'] or 'MISSING'}")
             print(f"  Codex       : bin={res['codex']['binary']} | state_db={res['codex']['state_db_readable']} | hooks={res['codex']['hooks_registered']} | mcp={res['codex']['mcp_registered']}")
             print(f"  Antigravity : agentapi={res['antigravity']['agentapi']} | summaries_db={res['antigravity']['summaries_db_readable']} | plugin={res['antigravity']['plugin_installed']}")
-            print(f"  Native Sync : codex_rollout={'ON' if config.mirror_codex_native else 'OFF'} | agy_in_chat=ON (live_push={'ON' if config.agy_live_push else 'on-next-turn'})")
+            print(f"  Native Sync : codex_rollout={'ON' if config.mirror_codex_native else 'OFF'} | agy_in_chat=ON (live_push={'ON' if config.agy_live_push else 'on-next-turn'}) | auto_sync={'ON' if config.auto_sync_enabled else 'OFF'}")
             d = res["daemon"]
             print(f"  Daemon      : {'ONLINE ' + str((d['info'] or {}).get('port')) if d['online'] else 'offline (hooks use direct SQLite fallback)'}")
         return 0
@@ -512,6 +519,39 @@ def main(argv: Optional[List[str]] = None) -> int:
             for err in res.get("errors") or []:
                 print(f"    ! error ({err.get('step')}): {err.get('error')}")
         return 0 if res.get("ok") else 1
+
+    if args.cmd == "auto-sync":
+        if args.action == "status":
+            daemon_res = DaemonClient(config).request("GET", "/api/auto_sync", timeout=3.0)
+            st = daemon_res or {"ok": True, **engine.get_auto_sync_status()}
+            _print_json(st)
+            return 0
+        if args.action == "run":
+            daemon_res = DaemonClient(config).request("POST", "/api/auto_sync", body={"run_now": True}, timeout=15.0)
+            res = daemon_res or engine.run_auto_sync_pass(max_projects=args.max_projects, max_per_project=args.limit)
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        enabled = args.action == "on"
+        payload: dict = {"enabled": enabled, "run_now": enabled}
+        if args.interval is not None:
+            payload["interval_sec"] = args.interval
+        if args.max_projects is not None:
+            payload["max_projects"] = args.max_projects
+        if args.limit is not None:
+            payload["max_per_project"] = args.limit
+        daemon_res = DaemonClient(config).request("POST", "/api/auto_sync", body=payload, timeout=15.0)
+        if daemon_res:
+            res = daemon_res
+        else:
+            st = engine.configure_auto_sync(
+                enabled=enabled,
+                interval_sec=args.interval,
+                max_projects=args.max_projects,
+                max_per_project=args.limit,
+            )
+            res = {"ok": True, **st}
+        _print_json(res)
+        return 0
 
     if args.cmd == "mirror":
         if args.codex_native is not None or args.agy_live_push is not None:

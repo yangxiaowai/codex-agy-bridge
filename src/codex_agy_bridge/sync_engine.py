@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import APP_ANTIGRAVITY, APP_CODEX, VALID_APPS
@@ -20,7 +23,7 @@ from .security import (
     short_id,
     strip_origin_title_prefix,
 )
-from .store import BridgeStore
+from .store import BridgeStore, now_ms
 
 
 class SyncEngine:
@@ -46,6 +49,7 @@ class SyncEngine:
             native_active_probe=self._probe_native_active,
             remote=self.remote,
         )
+        self._auto_sync_lock = threading.Lock()
 
     def _probe_native_active(self, app_kind: str, native_id: str) -> Optional[bool]:
         if app_kind == APP_CODEX:
@@ -143,6 +147,7 @@ class SyncEngine:
                 "has_folder_sync": bool(remote_cfg.sync_dir),
                 "local_device": self.store.device,
             },
+            "auto_sync": self.get_auto_sync_status(),
             "summary": {
                 "shared_count": len(shared_enriched),
                 "codex_count": len(codex_threads),
@@ -1077,6 +1082,161 @@ class SyncEngine:
                 "errors": len(errors),
             },
         }
+
+    # ------------------------------------------------------------------
+    # Hands-Free Auto-Sync (Automatic Continuous Project & Session Sync)
+    # ------------------------------------------------------------------
+
+    def get_auto_sync_status(self, running: bool = False) -> Dict[str, Any]:
+        rcfg = self.config.load_remote_config()
+        last_raw = self.store.get_meta("auto_sync_last_state", "")
+        last_state: Dict[str, Any] = {}
+        if last_raw:
+            try:
+                loaded = json.loads(last_raw)
+                if isinstance(loaded, dict):
+                    last_state = loaded
+            except json.JSONDecodeError:
+                pass
+        return {
+            "enabled": self.config.auto_sync_enabled,
+            "running": running,
+            "interval_sec": rcfg.auto_sync_interval_sec,
+            "max_projects": rcfg.auto_sync_max_projects,
+            "max_per_project": rcfg.auto_sync_max_per_project,
+            "last_run_ms": int(last_state.get("last_run_ms") or 0),
+            "last_summary": last_state.get("summary") or {},
+        }
+
+    def configure_auto_sync(
+        self,
+        enabled: Optional[bool] = None,
+        interval_sec: Optional[float] = None,
+        max_projects: Optional[int] = None,
+        max_per_project: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        rcfg = self.config.load_remote_config()
+        if enabled is not None:
+            rcfg.auto_sync = bool(enabled)
+            self.config.auto_sync_override = None
+        if interval_sec is not None:
+            rcfg.auto_sync_interval_sec = max(5.0, float(interval_sec))
+        if max_projects is not None:
+            rcfg.auto_sync_max_projects = max(1, min(100, int(max_projects)))
+        if max_per_project is not None:
+            rcfg.auto_sync_max_per_project = max(1, min(100, int(max_per_project)))
+        self.config.save_remote_config(rcfg)
+        return self.get_auto_sync_status()
+
+    def run_auto_sync_pass(
+        self,
+        max_projects: Optional[int] = None,
+        max_per_project: Optional[int] = None,
+        push_agy: bool = False,
+    ) -> Dict[str, Any]:
+        """Run one idempotent, zero-token auto-sync sweep across all active projects & sessions.
+
+        When Auto-Sync is enabled, this runs automatically in the background daemon:
+        1. Pulls remote multi-device snapshots (if Hub/Folder sync configured).
+        2. Persists all merged shared projects (same folder / same Git repo / same name).
+        3. Syncs any active project that has unbound Codex/Antigravity conversations or behind sessions.
+        4. Mirrors pending turns natively and updates dynamic `[Codex]` / `[AGY]` / `[Codex·AGY]` badges.
+        """
+        if not self._auto_sync_lock.acquire(blocking=False):
+            return {"ok": True, "skipped": True, "reason": "auto-sync already running"}
+        try:
+            rcfg = self.config.load_remote_config()
+            proj_cap = int(max_projects or rcfg.auto_sync_max_projects or 12)
+            per_proj_cap = int(max_per_project or rcfg.auto_sync_max_per_project or 15)
+
+            remote_res = self._trigger_remote_sync(auto_mirror=False)
+            projects = self.list_projects(limit=max(proj_cap * 2, 30))
+
+            projects_synced = 0
+            total_to_codex = 0
+            total_to_agy = 0
+            total_refreshed = 0
+            total_errors = 0
+
+            synced_project_budget = 0
+            for p in projects:
+                if synced_project_budget >= proj_cap:
+                    break
+                roots = p.get("workspace_paths") or ([p["workspace_path"]] if p.get("workspace_path") else [])
+                # Only auto-sync projects that exist on this machine's disk or already have shared sessions
+                has_local_root = any(r and os.path.isdir(r) for r in roots)
+                if not has_local_root and int(p.get("shared_count") or 0) == 0:
+                    continue
+
+                # Always persist merged project metadata so both apps & devices share it
+                self.store.upsert_shared_project(
+                    {
+                        "project_key": p["project_key"],
+                        "display_name": p["display_name"],
+                        "codex_name": p.get("codex_name", ""),
+                        "agy_name": p.get("agy_name", ""),
+                        "codex_project_id": p.get("codex_project_id", ""),
+                        "agy_project_id": p.get("agy_project_id", ""),
+                        "workspace_paths": roots,
+                        "repo_fingerprint": p.get("repo_fingerprint", ""),
+                        "contributing_apps": p.get("contributing_apps") or [],
+                    }
+                )
+
+                needs_work = (
+                    int(p.get("codex_unbound") or 0) > 0
+                    or int(p.get("antigravity_unbound") or 0) > 0
+                    or int(p.get("shared_count") or 0) > 0
+                )
+                if not needs_work:
+                    continue
+
+                synced_project_budget += 1
+                sres = self.sync_project(
+                    project_key=p["project_key"],
+                    workspace_path=p.get("workspace_path") or "",
+                    direction="both",
+                    limit=per_proj_cap,
+                    push_agy=push_agy or self.config.agy_live_push,
+                )
+                sm = sres.get("summary") or {}
+                to_cx = int(sm.get("to_codex") or 0)
+                to_ag = int(sm.get("to_antigravity") or 0)
+                ref = int(sm.get("refreshed") or 0)
+                errs = int(sm.get("errors") or 0)
+                if to_cx > 0 or to_ag > 0 or ref > 0:
+                    projects_synced += 1
+                total_to_codex += to_cx
+                total_to_agy += to_ag
+                total_refreshed += ref
+                total_errors += errs
+
+            mirror_res = self.mirror_all_pending_local_peers(force_agy_push=push_agy)
+            for s in self.store.list_shared_sessions(limit=100):
+                self.sync_session_title_badges(s["shared_id"])
+
+            ts = now_ms()
+            summary = {
+                "projects_checked": synced_project_budget,
+                "projects_synced": projects_synced,
+                "to_codex": total_to_codex,
+                "to_antigravity": total_to_agy,
+                "refreshed": total_refreshed,
+                "mirrored_sessions": len(mirror_res.get("results") or []),
+                "errors": total_errors,
+            }
+            self.store.set_meta(
+                "auto_sync_last_state",
+                json.dumps({"last_run_ms": ts, "summary": summary}, ensure_ascii=False),
+            )
+            return {
+                "ok": True,
+                "last_run_ms": ts,
+                "summary": summary,
+                "remote": remote_res,
+            }
+        finally:
+            self._auto_sync_lock.release()
 
     # ------------------------------------------------------------------
     # Direct Native In-Chat Mirroring (Codex Rollout + Optional AGY Live Push)

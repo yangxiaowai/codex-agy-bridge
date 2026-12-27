@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Hands-Free `Auto-Sync` Mode & Redesigned Studio Console UI**:
+  - Added continuous background `Auto-Sync` toggle (`remote.json` `auto_sync`, daemon `/api/auto_sync`, MCP `bridge_auto_sync`, CLI `auto-sync on|off|status|run`, and real-time SSE `auto_sync_changed` updates) that automatically keeps shared projects and conversations synchronized across both apps at zero LLM token cost.
+  - Redesigned the Session Bridge Console UI (`ui-src/` → `ui/app.html`) with an accessible `Auto-Sync` pill switch, live telemetry ribbon, dedicated **Projects** tab, inline SVG icon sprite (crisp **Codex** hexagonal terminal & **Antigravity** levitation delta icons everywhere — replacing all colored dots), and updated `assets/logo.svg` & README preview SVGs.
 - **Federated Shared Projects & Sleek Codex / Antigravity Mini Icons (Schema v3)**:
   - Persisted `shared_projects` table replicated across Hub-Spoke / Folder multi-device sync, with Union-Find merging across **same folder path**, **same Git `repo_fingerprint`**, and **same project name**.
   - Smart display naming: identical project names show a single shared name; same folder with different Codex vs Antigravity names displays both app-specific names side-by-side with each app's mini icon.

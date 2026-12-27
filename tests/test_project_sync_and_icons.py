@@ -350,6 +350,81 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
         self.assertIn(("cx-alpha-1", "[Codex·AGY] 设计主图 Fig.1"), renamed_codex)
         self.assertIn((mirrored_agy_cid, "[Codex·AGY] 设计主图 Fig.1"), renamed_agy)
 
+    def test_auto_sync_toggle_daemon_api_and_sweep(self) -> None:
+        import urllib.request
+        from codex_agy_bridge.daemon import BridgeDaemon
+
+        _seed_codex_state_and_rollout(
+            self.cfg.codex_home,
+            [("cx-auto-1", "自动同步测试线程", str(self.proj_a), "测试自动同步")],
+        )
+        _seed_agy_summaries(
+            self.cfg.agy_home,
+            [("ag-auto-1", "自动同步测试对话", str(self.proj_a), "proj-auto-uuid")],
+        )
+        _write_agy_transcript(self.cfg.agy_home, "ag-auto-1", [("你好", "自动同步已就绪")])
+
+        created_cx: list[str] = []
+        created_ag: list[str] = []
+
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.codex, "ensure_project", return_value={"ok": True, "project_id": "cx-p-auto"}),
+            mock.patch.object(
+                self.engine.codex,
+                "create_thread_with_context",
+                side_effect=lambda **kw: (created_cx.append(kw["title"]), {"ok": True, "thread_id": f"cx-new-{len(created_cx)}"})[1],
+            ),
+            mock.patch.object(
+                self.engine.agy,
+                "create_conversation",
+                side_effect=lambda **kw: (created_ag.append(kw["title"]), {"ok": True, "conversation_id": f"ag-new-{len(created_ag)}"})[1],
+            ),
+            mock.patch.object(self.engine.codex, "set_thread_name", return_value={"ok": True}),
+            mock.patch.object(self.engine.agy, "update_conversation_title", return_value=True),
+        ):
+            # 1. Configure Auto-Sync ON & run sweep
+            st = self.engine.configure_auto_sync(enabled=True, interval_sec=12.0)
+            self.assertTrue(st["enabled"])
+            self.assertEqual(st["interval_sec"], 12.0)
+
+            pass_res = self.engine.run_auto_sync_pass()
+            self.assertTrue(pass_res["ok"])
+            self.assertEqual(pass_res["summary"]["to_codex"], 1)
+            self.assertEqual(pass_res["summary"]["to_antigravity"], 1)
+            self.assertEqual(created_cx[0], "[AGY] 自动同步测试对话")
+            self.assertEqual(created_ag[0], "[Codex] 自动同步测试线程")
+            # Merged shared project persisted!
+            self.assertGreaterEqual(len(self.engine.store.list_saved_shared_projects()), 1)
+
+            # 2. Second sweep is strictly idempotent (0 new duplicates)
+            pass_res2 = self.engine.run_auto_sync_pass()
+            self.assertEqual(pass_res2["summary"]["to_codex"], 0)
+            self.assertEqual(pass_res2["summary"]["to_antigravity"], 0)
+
+            # 3. Verify daemon /api/auto_sync GET + POST toggle
+            daemon = BridgeDaemon(config=self.cfg, engine=self.engine, host="127.0.0.1", port=0, enable_bg_sync=False)
+            port = daemon.start_background()
+            try:
+                headers = {"Authorization": f"Bearer {daemon.token}", "Content-Type": "application/json"}
+                req_get = urllib.request.Request(f"http://127.0.0.1:{port}/api/auto_sync", headers=headers)
+                with urllib.request.urlopen(req_get, timeout=3) as resp:
+                    cur = json.loads(resp.read())
+                self.assertTrue(cur["enabled"])
+                self.assertGreater(cur["last_run_ms"], 0)
+
+                req_off = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/auto_sync",
+                    data=json.dumps({"enabled": False}).encode("utf-8"),
+                    method="POST",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req_off, timeout=3) as resp:
+                    off_res = json.loads(resp.read())
+                self.assertFalse(off_res["enabled"])
+            finally:
+                daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,44 +7,118 @@
     <title>Codex ⇄ Antigravity Session Bridge</title>
   </head>
   <body>
+    <!-- Inline SVG Icon Sprite (per Modern Web Guidance: zero extra requests, crisp at any DPI) -->
+    <svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true">
+      <defs>
+        <symbol id="icon-codex" viewBox="0 0 16 16" fill="none">
+          <path d="M8 1.45 13.6 4.7v6.6L8 14.55 2.4 11.3V4.7L8 1.45Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+          <path d="m5.35 6.15 2.25 1.85-2.25 1.85M8.45 9.85h2.35" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+        <symbol id="icon-agy" viewBox="0 0 16 16" fill="none">
+          <path d="M8 1.85 13.35 13.4h-2.55L8 7.25 5.2 13.4H2.65L8 1.85Z" fill="currentColor"/>
+          <path d="M4.1 10.75c2.3-1.55 5.5-1.55 7.8 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+        </symbol>
+        <symbol id="icon-sync" viewBox="0 0 16 16" fill="none">
+          <path d="M13.2 5.4A5.5 5.5 0 0 0 3.7 4.2M2.8 10.6a5.5 5.5 0 0 0 9.5 1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          <path d="M11.1 5.5h2.4V3.1M4.9 10.5H2.5v2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
+        <symbol id="icon-folder" viewBox="0 0 16 16" fill="none">
+          <path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.3 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+        </symbol>
+        <symbol id="icon-lock" viewBox="0 0 16 16" fill="none">
+          <rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.8" stroke="currentColor" stroke-width="1.35"/>
+          <path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+        </symbol>
+      </defs>
+    </svg>
+
     <div id="app" class="shell">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">⇄</span>
+          <div class="brand-emblem" aria-hidden="true">
+            <span class="app-icon app-icon-codex"><svg><use href="#icon-codex"/></svg></span>
+            <span class="app-icon app-icon-agy"><svg><use href="#icon-agy"/></svg></span>
+          </div>
           <div class="brand-copy">
-            <h1 class="brand-title">Session Bridge</h1>
+            <div class="brand-heading">
+              <h1 class="brand-title">Session Bridge</h1>
+              <span id="conn-pill" class="status-chip">Connecting…</span>
+            </div>
             <p class="brand-sub" id="mode-subtitle">Codex ⇄ Antigravity Federated Console</p>
           </div>
         </div>
+
         <div class="topbar-actions">
-          <span id="device-pill" class="pill pill-muted" title="Connected devices">Local</span>
-          <span id="conn-pill" class="pill pill-muted">Connecting…</span>
-          <button id="btn-sync-now" type="button" class="btn btn-ghost hidden" title="Sync across devices now">⇅ Sync</button>
-          <button id="btn-project-sync-open" type="button" class="btn btn-ghost" title="Sync all conversations under one project">⇄ Project</button>
+          <!-- Hands-Free Auto-Sync Toggle Switch (native <input type="checkbox" switch> + accessible fallback) -->
+          <label class="autosync-pill" id="autosync-pill" for="auto-sync-toggle" title="Automatically sync shared projects and conversations between Codex and Antigravity">
+            <span class="autosync-meta">
+              <span class="autosync-title">Auto-Sync</span>
+              <span class="autosync-sub" id="autosync-sub">OFF</span>
+            </span>
+            <input
+              id="auto-sync-toggle"
+              class="switch-input"
+              type="checkbox"
+              switch
+              role="switch"
+              aria-label="Toggle automatic bidirectional project and session sync"
+            />
+          </label>
+
+          <span id="device-pill" class="pill pill-muted desktop-pill" title="Connected devices">Local</span>
+          <button id="btn-sync-now" type="button" class="btn btn-ghost hidden" title="Sync across devices now">
+            <svg class="btn-ico" aria-hidden="true"><use href="#icon-sync"/></svg><span>Devices</span>
+          </button>
+          <button id="btn-project-sync-open" type="button" class="btn btn-subtle" title="Share & sync conversations under one project">
+            <svg class="btn-ico" aria-hidden="true"><use href="#icon-folder"/></svg><span>Sync Project</span>
+          </button>
           <button id="btn-pair-open" type="button" class="btn btn-primary">+ Pair</button>
-          <button id="btn-refresh" type="button" class="btn btn-ghost" title="Refresh sessions">↻</button>
+          <button id="btn-refresh" type="button" class="btn btn-icon-only" title="Refresh sessions" aria-label="Refresh sessions">
+            <svg class="btn-ico" aria-hidden="true"><use href="#icon-sync"/></svg>
+          </button>
         </div>
       </header>
 
+      <!-- Live Sync & Telemetry Strip -->
+      <div class="telemetry-strip" aria-label="Sync summary">
+        <div class="metric-item">
+          <span class="metric-label">Projects</span>
+          <strong class="metric-value" id="stat-projects">0</strong>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Shared</span>
+          <strong class="metric-value" id="stat-shared">0</strong>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">Locks</span>
+          <strong class="metric-value" id="stat-locks">0</strong>
+        </div>
+        <div class="metric-spacer"></div>
+        <div class="autosync-status-line" id="autosync-status-line">
+          <span id="autosync-detail">Manual mode — toggle Auto-Sync to sync projects &amp; chats automatically</span>
+          <button id="btn-autosync-run" type="button" class="btn btn-ghost btn-xs" title="Run one full project & session sync sweep now">Run Sweep</button>
+        </div>
+      </div>
+
       <div class="workspace" id="workspace">
-        <aside class="rail" aria-label="Sessions">
+        <aside class="rail" aria-label="Sessions and Projects">
           <div class="rail-controls">
             <input
               id="search-input"
               class="search-input"
               type="search"
-              placeholder="Filter title, workspace, or #id…"
-              aria-label="Filter sessions"
+              placeholder="Search projects, sessions, or #id…"
+              aria-label="Filter sessions and projects"
             />
-            <select id="workspace-filter" class="workspace-select" aria-label="Filter by project">
-              <option value="">All Projects / Workspaces</option>
+            <select id="workspace-filter" class="workspace-select" aria-label="Filter by shared project">
+              <option value="">All Shared Projects</option>
             </select>
             <div class="tabs" role="tablist" aria-label="Session categories">
-              <button type="button" class="tab active" data-tab="shared" role="tab" aria-selected="true">
-                Shared <span class="count" id="cnt-shared">0</span>
-              </button>
-              <button type="button" class="tab" data-tab="projects" role="tab" aria-selected="false">
+              <button type="button" class="tab active" data-tab="projects" role="tab" aria-selected="true">
                 Projects <span class="count" id="cnt-projects">0</span>
+              </button>
+              <button type="button" class="tab" data-tab="shared" role="tab" aria-selected="false">
+                Shared <span class="count" id="cnt-shared">0</span>
               </button>
               <button type="button" class="tab" data-tab="codex" role="tab" aria-selected="false">
                 Codex <span class="count" id="cnt-codex">0</span>
@@ -59,28 +133,35 @@
 
         <main class="stage" aria-label="Timeline and Controls">
           <div id="empty-stage" class="empty-stage">
-            <div class="empty-glyph" aria-hidden="true">⇄</div>
-            <h2>Select a session to inspect or bridge</h2>
+            <div class="empty-emblem" aria-hidden="true">
+              <span class="app-icon app-icon-lg app-icon-codex"><svg><use href="#icon-codex"/></svg></span>
+              <span class="empty-arrow">⇄</span>
+              <span class="app-icon app-icon-lg app-icon-agy"><svg><use href="#icon-agy"/></svg></span>
+            </div>
+            <h2>Unified Codex &amp; Antigravity Workspace</h2>
             <p>
-              Browse unified timelines across Codex and Antigravity, inspect SSH-style exclusive
-              write locks, or pair two conversations for automatic incremental sync.
+              Turn on <strong>Auto-Sync</strong> to continuously merge shared projects and mirror
+              conversations across both apps — or pick any project or conversation on the left.
             </p>
-            <button id="btn-empty-pair" type="button" class="btn btn-primary">Pair Codex ⇄ Antigravity Session</button>
+            <div class="empty-actions">
+              <button id="btn-empty-autosync" type="button" class="btn btn-primary">Enable Auto-Sync</button>
+              <button id="btn-empty-pair" type="button" class="btn btn-subtle">Pair Single Session</button>
+            </div>
           </div>
 
           <section id="detail-stage" class="detail-stage hidden">
             <div class="detail-head">
               <div class="detail-title-row">
                 <div class="detail-title-group">
-                  <button id="btn-back-mobile" type="button" class="btn btn-ghost btn-sm mobile-only">← Sessions</button>
+                  <button id="btn-back-mobile" type="button" class="btn btn-ghost btn-sm mobile-only">← Back</button>
                   <h2 id="detail-title" class="detail-title">Session</h2>
                 </div>
                 <div id="detail-peers" class="peer-strip"></div>
               </div>
               <div id="lock-bar" class="lock-bar lock-idle">
                 <div class="lock-info">
-                  <span class="lock-led" aria-hidden="true"></span>
-                  <span id="lock-text">Write lock: Idle — both apps ready</span>
+                  <svg class="lock-ico" aria-hidden="true"><use href="#icon-lock"/></svg>
+                  <span id="lock-text">Write lock: Idle — safe to continue in either app</span>
                 </div>
                 <div class="lock-actions" id="lock-actions"></div>
               </div>
@@ -92,10 +173,12 @@
               <div class="dock-top">
                 <div class="dock-targets" role="group" aria-label="Target runtime">
                   <button type="button" class="target-btn active" data-target="codex">
-                    <span class="dot dot-codex"></span>Continue in Codex
+                    <span class="app-icon app-icon-sm app-icon-codex"><svg><use href="#icon-codex"/></svg></span>
+                    <span>Continue in Codex</span>
                   </button>
                   <button type="button" class="target-btn" data-target="antigravity">
-                    <span class="dot dot-agy"></span>Continue in Antigravity
+                    <span class="app-icon app-icon-sm app-icon-agy"><svg><use href="#icon-agy"/></svg></span>
+                    <span>Continue in Antigravity</span>
                   </button>
                 </div>
                 <div class="dock-extras" id="dock-extras"></div>
@@ -104,7 +187,7 @@
                 <textarea
                   id="prompt-input"
                   rows="2"
-                  placeholder="Optional continuation prompt (or leave blank to sync context / create linked session)…"
+                  placeholder="Optional continuation prompt (Cmd/Ctrl+Enter to switch & sync, or leave blank to sync context)…"
                 ></textarea>
                 <div class="dock-send-col">
                   <button id="btn-handoff" type="button" class="btn btn-primary">Switch &amp; Sync</button>
@@ -123,7 +206,7 @@
       <h1 id="pair-dialog-title" class="dialog-title">Pair Shared Session</h1>
       <p class="dialog-desc">
         Link a Codex thread and/or an Antigravity conversation into one federated session with
-        automatic delta sync and exclusive write locking.
+        native in-chat mirroring and exclusive write locking.
       </p>
       <form id="pair-form" method="dialog" class="dialog-form">
         <label class="field">
@@ -140,7 +223,7 @@
         </label>
         <div class="dialog-footer">
           <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
-          <button type="submit" value="confirm" class="btn btn-primary">Bind &amp; Harvest</button>
+          <button type="submit" value="confirm" class="btn btn-primary">Bind &amp; Mirror</button>
         </div>
       </form>
     </dialog>
@@ -149,8 +232,8 @@
     <dialog id="project-sync-dialog" closedby="any" aria-labelledby="project-sync-title">
       <h1 id="project-sync-title" class="dialog-title">Share &amp; Sync Project</h1>
       <p class="dialog-desc">
-        Merge and sync conversations across Codex and Antigravity for a shared project. Projects
-        with the same folder or name merge automatically; titles carry [Codex], [AGY], or [Codex·AGY].
+        Merge and sync conversations across Codex and Antigravity for a shared project. Same folder
+        or same project name merges automatically; native titles show [Codex], [AGY], or [Codex·AGY].
       </p>
       <form id="project-sync-form" method="dialog" class="dialog-form">
         <label class="field">

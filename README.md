@@ -48,6 +48,8 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 
 ## Key Features
 
+- **Hands-Free Auto-Sync Toggle (`Auto-Sync` ON/OFF)**:
+  - Flip **Auto-Sync** ON in the Console header (or run `./bin/codex-agy-bridge auto-sync on` / MCP `bridge_auto_sync`) to continuously synchronize merged projects and conversations across Codex and Antigravity in the background (default every 20 s, zero LLM tokens, strictly idempotent, skips writer-locked Codex threads).
 - **Federated Shared Projects & Sleek Codex/Antigravity Mini Icons**:
   - Automatically discovers and merges projects across Codex (`projects` / `project_roots` + `project/create`) and Antigravity (`project_id` + workspaces) using three rules: **same folder path**, **same Git `repo_fingerprint`**, or **same project name**.
   - **Smart Name Display**: When both apps share the same project name, displays that single name; when the same folder has different names in Codex vs Antigravity, displays **both app-specific names** side-by-side with each app's mini icon.
@@ -208,6 +210,10 @@ flowchart TB
 ./bin/codex-agy-bridge lock steal <shared_id> --app codex --id <thread_id>
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "Run pytest after finishing"
 
+# Hands-free continuous auto-sync (toggleable in Console UI too)
+./bin/codex-agy-bridge auto-sync on [--interval 20] [--limit 15]
+./bin/codex-agy-bridge auto-sync status|run|off
+
 # Federated shared projects (merge by folder, Git repo, or same name; sync by path or name)
 ./bin/codex-agy-bridge projects
 ./bin/codex-agy-bridge sync-project "MyProject" --dry-run
@@ -239,6 +245,7 @@ flowchart TB
 | `bridge_read_timeline` | Reads origin-badged merged events with `after_seq`/`before_seq` pagination |
 | `bridge_bind_sessions` / `bridge_unbind_session` | Pairs or unpairs native sessions into a federated `SharedSession` |
 | `bridge_handoff` | Switches and syncs context to Codex (with native chat bubbles) or Antigravity (respects locks or queues safely) |
+| `bridge_auto_sync` | Inspects or toggles hands-free background Auto-Sync for all shared projects & sessions |
 | `bridge_list_projects` / `bridge_sync_project` | Lists merged shared projects (same folder or same name) and syncs all project conversations with `[Codex]` / `[AGY]` / `[Codex·AGY]` tags |
 | `bridge_mirror_now` | Immediately mirrors unsynced peer messages into local native Codex threads (and optionally live-pushes to Antigravity) |
 | `bridge_lock_control` | Inspects, acquires, releases, or force-steals exclusive write leases |

@@ -113,11 +113,30 @@ interface BridgeEvent {
   created_at_ms: number;
 }
 
+interface AutoSyncStatus {
+  enabled: boolean;
+  running?: boolean;
+  interval_sec?: number;
+  max_projects?: number;
+  max_per_project?: number;
+  last_run_ms?: number;
+  last_summary?: {
+    projects_checked?: number;
+    projects_synced?: number;
+    to_codex?: number;
+    to_antigravity?: number;
+    refreshed?: number;
+    mirrored_sessions?: number;
+    errors?: number;
+  };
+}
+
 interface SessionsPayload {
   shared_sessions: SharedSession[];
   codex_threads: NativeItem[];
   antigravity_conversations: NativeItem[];
   devices?: PeerDevice[];
+  auto_sync?: AutoSyncStatus;
   remote?: {
     mode: string;
     hub_url?: string;
@@ -242,6 +261,15 @@ async function callBackend(tool: string, args: Record<string, unknown> = {}): Pr
     const r = await fetch('/api/mirror', { method: 'POST', headers, body: JSON.stringify(args) });
     return r.json();
   }
+  if (tool === 'bridge_auto_sync') {
+    const hasWrite = 'enabled' in args || 'run_now' in args || 'interval_sec' in args;
+    const r = await fetch('/api/auto_sync', {
+      method: hasWrite ? 'POST' : 'GET',
+      headers,
+      body: hasWrite ? JSON.stringify(args) : undefined,
+    });
+    return r.json();
+  }
   if (tool === 'bridge_devices') {
     const r = await fetch('/api/devices', { headers });
     return r.json();
@@ -263,10 +291,11 @@ let stateData: SessionsPayload = {
   antigravity_conversations: [],
   summary: { shared_count: 0, codex_count: 0, antigravity_count: 0, locked_count: 0 },
 };
-let activeTab: 'shared' | 'projects' | 'codex' | 'antigravity' = 'shared';
+let activeTab: 'shared' | 'projects' | 'codex' | 'antigravity' = 'projects';
 let searchTerm = '';
 let selectedProjectKey = '';
 let projectsCache: ProjectInfo[] = [];
+let autoSyncState: AutoSyncStatus = { enabled: false, running: false, interval_sec: 20 };
 let selection: Selection | null = null;
 let targetApp: AppKind = 'codex';
 let lastTimelineEvents: BridgeEvent[] = [];
@@ -290,6 +319,11 @@ const dockFeedback = $<HTMLParagraphElement>('dock-feedback');
 const dockExtras = $<HTMLDivElement>('dock-extras');
 const devicePill = $<HTMLSpanElement>('device-pill');
 const btnSyncNow = $<HTMLButtonElement>('btn-sync-now');
+const autoSyncToggle = $<HTMLInputElement>('auto-sync-toggle');
+const autoSyncPill = $<HTMLLabelElement>('autosync-pill');
+const autoSyncSub = $<HTMLSpanElement>('autosync-sub');
+const autoSyncDetail = $<HTMLSpanElement>('autosync-detail');
+const autoSyncStatusLine = $<HTMLDivElement>('autosync-status-line');
 const connPill = $<HTMLSpanElement>('conn-pill');
 const modeSubtitle = $<HTMLParagraphElement>('mode-subtitle');
 const pairDialog = $<HTMLDialogElement>('pair-dialog');
@@ -343,11 +377,52 @@ function el<K extends keyof HTMLElementTagNameMap>(
 // Rendering: Session List
 // ------------------------------------------------------------------
 
+function renderAutoSyncUI(): void {
+  const on = Boolean(autoSyncState.enabled);
+  const running = Boolean(autoSyncState.running);
+  autoSyncToggle.checked = on;
+  autoSyncToggle.setAttribute('aria-checked', String(on));
+  autoSyncPill.classList.toggle('is-on', on);
+  autoSyncStatusLine.classList.toggle('is-syncing', running);
+
+  if (running) {
+    autoSyncSub.textContent = 'SYNCING…';
+  } else if (on) {
+    autoSyncSub.textContent = `ON · ${Math.round(autoSyncState.interval_sec || 20)}s`;
+  } else {
+    autoSyncSub.textContent = 'OFF';
+  }
+
+  const sm = autoSyncState.last_summary || {};
+  const lastMs = autoSyncState.last_run_ms || 0;
+  if (running) {
+    autoSyncDetail.textContent = 'Auto-Sync sweep running across shared projects & sessions…';
+  } else if (on && lastMs > 0) {
+    const counts = `projects ${sm.projects_checked ?? 0} · →Codex ${sm.to_codex ?? 0} · →AGY ${sm.to_antigravity ?? 0}`;
+    autoSyncDetail.textContent = `Auto-Sync ON · last synced ${relTime(lastMs)} (${counts})`;
+  } else if (on) {
+    autoSyncDetail.textContent = `Auto-Sync ON · syncing projects & sessions every ${Math.round(autoSyncState.interval_sec || 20)}s`;
+  } else if (lastMs > 0) {
+    autoSyncDetail.textContent = `Auto-Sync OFF · last sweep ${relTime(lastMs)}`;
+  } else {
+    autoSyncDetail.textContent = 'Auto-Sync OFF — toggle ON to sync all projects & chats automatically';
+  }
+
+  const emptyBtn = document.getElementById('btn-empty-autosync') as HTMLButtonElement | null;
+  if (emptyBtn) {
+    emptyBtn.textContent = on ? 'Auto-Sync Active (Run Sweep)' : 'Enable Auto-Sync';
+  }
+}
+
 function renderCounts(): void {
   $('cnt-shared').textContent = String(stateData.shared_sessions.length);
   $('cnt-projects').textContent = String(projectsCache.length);
   $('cnt-codex').textContent = String(stateData.codex_threads.length);
   $('cnt-agy').textContent = String(stateData.antigravity_conversations.length);
+  $('stat-projects').textContent = String(projectsCache.length);
+  $('stat-shared').textContent = String(stateData.shared_sessions.length);
+  $('stat-locks').textContent = String(stateData.summary?.locked_count ?? 0);
+  renderAutoSyncUI();
 
   const rem = stateData.remote;
   const devs = stateData.devices || [];
@@ -368,36 +443,10 @@ function createAppSvgIcon(kind: AppKind, small = false): HTMLSpanElement {
   const wrap = el('span', `app-icon app-icon-${kind === 'codex' ? 'codex' : 'agy'}${small ? ' app-icon-sm' : ''}`);
   wrap.title = kind === 'codex' ? 'OpenAI Codex' : 'Google Antigravity';
   const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('fill', 'none');
   svg.setAttribute('aria-hidden', 'true');
-
-  if (kind === 'codex') {
-    // Crisp hexagonal terminal glyph representing OpenAI Codex
-    const hex = document.createElementNS(SVG_NS, 'path');
-    hex.setAttribute('d', 'M8 1.6 13.5 4.8v6.4L8 14.4 2.5 11.2V4.8L8 1.6Z');
-    hex.setAttribute('stroke', 'currentColor');
-    hex.setAttribute('stroke-width', '1.35');
-    hex.setAttribute('stroke-linejoin', 'round');
-    const term = document.createElementNS(SVG_NS, 'path');
-    term.setAttribute('d', 'm5.4 6.2 2.2 1.8-2.2 1.8M8.4 9.8h2.4');
-    term.setAttribute('stroke', 'currentColor');
-    term.setAttribute('stroke-width', '1.35');
-    term.setAttribute('stroke-linecap', 'round');
-    term.setAttribute('stroke-linejoin', 'round');
-    svg.append(hex, term);
-  } else {
-    // Crisp ascending delta-arc glyph representing Google Antigravity
-    const delta = document.createElementNS(SVG_NS, 'path');
-    delta.setAttribute('d', 'M8 2 13.2 13.3h-2.55L8 7.3 5.35 13.3H2.8L8 2Z');
-    delta.setAttribute('fill', 'currentColor');
-    const arc = document.createElementNS(SVG_NS, 'path');
-    arc.setAttribute('d', 'M4.2 10.6c2.25-1.5 5.35-1.5 7.6 0');
-    arc.setAttribute('stroke', 'currentColor');
-    arc.setAttribute('stroke-width', '1.3');
-    arc.setAttribute('stroke-linecap', 'round');
-    svg.append(delta, arc);
-  }
+  const use = document.createElementNS(SVG_NS, 'use');
+  use.setAttribute('href', kind === 'codex' ? '#icon-codex' : '#icon-agy');
+  svg.appendChild(use);
   wrap.appendChild(svg);
   return wrap;
 }
@@ -719,9 +768,6 @@ function renderDetail(data: any): void {
         ? sess.contributing_apps
         : Array.from(new Set(((sess.bindings || []) as Binding[]).map((b) => b.app_kind))))
     : [sess.app_kind || (selection?.mode === 'standalone' ? selection.appKind : 'codex')];
-  detailTitleEl.style.display = 'inline-flex';
-  detailTitleEl.style.alignItems = 'center';
-  detailTitleEl.style.gap = '7px';
   detailTitleEl.appendChild(createOriginIcons(detailApps));
   detailTitleEl.appendChild(el('span', '', lastTimelineTitle));
 
@@ -905,13 +951,19 @@ function setTargetApp(app: AppKind): void {
 // ------------------------------------------------------------------
 
 async function refreshAll(): Promise<void> {
-  const [res, projRes] = await Promise.all([
+  const [res, projRes, autoRes] = await Promise.all([
     callBackend('bridge_list_sessions', { limit: 60 }),
     callBackend('bridge_list_projects', { limit: 50 }).catch(() => null),
+    callBackend('bridge_auto_sync', {}).catch(() => null),
   ]);
   if (projRes && Array.isArray(projRes.projects)) {
     projectsCache = projRes.projects;
     renderWorkspaceFilter();
+  }
+  if (autoRes && typeof autoRes.enabled === 'boolean') {
+    autoSyncState = autoRes;
+  } else if (res?.auto_sync) {
+    autoSyncState = res.auto_sync;
   }
   if (res && Array.isArray(res.shared_sessions)) {
     stateData = res;
@@ -926,6 +978,29 @@ async function refreshAll(): Promise<void> {
       const tl = await callBackend('bridge_read_timeline', args);
       if (tl?.ok) renderDetail(tl);
     }
+  }
+}
+
+async function setAutoSync(enabled: boolean, runNow = false): Promise<void> {
+  autoSyncToggle.disabled = true;
+  autoSyncState = { ...autoSyncState, enabled, running: enabled || runNow };
+  renderAutoSyncUI();
+  try {
+    const res = await callBackend('bridge_auto_sync', { enabled, run_now: enabled || runNow });
+    if (res && typeof res.enabled === 'boolean') {
+      autoSyncState = res;
+      renderAutoSyncUI();
+      showToast(
+        enabled
+          ? 'Auto-Sync ON — projects & chats will sync automatically'
+          : 'Auto-Sync paused (manual sync & hooks still active)',
+      );
+      window.setTimeout(() => {
+        refreshAll().catch(() => {});
+      }, 1600);
+    }
+  } finally {
+    autoSyncToggle.disabled = false;
   }
 }
 
@@ -1051,6 +1126,22 @@ function setupEventListeners(): void {
       await refreshAll();
     } finally {
       btnSyncNow.disabled = false;
+    }
+  });
+  autoSyncToggle.addEventListener('change', () => {
+    setAutoSync(autoSyncToggle.checked, autoSyncToggle.checked).catch(() => {});
+  });
+  $('btn-autosync-run').addEventListener('click', async () => {
+    showToast('Running full project & session sync sweep…');
+    await setAutoSync(autoSyncState.enabled, true);
+  });
+  $('btn-empty-autosync').addEventListener('click', async () => {
+    await setAutoSync(true, true);
+  });
+  promptInput.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      runHandoff(false);
     }
   });
   $('btn-project-sync-open').addEventListener('click', openProjectSyncModal);
@@ -1211,7 +1302,7 @@ async function boot(): Promise<void> {
       if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
       connPill.textContent = 'MCP App · Live';
-      connPill.className = 'pill pill-agy';
+      connPill.className = 'status-chip live-agy';
       modeSubtitle.textContent = 'Antigravity Embedded MCP App Console';
       await refreshAll();
       // Poll gently in iframe mode (CSP blocks EventSource)
@@ -1227,7 +1318,7 @@ async function boot(): Promise<void> {
 
   // Standalone Companion Web Console served by BridgeDaemon on 127.0.0.1
   connPill.textContent = 'Daemon SSE · Live';
-  connPill.className = 'pill pill-codex';
+  connPill.className = 'status-chip live-codex';
   modeSubtitle.textContent = 'Standalone Companion Console (Codex / SSH)';
   await refreshAll();
 
@@ -1241,13 +1332,24 @@ async function boot(): Promise<void> {
     es.addEventListener('queue_changed', onChange);
     es.addEventListener('turn_entered', onChange);
     es.addEventListener('turn_exited', onChange);
+    es.addEventListener('auto_sync_changed', (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(ev.data);
+        if (typeof payload.enabled === 'boolean') {
+          autoSyncState = payload;
+          renderAutoSyncUI();
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    });
     es.onerror = () => {
       connPill.textContent = 'Reconnecting…';
-      connPill.className = 'pill pill-locked';
+      connPill.className = 'status-chip';
     };
     es.onopen = () => {
       connPill.textContent = 'Daemon SSE · Live';
-      connPill.className = 'pill pill-codex';
+      connPill.className = 'status-chip live-codex';
     };
   }
 }

@@ -48,6 +48,8 @@
 
 ## 核心特性
 
+- **一键「Auto-Sync 自动同步」开关（零手动干预）**：
+  - 在控制台顶栏一键打开 **`Auto-Sync`** 开关（或执行 `./bin/codex-agy-bridge auto-sync on` / MCP `bridge_auto_sync`），后台守护进程会每隔 20 秒（可调）自动发现并双向同步两边所有活跃项目与会话：零 LLM Token、严格幂等、不抢占正在运行的 Codex 写锁，全程无需再手动点同步！
 - **跨端共享项目自动合并 + Codex / Antigravity 定制矢量小图标**：
   - **智能项目合并**：自动读取 Codex（`projects`/`project_roots` + 官方 `project/create`）与 Antigravity（`project_id` + 工作区目录），按**相同文件夹**、**相同 Git 仓库**或**相同项目名称**自动合并为共享项目（并支持跨 MBP ⇄ Mac mini 同步）：
     - **同目录不同名称**：合并为一个共享项目，并用各自小图标**分别展示两款软件中的不同名字**；
@@ -147,6 +149,7 @@ cd codex-agy-bridge
 ./bin/codex-agy-bridge timeline --shared-id <shared_id>                 # 查看带来源徽章的合流记录
 ./bin/codex-agy-bridge lock inspect|release|steal <shared_id>           # 查看/释放/抢占排他写锁
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "后续指令"    # 锁定期间安全排队
+./bin/codex-agy-bridge auto-sync on|off|status|run                      # 开启/关闭/查看全自动双向同步（也可在界面顶部直接拨动开关）
 ./bin/codex-agy-bridge projects                                         # 查看自动合并后的共享项目列表（支持同目录异名/同名合并）
 ./bin/codex-agy-bridge sync-project [项目路径或名称] [--dry-run]          # 一键共享项目并同步旗下会话，自动打 [Codex]/[AGY]/[Codex·AGY] 微标
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并原生镜像对话气泡到对端

@@ -252,6 +252,23 @@ def _tool_specs() -> List[Dict[str, Any]]:
             },
         },
         {
+            "name": "bridge_auto_sync",
+            "title": "Toggle Auto-Sync",
+            "description": (
+                "Inspect or toggle hands-free Auto-Sync mode. When enabled, the bridge "
+                "continuously syncs shared projects and conversations between Codex and "
+                "Antigravity in the background at zero LLM token cost."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "Turn Auto-Sync on or off."},
+                    "interval_sec": {"type": "number", "description": "Optional sync interval in seconds (min 5)."},
+                    "run_now": {"type": "boolean", "default": False, "description": "Trigger an immediate pass now."},
+                },
+            },
+        },
+        {
             "name": "bridge_mirror_now",
             "title": "Mirror Into Native Chats",
             "description": (
@@ -365,6 +382,32 @@ class BridgeMCPServer:
                     f"{sm.get('refreshed', 0)} shared refreshed, {sm.get('errors', 0)} errors."
                 )
             return self._ok_result(txt, data)
+
+        if name == "bridge_auto_sync":
+            has_write = any(k in args for k in ("enabled", "interval_sec", "max_projects", "max_per_project", "run_now"))
+            if has_write:
+                data = self.daemon.request("POST", "/api/auto_sync", body=args, timeout=15.0)
+                if not data:
+                    st = self.engine.configure_auto_sync(
+                        enabled=args.get("enabled") if "enabled" in args else None,
+                        interval_sec=args.get("interval_sec"),
+                        max_projects=args.get("max_projects"),
+                        max_per_project=args.get("max_per_project"),
+                    )
+                    if args.get("run_now") or st.get("enabled"):
+                        run_res = self.engine.run_auto_sync_pass()
+                        st = self.engine.get_auto_sync_status()
+                        st["last_pass"] = run_res
+                    data = {"ok": True, **st}
+            else:
+                data = self.daemon.request("GET", "/api/auto_sync", timeout=3.0)
+                if not data:
+                    data = {"ok": True, **self.engine.get_auto_sync_status()}
+            state_str = "ON" if data.get("enabled") else "OFF"
+            return self._ok_result(
+                f"Auto-Sync is {state_str} (interval={data.get('interval_sec', 20)}s).",
+                data,
+            )
 
         if name == "bridge_mirror_now":
             sid = args.get("shared_id")
