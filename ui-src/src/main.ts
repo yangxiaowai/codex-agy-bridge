@@ -119,6 +119,7 @@ interface AutoSyncStatus {
   interval_sec?: number;
   max_projects?: number;
   max_per_project?: number;
+  agy_live_push_mode?: 'initial_only' | 'always' | 'off';
   last_run_ms?: number;
   last_summary?: {
     projects_checked?: number;
@@ -262,7 +263,7 @@ async function callBackend(tool: string, args: Record<string, unknown> = {}): Pr
     return r.json();
   }
   if (tool === 'bridge_auto_sync') {
-    const hasWrite = 'enabled' in args || 'run_now' in args || 'interval_sec' in args;
+    const hasWrite = 'enabled' in args || 'run_now' in args || 'interval_sec' in args || 'agy_live_push_mode' in args;
     const r = await fetch('/api/auto_sync', {
       method: hasWrite ? 'POST' : 'GET',
       headers,
@@ -502,6 +503,7 @@ const autoSyncPill = $<HTMLLabelElement>('autosync-pill');
 const autoSyncSub = $<HTMLSpanElement>('autosync-sub');
 const autoSyncDetail = $<HTMLSpanElement>('autosync-detail');
 const autoSyncStatusLine = $<HTMLDivElement>('autosync-status-line');
+const agyPushModeSelect = $<HTMLSelectElement>('agy-push-mode-select');
 const connPill = $<HTMLSpanElement>('conn-pill');
 const modeSubtitle = $<HTMLParagraphElement>('mode-subtitle');
 const pairDialog = $<HTMLDialogElement>('pair-dialog');
@@ -565,6 +567,9 @@ function renderAutoSyncUI(): void {
   autoSyncToggle.setAttribute('aria-checked', String(on));
   autoSyncPill.classList.toggle('is-on', on);
   autoSyncStatusLine.classList.toggle('is-syncing', running);
+  if (autoSyncState.agy_live_push_mode && agyPushModeSelect.value !== autoSyncState.agy_live_push_mode) {
+    agyPushModeSelect.value = autoSyncState.agy_live_push_mode;
+  }
 
   if (running) {
     autoSyncSub.textContent = 'SYNCING…';
@@ -1647,6 +1652,26 @@ function setupEventListeners(): void {
   });
   autoSyncToggle.addEventListener('change', () => {
     setAutoSync(autoSyncToggle.checked, autoSyncToggle.checked).catch(() => {});
+  });
+  agyPushModeSelect.addEventListener('change', async () => {
+    const mode = agyPushModeSelect.value as 'initial_only' | 'always' | 'off';
+    agyPushModeSelect.disabled = true;
+    try {
+      const res = await callBackend('bridge_auto_sync', { agy_live_push_mode: mode });
+      if (res?.ok) {
+        autoSyncState = { ...autoSyncState, ...res };
+        renderAutoSyncUI();
+        const msg =
+          mode === 'initial_only'
+            ? 'AGY updates set to Silent (0 blue dots; injects automatically on next message)'
+            : mode === 'always'
+              ? 'AGY updates set to Live Push (renders every completed Codex turn immediately)'
+              : 'AGY background push turned Off (0 blue dots)';
+        showToast(msg);
+      }
+    } finally {
+      agyPushModeSelect.disabled = false;
+    }
   });
   $('btn-autosync-run').addEventListener('click', async () => {
     showToast('Running full project & session sync sweep…');

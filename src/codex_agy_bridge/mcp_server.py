@@ -264,6 +264,11 @@ def _tool_specs() -> List[Dict[str, Any]]:
                 "properties": {
                     "enabled": {"type": "boolean", "description": "Turn Auto-Sync on or off."},
                     "interval_sec": {"type": "number", "description": "Optional sync interval in seconds (min 5)."},
+                    "agy_live_push_mode": {
+                        "type": "string",
+                        "enum": ["initial_only", "always", "off"],
+                        "description": "Antigravity update policy: initial_only (0 blue dots on ongoing updates), always, or off.",
+                    },
                     "run_now": {"type": "boolean", "default": False, "description": "Trigger an immediate pass now."},
                 },
             },
@@ -426,7 +431,10 @@ class BridgeMCPServer:
             return self._ok_result(txt, data)
 
         if name == "bridge_auto_sync":
-            has_write = any(k in args for k in ("enabled", "interval_sec", "max_projects", "max_per_project", "run_now"))
+            has_write = any(
+                k in args
+                for k in ("enabled", "interval_sec", "max_projects", "max_per_project", "agy_live_push_mode", "run_now")
+            )
             if has_write:
                 data = self.daemon.request("POST", "/api/auto_sync", body=args, timeout=15.0)
                 if not data:
@@ -435,6 +443,7 @@ class BridgeMCPServer:
                         interval_sec=args.get("interval_sec"),
                         max_projects=args.get("max_projects"),
                         max_per_project=args.get("max_per_project"),
+                        agy_live_push_mode=args.get("agy_live_push_mode"),
                     )
                     if args.get("run_now") or st.get("enabled"):
                         run_res = self.engine.run_auto_sync_pass()

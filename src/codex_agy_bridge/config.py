@@ -151,6 +151,7 @@ class RemoteSyncConfig:
     offline_lock_policy: str = "local_fallback"  # "local_fallback" | "fail_closed"
     mirror_codex_native: bool = True
     agy_live_push: bool = True
+    agy_live_push_mode: str = "initial_only"  # "initial_only" (0 blue dots on updates) | "always" | "off"
     auto_sync: bool = False
     auto_sync_interval_sec: float = 20.0
     auto_sync_max_projects: int = 12
@@ -173,6 +174,7 @@ class RemoteSyncConfig:
             "offline_lock_policy": self.offline_lock_policy,
             "mirror_codex_native": self.mirror_codex_native,
             "agy_live_push": self.agy_live_push,
+            "agy_live_push_mode": self.agy_live_push_mode,
             "auto_sync": self.auto_sync,
             "auto_sync_interval_sec": self.auto_sync_interval_sec,
             "auto_sync_max_projects": self.auto_sync_max_projects,
@@ -187,6 +189,10 @@ class RemoteSyncConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "RemoteSyncConfig":
         raw_groups = data.get("agy_group_ids")
         groups = {str(k): str(v) for k, v in raw_groups.items() if v} if isinstance(raw_groups, dict) else {}
+        live_push_bool = bool(data.get("agy_live_push", True))
+        raw_mode = str(data.get("agy_live_push_mode") or "").strip().lower()
+        if raw_mode not in ("initial_only", "always", "off"):
+            raw_mode = "initial_only" if live_push_bool else "off"
         return cls(
             mode=str(data.get("mode") or "standalone"),
             hub_host=str(data.get("hub_host") or "127.0.0.1"),
@@ -198,7 +204,8 @@ class RemoteSyncConfig:
             sync_interval_sec=float(data.get("sync_interval_sec") or 5.0),
             offline_lock_policy=str(data.get("offline_lock_policy") or "local_fallback"),
             mirror_codex_native=bool(data.get("mirror_codex_native", True)),
-            agy_live_push=bool(data.get("agy_live_push", True)),
+            agy_live_push=raw_mode != "off",
+            agy_live_push_mode=raw_mode,
             auto_sync=bool(data.get("auto_sync", False)),
             auto_sync_interval_sec=max(5.0, float(data.get("auto_sync_interval_sec") or 20.0)),
             auto_sync_max_projects=max(1, int(data.get("auto_sync_max_projects") or 12)),
@@ -290,15 +297,25 @@ class BridgeConfig:
         return self.load_remote_config().mirror_codex_native
 
     @property
-    def agy_live_push(self) -> bool:
-        if self.agy_live_push_override is not None:
-            return self.agy_live_push_override
+    def agy_live_push_mode(self) -> str:
+        """Antigravity hydration policy: 'initial_only' (0 blue dots on updates), 'always', or 'off'."""
+        if self.agy_live_push_override is True:
+            return "always"
+        if self.agy_live_push_override is False:
+            return "off"
+        env_mode = os.environ.get("CODEX_AGY_BRIDGE_AGY_LIVE_PUSH_MODE", "").strip().lower()
+        if env_mode in ("initial_only", "always", "off"):
+            return env_mode
         env_val = os.environ.get("CODEX_AGY_BRIDGE_AGY_LIVE_PUSH", "").strip().lower()
-        if env_val in ("1", "true", "yes", "on"):
-            return True
         if env_val in ("0", "false", "no", "off"):
-            return False
-        return self.load_remote_config().agy_live_push
+            return "off"
+        if env_val in ("1", "true", "yes", "on"):
+            return "always"
+        return self.load_remote_config().agy_live_push_mode
+
+    @property
+    def agy_live_push(self) -> bool:
+        return self.agy_live_push_mode != "off"
 
     @property
     def db_path(self) -> Path:

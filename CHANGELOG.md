@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Silent Ongoing Antigravity Updates (`agy_live_push_mode = "initial_only"`, Zero Blue-Dot Spam)**:
+  - Added 3-mode Antigravity update policy (`initial_only` default, `always`, `off`) in `RemoteSyncConfig`, `/api/auto_sync`, `bridge_auto_sync`, and the Session Bridge Console UI top telemetry strip.
+  - Under `initial_only`, first-time synced Codex chats hydrate immediately with full native multi-turn history (never empty), while subsequent Codex turns sync silently to `bridge.sqlite` & the Session Bridge UI without calling `send-message --as-user` — eliminating Antigravity's native unread/completed blue-dot notifications on ongoing updates while `PreInvocation` still injects all new turns + model memory automatically on the user's next Antigravity message.
 - **Turn-Atomic Codex→Antigravity Sync (Zero Mid-Turn `[Codex 同步记录]` Fragment Bubbles)**:
   - Upgraded `CodexAdapter._read_from_history_db()` to join `thread_turns`, skipping `status='inProgress'` turns until completion and folding intermediate mid-turn commentary (`item_id != final_agent_item_id`) alongside tool calls into a single collapsed `<details>` execution summary (`Codex · N 次工具调用 · M 条阶段进度`) directly above the final assistant reply.
   - Guarded Antigravity live push (`mirror_to_local_peers()` & `_create_agy_peer_conversation()`) so assistant-only or orphan `tool_summary` deltas NEVER emit synthetic `[Codex 同步记录 (...)]` user bubbles — every synced turn renders cleanly as 1 real User bubble → 1 collapsed execution block → 1 final answer.

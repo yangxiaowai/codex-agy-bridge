@@ -525,6 +525,45 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertTrue(ag_m["skipped"])
         self.assertEqual(ag_m["reason"], "deferred_no_user_bubble_live_push")
 
+        # 4. Default `agy_live_push_mode = "initial_only"` keeps ongoing updates silent (0 blue dots!)
+        #    even when a brand-new completed user+assistant Codex turn arrives on an already-hydrated AGY chat!
+        self.cfg.agy_live_push_override = None
+        self.engine.configure_auto_sync(agy_live_push_mode="initial_only")
+        self.assertEqual(self.cfg.agy_live_push_mode, "initial_only")
+        self.engine.store.append_events(
+            sid,
+            [
+                {
+                    "dedup_key": "codex:silent:u10",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "role": "user",
+                    "content_md": "Follow-up question in Codex",
+                    "created_at_ms": 1798370030000,
+                },
+                {
+                    "dedup_key": "codex:silent:a10",
+                    "origin_app": APP_CODEX,
+                    "origin_native_id": tid,
+                    "role": "assistant",
+                    "content_md": "Follow-up answer from Codex",
+                    "created_at_ms": 1798370035000,
+                },
+            ],
+            advance_origin_binding=True,
+        )
+        sent_triggers.clear()
+        with (
+            mock.patch.object(type(self.engine.agy), "has_ls_credentials", new_callable=mock.PropertyMock, return_value=True),
+            mock.patch.object(self.engine.agy, "is_conversation_running", return_value=False),
+            mock.patch.object(self.engine.agy, "send_message_as_user", side_effect=lambda c, t: (sent_triggers.append(t), {"ok": True})[1]),
+        ):
+            silent_res = self.engine.mirror_to_local_peers(sid)
+        self.assertEqual(sent_triggers, [])
+        ag_s = next(r for r in silent_res["mirrored"] if r["app_kind"] == APP_ANTIGRAVITY)
+        self.assertTrue(ag_s["skipped"])
+        self.assertEqual(ag_s["reason"], "silent_initial_only_mode")
+
     def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
         # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
         mini_root = self.tmp / "mini"

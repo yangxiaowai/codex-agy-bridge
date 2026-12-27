@@ -99,6 +99,16 @@
         <div class="metric-spacer"></div>
         <div class="autosync-status-line" id="autosync-status-line">
           <span id="autosync-detail">Manual mode — toggle Auto-Sync to sync projects &amp; chats automatically</span>
+          <select
+            id="agy-push-mode-select"
+            class="push-mode-select"
+            aria-label="Antigravity background update mode"
+            title="Choose whether ongoing Codex updates push silently (0 unread blue dots) or live-push into Antigravity"
+          >
+            <option value="initial_only">AGY: Silent Updates (0 dots)</option>
+            <option value="always">AGY: Live Push</option>
+            <option value="off">AGY: Off</option>
+          </select>
           <button id="btn-autosync-run" type="button" class="btn btn-ghost btn-xs" title="Run one full project & session sync sweep now">Run Sweep</button>
         </div>
       </div>

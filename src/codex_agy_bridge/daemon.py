@@ -264,6 +264,7 @@ class BridgeDaemon:
                             "remote_mode": remote_cfg.mode,
                             "mirror_codex_native": daemon.config.mirror_codex_native,
                             "agy_live_push": daemon.config.agy_live_push,
+                            "agy_live_push_mode": daemon.config.agy_live_push_mode,
                             "app_icons": daemon.config.get_local_app_icon_data_urls(),
                             "auto_sync": daemon.engine.get_auto_sync_status(running=daemon._auto_sync_running),
                         },
@@ -518,12 +519,14 @@ class BridgeDaemon:
                         interval_sec = body.get("interval_sec") if "interval_sec" in body else None
                         max_projects = body.get("max_projects") if "max_projects" in body else None
                         max_per_project = body.get("max_per_project") if "max_per_project" in body else None
+                        agy_live_push_mode = body.get("agy_live_push_mode") if "agy_live_push_mode" in body else None
                         run_now = bool(body.get("run_now", False))
                         st = daemon.engine.configure_auto_sync(
                             enabled=enabled,
                             interval_sec=interval_sec,
                             max_projects=max_projects,
                             max_per_project=max_per_project,
+                            agy_live_push_mode=agy_live_push_mode,
                         )
                         if st.get("enabled") or run_now:
                             daemon._auto_sync_kick.set()

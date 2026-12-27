@@ -1136,7 +1136,7 @@ class SyncEngine:
                 if not (created_ag.get("ok") and created_ag.get("conversation_id")) and created_ag.get("error"):
                     errors.append({"shared_id": sid, "step": "create_missing_agy", "error": created_ag["error"]})
 
-            mres = self.mirror_to_local_peers(sid, force_agy_push=effective_push_agy)
+            mres = self.mirror_to_local_peers(sid, force_agy_push=push_agy)
             tsync = self.sync_session_title_badges(sid)
             refreshed_shared.append(
                 {
@@ -1339,6 +1339,7 @@ class SyncEngine:
             "interval_sec": rcfg.auto_sync_interval_sec,
             "max_projects": rcfg.auto_sync_max_projects,
             "max_per_project": rcfg.auto_sync_max_per_project,
+            "agy_live_push_mode": self.config.agy_live_push_mode,
             "last_run_ms": int(last_state.get("last_run_ms") or 0),
             "last_summary": last_state.get("summary") or {},
         }
@@ -1349,6 +1350,7 @@ class SyncEngine:
         interval_sec: Optional[float] = None,
         max_projects: Optional[int] = None,
         max_per_project: Optional[int] = None,
+        agy_live_push_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         rcfg = self.config.load_remote_config()
         if enabled is not None:
@@ -1360,6 +1362,12 @@ class SyncEngine:
             rcfg.auto_sync_max_projects = max(1, min(100, int(max_projects)))
         if max_per_project is not None:
             rcfg.auto_sync_max_per_project = max(1, min(100, int(max_per_project)))
+        if agy_live_push_mode is not None:
+            mode = str(agy_live_push_mode).strip().lower()
+            if mode in ("initial_only", "always", "off"):
+                rcfg.agy_live_push_mode = mode
+                rcfg.agy_live_push = mode != "off"
+                self.config.agy_live_push_override = None
         self.config.save_remote_config(rcfg)
         return self.get_auto_sync_status()
 
@@ -1437,7 +1445,6 @@ class SyncEngine:
                     continue
 
                 synced_project_budget += 1
-                effective_push = self.config.agy_live_push if push_agy is None else bool(push_agy)
                 # Background Auto-Sync keeps ALL already-shared sessions synced, and only creates
                 # new peer chats for recent conversations (default last 24h) so it never floods
                 # sidebars with months-old historical conversations. (Manual sync_project has since_ms=0.)
@@ -1448,7 +1455,7 @@ class SyncEngine:
                     workspace_path=p.get("workspace_path") or "",
                     direction="both",
                     limit=per_proj_cap,
-                    push_agy=effective_push,
+                    push_agy=push_agy,
                     since_ms=since_ms,
                     require_agy_project=rcfg.auto_sync_only_shared_projects,
                 )
@@ -1464,8 +1471,7 @@ class SyncEngine:
                 total_refreshed += ref
                 total_errors += errs
 
-            effective_push = self.config.agy_live_push if push_agy is None else bool(push_agy)
-            mirror_res = self.mirror_all_pending_local_peers(force_agy_push=effective_push)
+            mirror_res = self.mirror_all_pending_local_peers(force_agy_push=push_agy)
             for s in self.store.list_shared_sessions(limit=100):
                 self.sync_session_title_badges(s["shared_id"])
 
@@ -1809,7 +1815,12 @@ class SyncEngine:
         my_did = self.store.device["device_id"]
         results: List[Dict[str, Any]] = []
         s_created_ms, s_updated_ms = self._canonical_session_timestamps(shared_id)
-        allow_agy_push = self.config.agy_live_push if force_agy_push is None else bool(force_agy_push)
+        if force_agy_push is True:
+            agy_push_mode = "always"
+        elif force_agy_push is False:
+            agy_push_mode = "off"
+        else:
+            agy_push_mode = self.config.agy_live_push_mode
 
         for b in bindings:
             app_kind = str(b["app_kind"])
@@ -1820,9 +1831,12 @@ class SyncEngine:
                 continue
 
             synced_seq = int(b.get("synced_seq") or 0)
+            is_agy_empty = False
             # Self-heal empty Antigravity placeholder conversations whose synced_seq drifted ahead
-            if app_kind == APP_ANTIGRAVITY and synced_seq > 0 and self._is_agy_conversation_empty(native_id):
-                synced_seq = 0
+            if app_kind == APP_ANTIGRAVITY:
+                is_agy_empty = self._is_agy_conversation_empty(native_id)
+                if synced_seq > 0 and is_agy_empty:
+                    synced_seq = 0
             delta_events = self.store.list_events(
                 shared_id=shared_id,
                 after_seq=synced_seq,
@@ -1866,7 +1880,23 @@ class SyncEngine:
                             }
                         )
 
-            elif app_kind == APP_ANTIGRAVITY and delta_events and allow_agy_push:
+            elif app_kind == APP_ANTIGRAVITY and delta_events and agy_push_mode != "off":
+                # In `initial_only` mode (default), NEVER fire background `send-message --as-user`
+                # onto an already-hydrated Antigravity chat — avoiding Antigravity's native blue
+                # unread/completed dot on every ongoing Codex update! New Codex turns still sync
+                # in real time to bridge.sqlite / Session Bridge UI and inject seamlessly via
+                # PreInvocation when the user sends their next message in Antigravity.
+                if agy_push_mode == "initial_only" and not is_agy_empty:
+                    results.append(
+                        {
+                            "app_kind": APP_ANTIGRAVITY,
+                            "native_id": native_id,
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "silent_initial_only_mode",
+                        }
+                    )
+                    continue
                 if not self.agy.has_ls_credentials or not self.config.agentapi_bin:
                     results.append(
                         {
@@ -1970,13 +2000,22 @@ class SyncEngine:
         for s_u, s in ordered:
             sid = str(s["shared_id"])
             needs_work = False
+            eff_agy_mode = (
+                "always" if force_agy_push is True else ("off" if force_agy_push is False else self.config.agy_live_push_mode)
+            )
             for b in s.get("bindings", []):
                 if b.get("device_id") and b["device_id"] != my_did:
                     continue
+                if b["app_kind"] == APP_ANTIGRAVITY:
+                    is_empty = int(s.get("latest_seq") or 0) > 0 and self._is_agy_conversation_empty(b["native_id"])
+                    if is_empty and eff_agy_mode != "off":
+                        needs_work = True
+                        break
+                    if eff_agy_mode == "always" and self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"]) > 0:
+                        needs_work = True
+                        break
+                    continue
                 if self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"]) > 0:
-                    needs_work = True
-                    break
-                if b["app_kind"] == APP_ANTIGRAVITY and int(s.get("latest_seq") or 0) > 0 and self._is_agy_conversation_empty(b["native_id"]):
                     needs_work = True
                     break
                 if b["app_kind"] == APP_CODEX and s_u > 0 and self.config.mirror_codex_native:
