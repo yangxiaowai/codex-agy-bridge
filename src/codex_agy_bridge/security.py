@@ -631,7 +631,7 @@ def _format_agy_turn_assistant_md(
         try:
             dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0)
             if dt.year > 1970:
-                short_ts = dt.strftime("%m-%d %H:%M")
+                short_ts = dt.strftime("%Y-%m-%d %H:%M")
         except (OSError, ValueError, OverflowError):
             pass
 

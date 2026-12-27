@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Authentic Historical Timestamp Preservation Across Metadata RPCs & Chronological Sync**:
+  - Added `CodexAdapter.get_authentic_thread_timestamps()` reading true non-bridge conversation bounds from `thread_history_1.sqlite` / rollout logs and automatically preserving original timestamps after `set_thread_name()`, `assign_thread_project()`, and `assign_threads_project_batch()` so metadata updates never bump old conversations to "just now".
+  - Stamped full authentic original date-time (`YYYY-MM-DD HH:MM`) inside every synced Antigravity turn header.
 - **Pure Project-First Organization (Unified Conversations Directly Inside Projects)**:
   - Simplified the Session Bridge Console UI (`ui-src/` → `ui/app.html`) **Projects** and **Shared** views so all conversations live directly inside their **Project** in unified chronological order without app-source sub-folders.
   - Added `CodexAdapter.assign_thread_project()` & `assign_threads_project_batch()` (via official `thread/metadata/update`) to bind existing Codex threads directly to their native Codex `projectId` (even when `cwd` vs `project_roots` differ by symlinks).

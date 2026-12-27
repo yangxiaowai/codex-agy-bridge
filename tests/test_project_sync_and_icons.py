@@ -455,6 +455,47 @@ class TestProjectSyncAndOriginIcons(unittest.TestCase):
             ],
         )
 
+    def test_set_thread_name_preserves_authentic_historical_timestamps(self) -> None:
+        tid = "cx-hist-preserve-1"
+        self.cfg.codex_home.mkdir(parents=True, exist_ok=True)
+        hdb = self.cfg.codex_home / "thread_history_1.sqlite"
+        conn = sqlite3.connect(str(hdb))
+        conn.execute(
+            "CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, created_at_ms INTEGER)"
+        )
+        t_start = 1788100000000
+        t_end = 1788200000000
+        conn.executemany(
+            "INSERT INTO thread_items VALUES (?, ?, ?, ?)",
+            [
+                (tid, "turn-1", "item-1", t_start),
+                (tid, "turn-1", "item-2", t_end),
+                (tid, "bridge-sync-1", "bridge-sync-m1", 1798370000000),  # mirrored item ignored!
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        self.assertEqual(self.engine.codex.get_authentic_thread_timestamps(tid), (t_start, t_end))
+
+        synced_calls: list[tuple[str, int, int]] = []
+        with (
+            mock.patch.object(self.engine.codex, "is_thread_writer_locked", return_value=False),
+            mock.patch.object(self.engine.codex, "_run_rpc_session", return_value=([{"id": 2, "result": {}}], None)),
+            mock.patch.object(
+                self.engine.codex,
+                "sync_thread_timestamps",
+                side_effect=lambda t, created_at_ms=0, updated_at_ms=0: (
+                    synced_calls.append((t, created_at_ms, updated_at_ms)),
+                    {"ok": True, "updated": True},
+                )[1],
+            ),
+        ):
+            out = self.engine.codex.set_thread_name(tid, "Clean Title")
+
+        self.assertTrue(out["ok"])
+        self.assertEqual(synced_calls, [(tid, t_start, t_end)])
+
     def test_auto_sync_toggle_daemon_api_and_sweep(self) -> None:
         import urllib.request
         from codex_agy_bridge.daemon import BridgeDaemon

@@ -1507,8 +1507,60 @@ class CodexAdapter:
             out["warnings"] = warnings
         return out
 
-    def set_thread_name(self, thread_id: str, name: str) -> Dict[str, Any]:
-        """Update a Codex thread's display name via official app-server RPC when writer-unlocked."""
+    def get_authentic_thread_timestamps(self, thread_id: str) -> Tuple[int, int]:
+        """Return authentic (created_at_ms, updated_at_ms) from real non-bridge conversation items.
+
+        Never trusts `state_5.sqlite.updated_at`, which Codex bumps on metadata RPCs such as
+        `thread/name/set` or `thread/metadata/update`.
+        """
+        conn = _open_ro_sqlite(self.config.codex_history_db)
+        if conn is not None:
+            try:
+                tables = {
+                    r[0]
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "thread_items" in tables:
+                    row = conn.execute(
+                        """
+                        SELECT MIN(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS mn,
+                               MAX(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS mx
+                          FROM thread_items
+                         WHERE thread_id = ?
+                           AND item_id NOT LIKE 'bridge-sync-%'
+                           AND turn_id NOT LIKE 'bridge-sync-%'
+                        """,
+                        (thread_id,),
+                    ).fetchone()
+                    if row and (row["mn"] or row["mx"]):
+                        mn = int(row["mn"] or row["mx"] or 0)
+                        mx = int(row["mx"] or mn)
+                        return mn, max(mn, mx)
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+        meta = self.get_thread_meta(thread_id)
+        if meta:
+            rp = meta.get("rollout_path")
+            if rp and os.path.isfile(rp):
+                evs = self._read_from_rollout_file(thread_id, Path(rp), "Codex", "", 500)
+                ts_vals = [int(e.get("created_at_ms") or 0) for e in evs if int(e.get("created_at_ms") or 0) > 0]
+                if ts_vals:
+                    return min(ts_vals), max(ts_vals)
+            c_ms = int(meta.get("created_at_ms") or 0)
+            u_ms = int(meta.get("updated_at_ms") or c_ms)
+            return c_ms, max(c_ms, u_ms)
+        return 0, 0
+
+    def set_thread_name(
+        self,
+        thread_id: str,
+        name: str,
+        preserve_timestamps: bool = True,
+    ) -> Dict[str, Any]:
+        """Update a Codex thread's display name via official app-server RPC without bumping its real time."""
         if self.is_thread_writer_locked(thread_id) is True:
             return {
                 "ok": False,
@@ -1518,44 +1570,59 @@ class CodexAdapter:
         clean = strip_nul_and_surrogates(name).strip()[:140]
         if not clean:
             return {"ok": False, "error": "Empty thread name"}
+        orig_c, orig_u = self.get_authentic_thread_timestamps(thread_id) if preserve_timestamps else (0, 0)
         _, err = self._run_rpc_session(
             [("thread/name/set", {"threadId": thread_id, "name": clean})],
             timeout_sec=10.0,
         )
         if err:
             return {"ok": False, "error": err}
+        if preserve_timestamps and orig_u > 0:
+            self.sync_thread_timestamps(thread_id, created_at_ms=orig_c, updated_at_ms=orig_u)
         return {"ok": True, "thread_id": thread_id, "name": clean}
 
-    def assign_thread_project(self, thread_id: str, project_id: str) -> Dict[str, Any]:
-        """Assign an idle Codex thread to its native Codex Project via official `thread/metadata/update`."""
+    def assign_thread_project(
+        self,
+        thread_id: str,
+        project_id: str,
+        preserve_timestamps: bool = True,
+    ) -> Dict[str, Any]:
+        """Assign an idle Codex thread to its native Codex Project without bumping its real time."""
         if not project_id:
             return {"ok": False, "error": "Empty project_id"}
         if self.is_thread_writer_locked(thread_id) is True:
             return {"ok": False, "locked": True, "error": f"Codex thread #{thread_id[:8]} is currently active"}
+        orig_c, orig_u = self.get_authentic_thread_timestamps(thread_id) if preserve_timestamps else (0, 0)
         res, err = self._run_rpc_session(
             [("thread/metadata/update", {"threadId": thread_id, "projectId": project_id})],
             timeout_sec=10.0,
         )
         if err or (res and res[0].get("error")):
             return {"ok": False, "error": err or str(res[0].get("error"))}
+        if preserve_timestamps and orig_u > 0:
+            self.sync_thread_timestamps(thread_id, created_at_ms=orig_c, updated_at_ms=orig_u)
         return {"ok": True, "thread_id": thread_id, "project_id": project_id}
 
     def assign_threads_project_batch(
         self,
         assignments: List[Tuple[str, str]],
         chunk_size: int = 25,
+        preserve_timestamps: bool = True,
     ) -> Dict[str, Any]:
-        """Batch-assign idle Codex threads to their native Codex Projects via `thread/metadata/update`."""
+        """Batch-assign idle Codex threads to their native Codex Projects while preserving original timestamps."""
         assigned: List[str] = []
         skipped_locked: List[str] = []
         errors: List[Dict[str, str]] = []
         eligible: List[Tuple[str, str]] = []
+        orig_ts: Dict[str, Tuple[int, int]] = {}
         for tid, pid in assignments:
             if not tid or not pid:
                 continue
             if self.is_thread_writer_locked(tid) is True:
                 skipped_locked.append(tid)
             else:
+                if preserve_timestamps:
+                    orig_ts[tid] = self.get_authentic_thread_timestamps(tid)
                 eligible.append((tid, pid))
         for i in range(0, len(eligible), max(1, chunk_size)):
             chunk = eligible[i : i + max(1, chunk_size)]
@@ -1570,6 +1637,10 @@ class CodexAdapter:
                     errors.append({"thread_id": tid, "error": str(item["error"])})
                 else:
                     assigned.append(tid)
+                    if preserve_timestamps:
+                        oc, ou = orig_ts.get(tid, (0, 0))
+                        if ou > 0:
+                            self.sync_thread_timestamps(tid, created_at_ms=oc, updated_at_ms=ou)
         return {
             "ok": len(errors) == 0,
             "assigned_ids": assigned,
