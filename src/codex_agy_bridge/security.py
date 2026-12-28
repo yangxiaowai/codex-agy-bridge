@@ -738,11 +738,14 @@ def build_agy_inject_steps(
     steps: List[Dict[str, Any]] = []
     mirrored_user_texts: List[str] = []
     model_attached = False
+    skipped_first_user = False
 
     for idx, (u_text, t_md, a_md) in enumerate(rendered_triples):
         if u_text:
             mirrored_user_texts.append(u_text)
-            if not (idx == 0 and skip_first_user):
+            if skip_first_user and not skipped_first_user:
+                skipped_first_user = True
+            else:
                 steps.append({"userMessage": u_text})
         # Emit collapsed internal tool-call block BEFORE the final assistant reply (matches Antigravity UX!)
         if t_md:

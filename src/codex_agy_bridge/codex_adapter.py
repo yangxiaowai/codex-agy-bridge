@@ -473,6 +473,8 @@ class CodexAdapter:
                     payload = json.loads(r["item_json"])
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(payload, dict):
+                    continue
 
                 if itype == "userMessage":
                     flush_tools()
@@ -624,6 +626,8 @@ class CodexAdapter:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     etype = obj.get("type")
                     payload = obj.get("payload") or {}
                     if etype == "turn_context" and isinstance(payload, dict):
@@ -746,6 +750,8 @@ class CodexAdapter:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("id") == req_id:
                     return msg
             return None
@@ -836,7 +842,7 @@ class CodexAdapter:
                         obj = json.loads(raw_line)
                     except json.JSONDecodeError:
                         continue
-                    if obj.get("type") != "response_item":
+                    if not isinstance(obj, dict) or obj.get("type") != "response_item":
                         continue
                     payload = obj.get("payload")
                     if not isinstance(payload, dict) or payload.get("type") != "message":
@@ -1086,6 +1092,8 @@ class CodexAdapter:
                     try:
                         obj = json.loads(raw_line)
                     except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
                         continue
                     ord_val = obj.get("ordinal")
                     if isinstance(ord_val, int):
@@ -1341,6 +1349,8 @@ class CodexAdapter:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
                     continue
                 if msg.get("id") == req_id:
                     return msg

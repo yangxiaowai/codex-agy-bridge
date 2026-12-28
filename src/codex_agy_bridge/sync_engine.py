@@ -1136,16 +1136,19 @@ class SyncEngine:
                 if not (created_ag.get("ok") and created_ag.get("conversation_id")) and created_ag.get("error"):
                     errors.append({"shared_id": sid, "step": "create_missing_agy", "error": created_ag["error"]})
 
-            mres = self.mirror_to_local_peers(sid, force_agy_push=push_agy)
-            tsync = self.sync_session_title_badges(sid)
-            refreshed_shared.append(
-                {
-                    "shared_id": sid,
-                    "origin_badge": tsync.get("origin_badge"),
-                    "badged_title": tsync.get("badged_title"),
-                    "mirrored": len(mres.get("mirrored") or []),
-                }
-            )
+            try:
+                mres = self.mirror_to_local_peers(sid, force_agy_push=push_agy)
+                tsync = self.sync_session_title_badges(sid)
+                refreshed_shared.append(
+                    {
+                        "shared_id": sid,
+                        "origin_badge": tsync.get("origin_badge"),
+                        "badged_title": tsync.get("badged_title"),
+                        "mirrored": len(mres.get("mirrored") or []),
+                    }
+                )
+            except Exception as exc:
+                errors.append({"shared_id": sid, "step": "refresh_shared", "error": str(exc)})
 
         # 2. Mirror unbound Antigravity conversations -> Codex (oldest first -> newest last, deduped by title!)
         if direction in ("both", "to_codex"):
@@ -1450,30 +1453,40 @@ class SyncEngine:
                 # sidebars with months-old historical conversations. (Manual sync_project has since_ms=0.)
                 recent_hours = float(rcfg.auto_sync_recent_hours)
                 since_ms = int(now_ms() - recent_hours * 3600 * 1000) if recent_hours > 0 else 0
-                sres = self.sync_project(
-                    project_key=p["project_key"],
-                    workspace_path=p.get("workspace_path") or "",
-                    direction="both",
-                    limit=per_proj_cap,
-                    push_agy=push_agy,
-                    since_ms=since_ms,
-                    require_agy_project=rcfg.auto_sync_only_shared_projects,
-                )
-                sm = sres.get("summary") or {}
-                to_cx = int(sm.get("to_codex") or 0)
-                to_ag = int(sm.get("to_antigravity") or 0)
-                ref = int(sm.get("refreshed") or 0)
-                errs = int(sm.get("errors") or 0)
-                if to_cx > 0 or to_ag > 0 or ref > 0:
-                    projects_synced += 1
-                total_to_codex += to_cx
-                total_to_agy += to_ag
-                total_refreshed += ref
-                total_errors += errs
+                try:
+                    sres = self.sync_project(
+                        project_key=p["project_key"],
+                        workspace_path=p.get("workspace_path") or "",
+                        direction="both",
+                        limit=per_proj_cap,
+                        push_agy=push_agy,
+                        since_ms=since_ms,
+                        require_agy_project=rcfg.auto_sync_only_shared_projects,
+                    )
+                    sm = sres.get("summary") or {}
+                    to_cx = int(sm.get("to_codex") or 0)
+                    to_ag = int(sm.get("to_antigravity") or 0)
+                    ref = int(sm.get("refreshed") or 0)
+                    errs = int(sm.get("errors") or 0)
+                    if to_cx > 0 or to_ag > 0 or ref > 0:
+                        projects_synced += 1
+                    total_to_codex += to_cx
+                    total_to_agy += to_ag
+                    total_refreshed += ref
+                    total_errors += errs
+                except Exception:
+                    total_errors += 1
 
-            mirror_res = self.mirror_all_pending_local_peers(force_agy_push=push_agy)
+            try:
+                mirror_res = self.mirror_all_pending_local_peers(force_agy_push=push_agy)
+            except Exception:
+                mirror_res = {"results": []}
+                total_errors += 1
             for s in self.store.list_shared_sessions(limit=100):
-                self.sync_session_title_badges(s["shared_id"])
+                try:
+                    self.sync_session_title_badges(s["shared_id"])
+                except Exception:
+                    total_errors += 1
 
             ts = now_ms()
             summary = {
@@ -1919,7 +1932,19 @@ class SyncEngine:
                         }
                     )
                     continue
-                trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, delta_events)
+                # If delta_events starts with an older orphan tool_summary before a real user turn,
+                # trim leading tool_summary entries so genuine new user turns are never blocked!
+                first_u_idx = next((i for i, e in enumerate(delta_events) if str(e.get("role") or "") == "user"), None)
+                push_events = (
+                    delta_events[first_u_idx:]
+                    if (
+                        first_u_idx is not None
+                        and first_u_idx > 0
+                        and all(str(e.get("role") or "") == "tool_summary" for e in delta_events[:first_u_idx])
+                    )
+                    else delta_events
+                )
+                trigger, skip_first_user = build_agy_clean_turn1_trigger(shared_id, push_events)
                 # CRITICAL UX GUARD: Never send synthetic `[Codex 同步记录 (...)]` user bubbles
                 # into Antigravity via `send-message --as-user`!
                 # - If delta_events has NO user message and only tool_summary rows (e.g. historical

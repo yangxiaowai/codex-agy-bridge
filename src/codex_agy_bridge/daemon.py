@@ -764,8 +764,14 @@ class BridgeDaemon:
                     )
                     if changed > 0:
                         self.broadcaster.publish("state_changed", {"action": "auto_sync", "summary": sm})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import traceback
+                    try:
+                        self.config.ensure_dirs()
+                        with open(self.config.logs_dir / "daemon.log", "a", encoding="utf-8") as lf:
+                            lf.write(f"[{now_ms()}] auto_sync error: {exc}\n{traceback.format_exc()}\n")
+                    except OSError:
+                        pass
                 finally:
                     self._auto_sync_running = False
                     self.broadcaster.publish(

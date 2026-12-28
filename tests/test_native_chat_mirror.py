@@ -564,6 +564,22 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertTrue(ag_s["skipped"])
         self.assertEqual(ag_s["reason"], "silent_initial_only_mode")
 
+        # 5. Non-dict JSON lines in Codex rollout files MUST NOT crash _rollout_has_native_turns / Auto-Sync!
+        bad_rollout = self.tmp / "rollout-non-dict.jsonl"
+        bad_rollout.write_text('0\n"str"\n[1,2,3]\n{"type":"session_meta","payload":{"id":"x"}}\n', encoding="utf-8")
+        self.assertFalse(self.engine.codex._rollout_has_native_turns(bad_rollout))
+
+        # 6. Leading orphan tool_summary before a real user turn MUST NOT block explicit/always live push
+        #    and build_agy_inject_steps(skip_first_user=True) MUST skip that first user bubble (no duplicate)!
+        ev_lead = [
+            {"seq": 1, "origin_app": APP_CODEX, "origin_native_id": tid, "role": "tool_summary", "content_md": "run_command: ls", "created_at_ms": 1798370000000},
+            {"seq": 2, "origin_app": APP_CODEX, "origin_native_id": tid, "role": "user", "content_md": "Analyze error causes", "created_at_ms": 1798370010000},
+            {"seq": 3, "origin_app": APP_CODEX, "origin_native_id": tid, "role": "assistant", "content_md": "Found 2 root causes.", "created_at_ms": 1798370015000},
+        ]
+        st_lead, _ = build_agy_inject_steps("sh-lead", ev_lead, "<peer_session_sync/>", skip_first_user=True)
+        self.assertFalse(any("userMessage" in s for s in st_lead))
+        self.assertTrue(any("Found 2 root causes." in (s.get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")) for s in st_lead))
+
     def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
         # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
         mini_root = self.tmp / "mini"

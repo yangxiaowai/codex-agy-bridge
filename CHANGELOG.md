@@ -51,6 +51,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **E2E Verification Suite (`tests/test_native_chat_mirror.py`)**: Verified Codex rollout projection against real `codex 0.175.0 app-server`, anti-echo isolation, writer-lock deferral fallback, Antigravity zero-token live push, and MacBook Pro ⇄ Mac mini Hub auto-mirroring.
 
 ### Fixed
+- **Auto-Sync Rollout Non-Dict JSON Crash & Silent Failure Isolation**:
+  - Guarded all JSONL parsing loops in `CodexAdapter` (`_rollout_has_native_turns`, `_read_from_rollout_file`, `mirror_events_to_rollout`, `_read_from_history_db`, RPC readers) and `AgyAdapter` against non-dict JSON lines (`int`/`list`/`str`) that previously aborted `run_auto_sync_pass()` mid-sweep.
+  - Added per-project & per-session error isolation in `run_auto_sync_pass()` / `sync_project()`, logged background daemon errors to `~/.codex-agy-bridge/logs/daemon.log`, and fixed leading orphan `tool_summary` events ahead of new user turns in `mirror_to_local_peers()` & `build_agy_inject_steps()`.
 - Explicitly closed `codex app-server` subprocess pipes (`stdin`/`stdout`/`stderr`) in `CodexAdapter` to eliminate `ResourceWarning` on cleanup.
 
 ## [0.1.0] - 2026-12-26

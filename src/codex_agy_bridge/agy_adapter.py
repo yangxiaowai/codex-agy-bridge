@@ -727,6 +727,8 @@ class AgyAdapter:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     stype = str(obj.get("type") or "")
                     step_idx = int(obj.get("step_index") if obj.get("step_index") is not None else line_no)
                     ts_ms = _iso_to_ms(obj.get("created_at"))
