@@ -1098,7 +1098,7 @@ class SyncEngine:
             badged_title_ag = format_badged_session_title(str(s_fresh.get("title") or ""), contributing, target_app=APP_ANTIGRAVITY)
 
             if not has_local_cx and direction in ("both", "to_codex"):
-                all_ev = self.store.list_events(shared_id=sid, limit=200)
+                all_ev = self.store.list_events(shared_id=sid, limit=500, causal_order=True)
                 s_c, s_u = self._canonical_session_timestamps(sid)
                 created_cx = self.codex.create_thread_with_context(
                     cwd=s_ws,
@@ -1175,7 +1175,7 @@ class SyncEngine:
                     workspace_path=c_ws,
                 )
                 sid = str(bound["shared_id"])
-                all_ev = self.store.list_events(shared_id=sid, limit=500)
+                all_ev = self.store.list_events(shared_id=sid, limit=500, causal_order=True)
                 s_c, s_u = self._canonical_session_timestamps(sid)
                 if s_c <= 0:
                     s_c = int(c.get("created_at_ms") or c.get("updated_at_ms") or 0)
@@ -1876,7 +1876,22 @@ class SyncEngine:
                             synced_seq=int(mres["mirrored_seq"]),
                         )
                     results.append({"app_kind": APP_CODEX, "native_id": native_id, **mres})
-                elif s_created_ms > 0 or s_updated_ms > 0:
+                if self.codex.has_legacy_ms_turns(native_id):
+                    rres = self.codex.repair_mirrored_thread(
+                        native_id,
+                        created_at_ms=s_created_ms,
+                        updated_at_ms=s_updated_ms,
+                    )
+                    if rres.get("ok") or rres.get("locked"):
+                        results.append(
+                            {
+                                "app_kind": APP_CODEX,
+                                "native_id": native_id,
+                                "mode": "legacy_turn_ts_repair",
+                                **rres,
+                            }
+                        )
+                elif not delta_events and (s_created_ms > 0 or s_updated_ms > 0):
                     # Keep historical timestamps synchronized on existing bridge-created Codex threads
                     ts_res = self.codex.sync_thread_timestamps(
                         native_id,
@@ -2014,15 +2029,15 @@ class SyncEngine:
         sessions = self.store.list_shared_sessions(limit=200)
         # Reconcile canonical timestamps and sort ASC (oldest first -> newest last) so Antigravity
         # hydration stamps updateTime in strict chronological order!
-        ordered: List[Tuple[int, Dict[str, Any]]] = []
+        ordered: List[Tuple[int, int, Dict[str, Any]]] = []
         for s in sessions:
             sid = str(s["shared_id"])
-            _, s_u = self._canonical_session_timestamps(sid)
-            ordered.append((int(s_u or s.get("updated_at_ms") or 0), s))
-        ordered.sort(key=lambda pair: pair[0])
+            s_c, s_u = self._canonical_session_timestamps(sid)
+            ordered.append((int(s_c or s.get("created_at_ms") or 0), int(s_u or s.get("updated_at_ms") or 0), s))
+        ordered.sort(key=lambda tup: tup[1])
 
         per_session: List[Dict[str, Any]] = []
-        for s_u, s in ordered:
+        for s_c, s_u, s in ordered:
             sid = str(s["shared_id"])
             needs_work = False
             eff_agy_mode = (
@@ -2043,11 +2058,18 @@ class SyncEngine:
                 if self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"]) > 0:
                     needs_work = True
                     break
-                if b["app_kind"] == APP_CODEX and s_u > 0 and self.config.mirror_codex_native:
-                    cm = self.codex.get_thread_meta(b["native_id"])
-                    if cm and abs(int(cm.get("updated_at_ms") or 0) - s_u) > 5000:
+                if b["app_kind"] == APP_CODEX and self.config.mirror_codex_native:
+                    if self.codex.has_legacy_ms_turns(b["native_id"]):
                         needs_work = True
                         break
+                    if s_c > 0 or s_u > 0:
+                        cm = self.codex.get_thread_meta(b["native_id"])
+                        if cm and (
+                            (s_u > 0 and abs(int(cm.get("updated_at_ms") or 0) - s_u) > 5000)
+                            or (s_c > 0 and abs(int(cm.get("created_at_ms") or 0) - s_c) > 5000)
+                        ):
+                            needs_work = True
+                            break
             if needs_work:
                 res = self.mirror_to_local_peers(sid, force_agy_push=force_agy_push)
                 if res.get("mirrored"):
@@ -2420,7 +2442,8 @@ class SyncEngine:
             shared_id=shared_id,
             after_seq=int(existing_local_target["synced_seq"]) if existing_local_target else 0,
             exclude_origin=(target_app, existing_local_target["native_id"]) if existing_local_target else None,
-            limit=200,
+            limit=500,
+            causal_order=True,
         )
         delta_text, stats = build_model_delta_payload(
             shared_id=shared_id,

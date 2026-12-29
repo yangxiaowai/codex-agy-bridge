@@ -552,6 +552,7 @@ class AgyAdapter:
                     live_ts = _iso_to_ms(str(st.get("updateTime") or ""))
                     if live_ts > 0:
                         updated_ms = live_ts
+                    live_crt = _iso_to_ms(str(meta.get("createTime") or ""))
                     if meta.get("projectId"):
                         pid = str(meta["projectId"])
                     pinned = bool(ann.get("pinned"))
@@ -559,6 +560,17 @@ class AgyAdapter:
                     archived = bool(ann.get("archived"))
                     if st.get("runState") == "RUN_STATE_RUNNING":
                         status = "RUNNING"
+                else:
+                    live_crt = 0
+                if live_crt > 0:
+                    created_ms = live_crt
+                else:
+                    first_tr = self._first_transcript_timestamp_ms(cid)
+                    if first_tr > 0:
+                        created_ms = first_tr
+                    else:
+                        lui = _iso_to_ms(r["last_user_input_time"])
+                        created_ms = min(lui, updated_ms) if (lui > 0 and updated_ms > 0) else (lui or updated_ms)
                 seen_ids.add(cid)
                 out.append(
                     {
@@ -573,7 +585,7 @@ class AgyAdapter:
                         "step_count": int(r["step_count"] or 0),
                         "model": "",
                         "updated_at_ms": updated_ms,
-                        "created_at_ms": _iso_to_ms(r["last_user_input_time"]) or updated_ms,
+                        "created_at_ms": created_ms,
                         "native_active": "RUNNING" in status,
                         "pinned": pinned,
                         "starred": starred,
@@ -638,6 +650,21 @@ class AgyAdapter:
                 return None
             ws_list = self._parse_workspace_uris(r["workspace_uris"])
             updated_ms = _iso_to_ms(r["last_modified_time"])
+            created_ms = 0
+            live_map = self.list_live_conversations(include_archived=False)
+            if live_map is not None and conversation_id in live_map:
+                lc = live_map[conversation_id]
+                live_crt = _iso_to_ms(str((lc.get("metadata") or {}).get("createTime") or ""))
+                live_upd = _iso_to_ms(str((lc.get("state") or {}).get("updateTime") or ""))
+                if live_crt > 0:
+                    created_ms = live_crt
+                if live_upd > 0:
+                    updated_ms = max(updated_ms, live_upd)
+            if created_ms <= 0:
+                created_ms = self._first_transcript_timestamp_ms(conversation_id)
+            if created_ms <= 0:
+                lui = _iso_to_ms(r["last_user_input_time"])
+                created_ms = min(lui, updated_ms) if (lui > 0 and updated_ms > 0) else (lui or updated_ms)
             return {
                 "app_kind": APP_ANTIGRAVITY,
                 "native_id": str(r["conversation_id"]),
@@ -650,7 +677,7 @@ class AgyAdapter:
                 "step_count": int(r["step_count"] or 0),
                 "model": "",
                 "updated_at_ms": updated_ms,
-                "created_at_ms": _iso_to_ms(r["last_user_input_time"]) or updated_ms,
+                "created_at_ms": created_ms,
                 "native_active": "RUNNING" in str(r["status"] or ""),
             }
         except sqlite3.Error:
@@ -670,6 +697,34 @@ class AgyAdapter:
                 return p
         return None
 
+    def _first_transcript_timestamp_ms(self, conversation_id: str) -> int:
+        """Read the earliest valid step timestamp from the head of transcript.jsonl (fast bounded scan)."""
+        tpath = self.transcript_path(conversation_id)
+        if tpath is None:
+            return 0
+        try:
+            with open(tpath, "r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh):
+                    if idx >= 40:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") == "USER_INPUT" and str(obj.get("source") or "") == "SYSTEM_SDK":
+                        continue
+                    ts = _iso_to_ms(obj.get("created_at"))
+                    if ts > 0:
+                        return ts
+        except OSError:
+            pass
+        return 0
+
     def read_conversation_events(
         self,
         conversation_id: str,
@@ -684,13 +739,33 @@ class AgyAdapter:
 
         meta = self.get_conversation_meta(conversation_id)
         origin_client = (meta or {}).get("originator") or "Antigravity App"
+        fallback_ts_ms = int((meta or {}).get("created_at_ms") or (meta or {}).get("updated_at_ms") or 0)
 
         events: List[Dict[str, Any]] = []
         tool_buf: List[str] = []
         files_buf: List[str] = []
         last_tool_step = 0
         last_tool_ts = 0
+        last_emitted_ts = 0
         last_model = ""
+
+        def _normalize_step_ts(raw_ms: int) -> int:
+            """Keep step timestamps authentic yet strictly monotonic in transcript order.
+
+            Antigravity records enqueue time on queued USER_INPUT steps, which can predate
+            the preceding PLANNER_RESPONSE completion time. Clamping to `last_emitted_ts + 1000`
+            preserves exact turn execution order and prevents causal_order sorting from swapping
+            the next user prompt ahead of the previous assistant reply.
+            """
+            nonlocal last_emitted_ts
+            eff = int(raw_ms or 0)
+            if eff <= 0:
+                eff = (last_emitted_ts + 1000) if last_emitted_ts > 0 else fallback_ts_ms
+            elif last_emitted_ts > 0 and eff < last_emitted_ts:
+                eff = last_emitted_ts + 1000
+            if eff > last_emitted_ts:
+                last_emitted_ts = eff
+            return eff
 
         def flush_tools() -> None:
             nonlocal tool_buf, files_buf
@@ -731,7 +806,7 @@ class AgyAdapter:
                         continue
                     stype = str(obj.get("type") or "")
                     step_idx = int(obj.get("step_index") if obj.get("step_index") is not None else line_no)
-                    ts_ms = _iso_to_ms(obj.get("created_at"))
+                    raw_ts_ms = _iso_to_ms(obj.get("created_at"))
 
                     if stype == "USER_INPUT":
                         flush_tools()
@@ -743,6 +818,7 @@ class AgyAdapter:
                             continue
                         if skip_user_hashes and hash_user_text(content) in skip_user_hashes:
                             continue
+                        ts_ms = _normalize_step_ts(raw_ts_ms)
                         events.append(
                             {
                                 "dedup_key": f"agy:{conversation_id}:step:{step_idx}",
@@ -763,6 +839,7 @@ class AgyAdapter:
                         if model:
                             last_model = model
                         tcalls = obj.get("tool_calls") or []
+                        step_ts_ms = 0
                         for tc in tcalls:
                             if not isinstance(tc, dict):
                                 continue
@@ -780,12 +857,15 @@ class AgyAdapter:
                                 tool_buf.append(f"$ {cmd[:140]}")
                             elif tname:
                                 tool_buf.append(f"tool:{tname}")
+                            if step_ts_ms <= 0:
+                                step_ts_ms = _normalize_step_ts(raw_ts_ms)
                             last_tool_step = step_idx
-                            last_tool_ts = ts_ms
+                            last_tool_ts = step_ts_ms
 
                         content = str(obj.get("content") or "").strip()
                         if content and not has_bridge_marker(content):
                             flush_tools()
+                            ts_ms = step_ts_ms if step_ts_ms > 0 else _normalize_step_ts(raw_ts_ms)
                             events.append(
                                 {
                                     "dedup_key": f"agy:{conversation_id}:step:{step_idx}",

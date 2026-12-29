@@ -163,15 +163,33 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertTrue(mirror_entries[0]["ok"])
         self.assertEqual(mirror_entries[0]["mirrored_turns"], 1)
 
-        # Inspect rollout file: must contain structured task_started, UserMessage, AgentMessage, response_item, task_complete
-        raw_lines = [json.loads(ln) for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        # Inspect rollout file (re-resolved after bridge-only rollout relocation to Turn 1's authentic date):
+        # must contain structured task_started, UserMessage, AgentMessage, response_item, task_complete
+        # with 10-digit Unix SECONDS on task_started/task_complete and 13-digit ms on item_completed!
+        rpath_cur = self.engine.codex.resolve_rollout_path(tid)
+        self.assertIsNotNone(rpath_cur)
+        assert rpath_cur is not None
+        raw_lines = [json.loads(ln) for ln in rpath_cur.read_text(encoding="utf-8").splitlines() if ln.strip()]
         ordinals = [r["ordinal"] for r in raw_lines]
         self.assertEqual(ordinals, list(range(len(raw_lines))))
+
+        task_starts = [r["payload"] for r in raw_lines if r["type"] == "event_msg" and r["payload"].get("type") == "task_started"]
+        task_ends = [r["payload"] for r in raw_lines if r["type"] == "event_msg" and r["payload"].get("type") == "task_complete"]
+        self.assertEqual(len(task_starts), 1)
+        self.assertEqual(len(task_ends), 1)
+        self.assertLess(task_starts[0]["started_at"], 10**11)  # Unix seconds, NOT milliseconds!
+        self.assertGreater(task_starts[0]["started_at"], 1700000000)
+        self.assertLess(task_ends[0]["started_at"], 10**11)
+        self.assertLess(task_ends[0]["completed_at"], 10**11)
+        self.assertGreaterEqual(task_ends[0]["completed_at"], task_ends[0]["started_at"])
 
         user_items = [r for r in raw_lines if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed" and r["payload"]["item"]["type"] == "UserMessage"]
         asst_items = [r for r in raw_lines if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed" and r["payload"]["item"]["type"] == "AgentMessage"]
         self.assertEqual(len(user_items), 1)
         self.assertEqual(len(asst_items), 1)
+        self.assertGreater(user_items[0]["payload"]["started_at_ms"], 10**12)
+        self.assertGreater(asst_items[0]["payload"]["completed_at_ms"], 10**12)
+        self.assertGreaterEqual(asst_items[0]["payload"]["completed_at_ms"], user_items[0]["payload"]["started_at_ms"])
         u_txt = user_items[0]["payload"]["item"]["content"][0]["text"]
         a_txt = asst_items[0]["payload"]["item"]["content"][0]["text"]
         self.assertIn("[Antigravity · @MacBook Pro", u_txt)
@@ -189,7 +207,10 @@ class TestNativeChatMirror(unittest.TestCase):
         # Idempotency: re-running mirror does NOT duplicate rollout records
         count_before = len(raw_lines)
         self.engine.mirror_to_local_peers(sid)
-        count_after = len([ln for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        rpath_cur2 = self.engine.codex.resolve_rollout_path(tid)
+        self.assertIsNotNone(rpath_cur2)
+        assert rpath_cur2 is not None
+        count_after = len([ln for ln in rpath_cur2.read_text(encoding="utf-8").splitlines() if ln.strip()])
         self.assertEqual(count_before, count_after)
 
         # No double context injection: Codex UserPromptSubmit sees synced_seq already caught up!
@@ -198,6 +219,7 @@ class TestNativeChatMirror(unittest.TestCase):
         process_codex_hook({"thread_id": tid}, event_override="Stop", config=self.cfg, engine=self.engine)
 
         # Now add Turn 2 in Antigravity and fire AGY Stop hook -> auto-mirrors Turn 2 into Codex!
+        # Also verify queued USER_INPUT with an enqueue timestamp EARLIER than Turn 1's reply stays strictly monotonic!
         _write_agy_transcript(
             self.cfg.agy_home,
             cid,
@@ -208,16 +230,28 @@ class TestNativeChatMirror(unittest.TestCase):
                     "content": "<USER_REQUEST>\nRemember codeword ORION-99 and fix parser.py\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T13:00:00+08:00.\n</ADDITIONAL_METADATA>",
                     "created_at": "2026-12-27T05:00:00Z",
                 },
-                {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Done! Noted ORION-99 and fixed edge case in src/parser.py.", "created_at": "2026-12-27T05:00:05Z"},
-                {"step_index": 2, "type": "USER_INPUT", "content": "Now write tests for parser.py", "created_at": "2026-12-27T05:02:00Z"},
-                {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Added test_parser.py with 5 cases.", "created_at": "2026-12-27T05:02:10Z"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Done! Noted ORION-99 and fixed edge case in src/parser.py.", "created_at": "2026-12-27T05:05:00Z"},
+                # Queued while Turn 1 was still running (05:03:00 < 05:05:00)!
+                {"step_index": 2, "type": "USER_INPUT", "content": "Now write tests for parser.py", "created_at": "2026-12-27T05:03:00Z"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "content": "Added test_parser.py with 5 cases.", "created_at": "2026-12-27T05:06:10Z"},
             ],
         )
         process_agy_hook({"hookEventName": "Stop", "conversationId": cid, "transcriptPath": str(tpath)}, config=self.cfg, engine=self.engine)
-        raw_lines2 = [json.loads(ln) for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        # Re-resolve rollout path because bridge-only rollout relocation may have moved it to match Turn 1's date!
+        rpath_after = self.engine.codex.resolve_rollout_path(tid)
+        self.assertIsNotNone(rpath_after)
+        assert rpath_after is not None
+        raw_lines2 = [json.loads(ln) for ln in rpath_after.read_text(encoding="utf-8").splitlines() if ln.strip()]
         user_items2 = [r for r in raw_lines2 if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed" and r["payload"]["item"]["type"] == "UserMessage"]
         self.assertEqual(len(user_items2), 2)
         self.assertIn("Now write tests for parser.py", user_items2[1]["payload"]["item"]["content"][0]["text"])
+        # Turn 2 MUST remain strictly after Turn 1 (zero timestamp inversions!)
+        all_item_ts = [
+            r["payload"]["started_at_ms"]
+            for r in raw_lines2
+            if r["type"] == "event_msg" and r["payload"].get("type") == "item_completed"
+        ]
+        self.assertEqual(all_item_ts, sorted(all_item_ts))
 
     def test_codex_writer_lock_defers_rollout_and_falls_back_to_prompt_hook(self) -> None:
         cid = "agy-conv-locked-01"
@@ -580,6 +614,85 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertFalse(any("userMessage" in s for s in st_lead))
         self.assertTrue(any("Found 2 root causes." in (s.get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")) for s in st_lead))
 
+    def test_agy_authentic_create_time_monotonic_queued_prompts_and_zst_rollout_sync(self) -> None:
+        """Verify AGY created_at_ms uses authentic creation time (not last_user_input_time), queued prompts stay monotonic, and .jsonl.zst rollouts sync cleanly."""
+        cid = "agy-ts-auth-01"
+        _write_agy_transcript(
+            self.cfg.agy_home,
+            cid,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Initial question Dec 20", "created_at": "2026-12-20T08:00:00Z"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Answer 1 finished at 08:10", "created_at": "2026-12-20T08:10:00Z"},
+                # Queued while Answer 1 was still running (08:05 < 08:10)!
+                {"step_index": 2, "type": "USER_INPUT", "content": "Follow-up queued at 08:05", "created_at": "2026-12-20T08:05:00Z"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4", "content": "Answer 2 finished at 08:12", "created_at": "2026-12-20T08:12:00Z"},
+            ],
+        )
+        # Seed conversation_summaries.db where last_user_input_time is Dec 29 (much later than Dec 20!)
+        self.cfg.agy_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+        sconn = sqlite3.connect(str(self.cfg.agy_summaries_db))
+        sconn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER,
+                last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT,
+                project_id TEXT, agent_name TEXT, last_user_input_time TEXT,
+                killed INTEGER, parent_conversation_id TEXT, nesting_depth INTEGER
+            )
+            """
+        )
+        sconn.execute(
+            """
+            INSERT INTO conversation_summaries VALUES (
+                ?, 'Auth Time Chat', 'Initial question', 4,
+                '2026-12-29T08:00:00Z', ?, 'IDLE', 'Antigravity App',
+                'proj-1', 'agent', '2026-12-29T07:59:00Z', 0, '', 0
+            )
+            """,
+            (cid, json.dumps([str(self.repo)])),
+        )
+        sconn.commit()
+        sconn.close()
+
+        meta = self.engine.agy.get_conversation_meta(cid)
+        self.assertIsNotNone(meta)
+        assert meta is not None
+        # created_at_ms MUST come from transcript's Dec 20 start (NOT Dec 29 last_user_input_time!)
+        self.assertEqual(meta["created_at_ms"], 1797753600000)
+
+        # Queued USER_INPUT at 08:05 MUST be clamped after Answer 1 (08:10) so causal_order never swaps them!
+        evs = self.engine.agy.read_conversation_events(cid)
+        self.assertEqual([e["role"] for e in evs], ["user", "assistant", "user", "assistant"])
+        ts_list = [e["created_at_ms"] for e in evs]
+        self.assertEqual(ts_list, sorted(ts_list))
+        self.assertGreater(evs[2]["created_at_ms"], evs[1]["created_at_ms"])
+
+        # Verify .jsonl.zst compressed rollout resolution & timestamp relocation
+        tid_zst = "codex-zst-01"
+        rpath_raw = _seed_codex_rollout(self.cfg.codex_home, tid_zst, str(self.repo))
+        zst_path = Path(str(rpath_raw) + ".zst")
+        zst_path.write_bytes(b"fake-zst-payload")
+        rpath_raw.unlink()
+        found = self.engine.codex.resolve_rollout_file(tid_zst)
+        self.assertEqual(found, (zst_path, True))
+        # Seed bridge-only thread_history so _rollout_has_native_turns recognizes bridge-only .zst safely
+        hconn = sqlite3.connect(str(self.cfg.codex_history_db))
+        hconn.execute("CREATE TABLE IF NOT EXISTS thread_turns (thread_id TEXT, turn_id TEXT)")
+        hconn.execute("INSERT INTO thread_turns VALUES (?, 'bridge-sync-zst-1-2')", (tid_zst,))
+        hconn.commit()
+        hconn.close()
+        ts_res = self.engine.codex.sync_thread_timestamps(
+            tid_zst,
+            created_at_ms=1797753600000,
+            updated_at_ms=1797754320000,
+        )
+        self.assertTrue(ts_res.get("ok"))
+        self.assertTrue(ts_res.get("relocated"))
+        # Relocated .zst file sits under 2026/12/20 while state_5.sqlite stores canonical `.jsonl` path
+        self.assertIn("/2026/12/20/", str(ts_res["rollout_path"]))
+        self.assertTrue(str(ts_res["rollout_path"]).endswith(".jsonl"))
+        self.assertTrue(Path(str(ts_res["rollout_path"]) + ".zst").is_file())
+
     def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
         # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
         mini_root = self.tmp / "mini"
@@ -634,15 +747,19 @@ class TestNativeChatMirror(unittest.TestCase):
             # Give Mac mini's async mirror thread a brief moment to write into Mac mini's Codex rollout
             deadline = time.time() + 3.0
             mirrored = False
+            resolved_mini_rp: Path | None = None
             while time.time() < deadline:
-                txt = mini_rpath.read_text(encoding="utf-8")
-                if "From MBP Antigravity: switch cache to LRU" in txt:
-                    mirrored = True
-                    break
+                resolved_mini_rp = mini_engine.codex.resolve_rollout_path(mini_codex_tid)
+                if resolved_mini_rp and resolved_mini_rp.is_file():
+                    txt = resolved_mini_rp.read_text(encoding="utf-8")
+                    if "From MBP Antigravity: switch cache to LRU" in txt:
+                        mirrored = True
+                        break
                 time.sleep(0.05)
 
             self.assertTrue(mirrored, "Mac mini Codex rollout did not receive auto-mirrored MBP Antigravity turn!")
-            mini_lines = [json.loads(ln) for ln in mini_rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert resolved_mini_rp is not None
+            mini_lines = [json.loads(ln) for ln in resolved_mini_rp.read_text(encoding="utf-8").splitlines() if ln.strip()]
             user_bubbles = [
                 r["payload"]["item"]["content"][0]["text"]
                 for r in mini_lines
@@ -698,21 +815,58 @@ class TestRealCodexNativeProjectionE2E(unittest.TestCase):
             self.assertEqual(ho["mirror"]["mirrored_turns"], 1)
             self.assertTrue(ho["mirror"]["projected"])
 
-            # Verify Codex's OWN thread_history_1.sqlite now contains real projected native chat bubbles!
+            # Verify Codex's OWN thread_history_1.sqlite now contains real projected native chat bubbles
+            # with Unix SECONDS in thread_turns (NOT 13-digit ms -> Year 58958!) and ms in thread_items!
             hist_db = cfg.codex_history_db
             self.assertTrue(hist_db.is_file(), "thread_history_1.sqlite not created by Codex projector")
             conn = sqlite3.connect(f"file:{hist_db}?mode=ro", uri=True)
-            turns = conn.execute("SELECT turn_id, status FROM thread_turns WHERE thread_id = ?", (tid,)).fetchall()
-            items = conn.execute("SELECT item_type, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC", (tid,)).fetchall()
+            turns = conn.execute(
+                "SELECT turn_id, status, started_at, completed_at FROM thread_turns WHERE thread_id = ?",
+                (tid,),
+            ).fetchall()
+            items = conn.execute(
+                "SELECT item_type, item_json, started_at_ms, completed_at_ms FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC",
+                (tid,),
+            ).fetchall()
             conn.close()
 
             self.assertEqual(len(turns), 1)
             self.assertTrue(turns[0][0].startswith(BRIDGE_MIRROR_TURN_PREFIX))
+            self.assertGreater(int(turns[0][2]), 1700000000)
+            self.assertLess(int(turns[0][2]), 10**11)  # 10-digit Unix seconds!
+            self.assertGreater(int(turns[0][3]), 1700000000)
+            self.assertLess(int(turns[0][3]), 10**11)
             self.assertEqual([i[0] for i in items], ["userMessage", "agentMessage"])
+            self.assertGreater(int(items[0][2] or 0), 10**12)
+            self.assertGreater(int(items[1][3] or 0), 10**12)
             self.assertIn("[Antigravity · @MacBook Pro", items[0][1])
             self.assertIn("ZENITH-2026", items[0][1])
             self.assertIn("**`Antigravity`**", items[1][1])
             self.assertIn("15s ping/pong heartbeat", items[1][1])
+
+            # Verify repair_mirrored_thread heals legacy 13-digit ms rows back to 10-digit seconds!
+            rpath = eng.codex.resolve_rollout_path(tid)
+            self.assertIsNotNone(rpath)
+            assert rpath is not None
+            corrupted = []
+            for ln in rpath.read_text(encoding="utf-8").splitlines():
+                obj = json.loads(ln)
+                pl = obj.get("payload")
+                if isinstance(pl, dict) and pl.get("type") in ("task_started", "task_complete"):
+                    if "started_at" in pl:
+                        pl["started_at"] = int(pl["started_at"]) * 1000
+                    if "completed_at" in pl:
+                        pl["completed_at"] = int(pl["completed_at"]) * 1000
+                corrupted.append(json.dumps(obj, ensure_ascii=False))
+            rpath.write_text("\n".join(corrupted) + "\n", encoding="utf-8")
+            rep = eng.codex.repair_mirrored_thread(tid)
+            self.assertTrue(rep.get("ok"), f"repair failed: {rep}")
+            self.assertTrue(rep.get("reprojected"))
+            conn = sqlite3.connect(f"file:{hist_db}?mode=ro", uri=True)
+            fixed_turn = conn.execute("SELECT started_at, completed_at FROM thread_turns WHERE thread_id = ?", (tid,)).fetchone()
+            conn.close()
+            self.assertLess(int(fixed_turn[0]), 10**11)
+            self.assertLess(int(fixed_turn[1]), 10**11)
 
             # Verify anti-echo: reading Codex thread back yields ZERO echoed events!
             self.assertEqual(eng.codex.read_thread_events(tid), [])
@@ -802,15 +956,13 @@ class TestRealCodexNativeProjectionE2E(unittest.TestCase):
                     int(by_id[tid_5d]["recencyAt"]),
                     f"recencyAt mismatch on sortKey={sort_key}: {by_id}",
                 )
-                # For updated_at & recency_at (Codex Desktop sidebar sort), 1d-ago MUST sort ahead of 5d-ago
-                # even when synced out of order! (created_at orders by rollout filename/UUIDv7, which
-                # sync_project satisfies by creating unbound sessions oldest-first.)
-                if sort_key in ("updated_at", "recency_at"):
-                    self.assertLess(
-                        ids.index(tid_1d),
-                        ids.index(tid_5d),
-                        f"1d-ago thread did not sort ahead of 5d-ago thread for sortKey={sort_key}",
-                    )
+                # ALL THREE sortKeys (`updated_at`, `recency_at`, AND `created_at`!) MUST sort
+                # 1d-ago strictly ahead of 5d-ago even when synced out of order!
+                self.assertLess(
+                    ids.index(tid_1d),
+                    ids.index(tid_5d),
+                    f"1d-ago thread did not sort ahead of 5d-ago thread for sortKey={sort_key}",
+                )
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

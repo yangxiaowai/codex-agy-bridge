@@ -9,6 +9,7 @@ import json
 import os
 import re
 import select
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -817,47 +818,188 @@ class CodexAdapter:
                     except Exception:
                         pass
 
-    def resolve_rollout_path(self, thread_id: str) -> Optional[Path]:
-        """Locate the rollout JSONL file for a Codex thread."""
+    def resolve_rollout_file(self, thread_id: str) -> Optional[Tuple[Path, bool]]:
+        """Locate a Codex thread's rollout file on disk, supporting both `.jsonl` and Codex-compressed `.jsonl.zst`."""
         meta = self.get_thread_meta(thread_id)
-        if meta and meta.get("rollout_path") and os.path.isfile(meta["rollout_path"]):
-            return Path(meta["rollout_path"])
+        if meta and meta.get("rollout_path"):
+            rp = Path(meta["rollout_path"])
+            if rp.is_file():
+                return (rp, rp.name.endswith(".zst"))
+            zst = Path(str(rp) + ".zst") if not rp.name.endswith(".zst") else rp
+            if zst.is_file():
+                return (zst, True)
         sessions_dir = self.config.codex_home / "sessions"
         if sessions_dir.is_dir():
-            for match in sessions_dir.rglob(f"*{thread_id}.jsonl"):
-                if match.is_file():
-                    return match
+            for suffix, is_zst in ((f"*{thread_id}.jsonl", False), (f"*{thread_id}.jsonl.zst", True)):
+                for match in sessions_dir.rglob(suffix):
+                    if match.is_file():
+                        return (match, is_zst)
         return None
 
+    def resolve_rollout_path(self, thread_id: str) -> Optional[Path]:
+        """Locate the uncompressed `.jsonl` rollout file for a Codex thread."""
+        found = self.resolve_rollout_file(thread_id)
+        if found is None:
+            return None
+        path, is_zst = found
+        return None if is_zst else path
+
     @staticmethod
-    def _rollout_has_native_turns(rpath: Path) -> bool:
-        """Return True if the rollout contains any user/assistant message NOT created by bridge mirroring."""
+    def _decompress_zst_rollout(zst_path: Path) -> Optional[Path]:
+        """Decompress a Codex `.jsonl.zst` rollout back to `.jsonl` using system `zstd` when available."""
+        if not zst_path.is_file() or not zst_path.name.endswith(".zst"):
+            return zst_path if zst_path.is_file() else None
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            return None
+        out_path = Path(str(zst_path)[: -len(".zst")])
+        tmp_path = out_path.with_suffix(out_path.suffix + ".unzst.tmp")
         try:
-            with open(rpath, "r", encoding="utf-8", errors="replace") as rf:
-                for raw_line in rf:
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(obj, dict) or obj.get("type") != "response_item":
-                        continue
-                    payload = obj.get("payload")
-                    if not isinstance(payload, dict) or payload.get("type") != "message":
-                        continue
-                    role = payload.get("role")
-                    if role not in ("user", "assistant"):
-                        continue
-                    if is_bridge_mirror_id(payload.get("id")):
-                        continue
-                    text = CodexAdapter._extract_responses_api_text(payload.get("content"))
-                    if text and not text.startswith("<environment_context>") and not text.startswith("<permissions"):
-                        return True
+            proc = subprocess.run(
+                [zstd_bin, "-d", "-f", "-q", str(zst_path), "-o", str(tmp_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                os.replace(tmp_path, out_path)
+                try:
+                    zst_path.unlink()
+                except OSError:
+                    pass
+                return out_path
+        except Exception:
+            pass
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
         except OSError:
-            return False
+            pass
+        return None
+
+    def _rollout_has_native_turns(self, rpath: Path, thread_id: str = "") -> bool:
+        """Return True if the rollout contains any user/assistant message NOT created by bridge mirroring."""
+        if rpath.name.endswith(".zst"):
+            # Avoid decompressing just to inspect; check thread_history_1.sqlite first!
+            if thread_id:
+                conn = _open_ro_sqlite(self.config.codex_history_db)
+                if conn is not None:
+                    try:
+                        tables = {
+                            r[0]
+                            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        }
+                        if "thread_turns" in tables:
+                            total = conn.execute(
+                                "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?",
+                                (thread_id,),
+                            ).fetchone()[0]
+                            native = conn.execute(
+                                "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ? AND turn_id NOT LIKE 'bridge-sync-%'",
+                                (thread_id,),
+                            ).fetchone()[0]
+                            if int(total or 0) > 0:
+                                return int(native or 0) > 0
+                    except sqlite3.Error:
+                        pass
+                    finally:
+                        conn.close()
+            # Fallback to streaming zstd -dc when available
+            zstd_bin = shutil.which("zstd")
+            if not zstd_bin:
+                return True  # Fail-safe: never relocate unknown compressed thread
+            try:
+                proc = subprocess.run(
+                    [zstd_bin, "-dc", str(rpath)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0:
+                    return True
+                lines = proc.stdout.splitlines()
+            except Exception:
+                return True
+        else:
+            try:
+                lines = rpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return False
+
+        for raw_line in lines:
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "response_item":
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "message":
+                continue
+            role = payload.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            if is_bridge_mirror_id(payload.get("id")):
+                continue
+            text = CodexAdapter._extract_responses_api_text(payload.get("content"))
+            if text and not text.startswith("<environment_context>") and not text.startswith("<permissions"):
+                return True
         return False
+
+    def _expected_rollout_path(self, thread_id: str, created_at_ms: int, is_zst: bool = False) -> Optional[Path]:
+        """Compute Codex's canonical `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl[.zst]` path."""
+        if not thread_id or created_at_ms <= 0:
+            return None
+        try:
+            dt_loc = datetime.datetime.fromtimestamp(created_at_ms / 1000.0).astimezone()
+            if dt_loc.year <= 1970:
+                return None
+        except (OSError, ValueError, OverflowError):
+            return None
+        ext = ".jsonl.zst" if is_zst else ".jsonl"
+        return (
+            self.config.codex_home
+            / "sessions"
+            / dt_loc.strftime("%Y")
+            / dt_loc.strftime("%m")
+            / dt_loc.strftime("%d")
+            / f"rollout-{dt_loc.strftime('%Y-%m-%dT%H-%M-%S')}-{thread_id}{ext}"
+        )
+
+    def _relocate_bridge_rollout(
+        self,
+        rpath: Path,
+        thread_id: str,
+        created_at_ms: int,
+        is_zst: bool = False,
+    ) -> Tuple[Path, Optional[str]]:
+        """Relocate a bridge-only rollout to match authentic `created_at_ms` so `sortKey=created_at` sorts accurately.
+
+        Returns `(actual_disk_path, canonical_db_rollout_path_if_moved)`.
+        Codex's `state_5.sqlite.threads.rollout_path` always stores the uncompressed `.jsonl` path even when
+        the on-disk file is `.jsonl.zst`.
+        """
+        target = self._expected_rollout_path(thread_id, created_at_ms, is_zst=is_zst)
+        if target is None or not rpath.is_file():
+            return rpath, None
+        try:
+            if rpath.resolve() == target.resolve():
+                return rpath, None
+        except OSError:
+            if str(rpath) == str(target):
+                return rpath, None
+        if target.exists():
+            return rpath, None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(rpath), str(target))
+            db_path_str = str(target)[: -len(".zst")] if is_zst else str(target)
+            return target, db_path_str
+        except OSError:
+            return rpath, None
 
     def _sync_rollout_timestamps(
         self,
@@ -866,10 +1008,10 @@ class CodexAdapter:
         updated_at_ms: int = 0,
         has_native_turns: bool = False,
     ) -> None:
-        """Align rollout session_meta timestamp (for bridge-only threads) and file mtime."""
+        """Align rollout session_meta timestamp (for uncompressed bridge-only threads) and file mtime."""
         if not rpath.is_file():
             return
-        if not has_native_turns and created_at_ms > 0:
+        if not has_native_turns and not rpath.name.endswith(".zst") and created_at_ms > 0:
             try:
                 raw_text = rpath.read_text(encoding="utf-8", errors="replace")
                 lines = raw_text.splitlines()
@@ -905,11 +1047,12 @@ class CodexAdapter:
         created_at_ms: int = 0,
         updated_at_ms: int = 0,
     ) -> Dict[str, Any]:
-        """Synchronize an idle Codex thread's rollout mtime + state_5.sqlite sort timestamps.
+        """Synchronize an idle Codex thread's rollout path/mtime + state_5.sqlite sort timestamps.
 
-        Aligns `created_at`/`updated_at`/`recency_at` (and `*_ms` columns) with the canonical
-        shared conversation activity timestamps so Codex Desktop displays authentic ages and
-        interleaves synced `[AGY]` threads in exact chronological order across all sort keys
+        Aligns `created_at`/`updated_at`/`recency_at` (and `*_ms` columns) AND relocates
+        bridge-only rollout files (`sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl[.zst]`)
+        to match authentic conversation creation time so Codex Desktop displays authentic ages and
+        interleaves synced `[AGY]` threads in exact chronological order across ALL sort keys
         (`updated_at`, `created_at`, `recency_at`). Strictly refuses while writer-locked.
         """
         if not thread_id or (created_at_ms <= 0 and updated_at_ms <= 0):
@@ -925,8 +1068,10 @@ class CodexAdapter:
         eff_c = int(created_at_ms or updated_at_ms)
         eff_u = max(eff_c, int(updated_at_ms or created_at_ms))
 
-        rpath = self.resolve_rollout_path(thread_id)
-        if rpath is not None:
+        new_db_rollout_path: Optional[str] = None
+        found = self.resolve_rollout_file(thread_id)
+        if found is not None:
+            rpath, is_zst = found
             self.config.ensure_dirs()
             side_lock_path = self.config.locks_dir / f"codex-rollout-{thread_id}.lock"
             lock_fd = os.open(str(side_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
@@ -934,13 +1079,28 @@ class CodexAdapter:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 if self.is_thread_writer_locked(thread_id) is True:
                     return {"ok": False, "locked": True, "updated": False, "reason": "writer lock became active"}
-                has_native = self._rollout_has_native_turns(rpath)
+                has_native = self._rollout_has_native_turns(rpath, thread_id=thread_id)
                 self._sync_rollout_timestamps(
                     rpath,
                     created_at_ms=eff_c,
                     updated_at_ms=eff_u,
                     has_native_turns=has_native,
                 )
+                if not has_native and eff_c > 0:
+                    moved_path, moved_db_rp = self._relocate_bridge_rollout(
+                        rpath,
+                        thread_id=thread_id,
+                        created_at_ms=eff_c,
+                        is_zst=is_zst,
+                    )
+                    if moved_db_rp:
+                        new_db_rollout_path = moved_db_rp
+                        rpath = moved_path
+                        if eff_u > 0:
+                            try:
+                                os.utime(rpath, (eff_u / 1000.0, eff_u / 1000.0))
+                            except OSError:
+                                pass
             finally:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -953,7 +1113,7 @@ class CodexAdapter:
 
         db_path = self.config.codex_state_db
         if not db_path.exists():
-            return {"ok": True, "updated": False, "created_at_ms": eff_c, "updated_at_ms": eff_u}
+            return {"ok": True, "updated": bool(new_db_rollout_path), "created_at_ms": eff_c, "updated_at_ms": eff_u}
 
         db_updated = False
         conn: Optional[sqlite3.Connection] = None
@@ -963,22 +1123,24 @@ class CodexAdapter:
             conn.execute("PRAGMA busy_timeout = 5000;")
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
             if "id" not in cols:
-                return {"ok": True, "updated": False}
+                return {"ok": True, "updated": bool(new_db_rollout_path)}
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if not row:
                 conn.execute("ROLLBACK")
-                return {"ok": True, "updated": False, "reason": "thread_not_found"}
+                return {"ok": True, "updated": bool(new_db_rollout_path), "reason": "thread_not_found"}
 
             cur_c = int(row["created_at_ms"] or (int(row["created_at"] or 0) * 1000)) if "created_at_ms" in cols else int(row["created_at"] or 0) * 1000
             cur_u = int(row["updated_at_ms"] or (int(row["updated_at"] or 0) * 1000)) if "updated_at_ms" in cols else int(row["updated_at"] or 0) * 1000
             cur_r = int(row["recency_at_ms"] or (int(row["recency_at"] or 0) * 1000)) if "recency_at_ms" in cols else cur_u
+            cur_rp = str(row["rollout_path"] or "") if "rollout_path" in cols else ""
 
-            # Only write if any sort column drifts by > 2s
+            # Write if any sort column drifts by > 2s OR rollout_path was relocated
             drift = (
                 abs(cur_c - eff_c) > 2000
                 or abs(cur_u - eff_u) > 2000
                 or abs(cur_r - eff_u) > 2000
+                or (new_db_rollout_path is not None and new_db_rollout_path != cur_rp)
             )
             if drift:
                 set_clauses: List[str] = []
@@ -996,6 +1158,9 @@ class CodexAdapter:
                     if col_name in cols:
                         set_clauses.append(f"{col_name} = ?")
                         params.append(val)
+                if new_db_rollout_path and "rollout_path" in cols:
+                    set_clauses.append("rollout_path = ?")
+                    params.append(new_db_rollout_path)
                 if set_clauses:
                     params.append(thread_id)
                     conn.execute(
@@ -1020,7 +1185,9 @@ class CodexAdapter:
 
         return {
             "ok": True,
-            "updated": db_updated,
+            "updated": db_updated or bool(new_db_rollout_path),
+            "relocated": bool(new_db_rollout_path),
+            "rollout_path": new_db_rollout_path,
             "created_at_ms": eff_c,
             "updated_at_ms": eff_u,
         }
@@ -1055,8 +1222,8 @@ class CodexAdapter:
                 "error": f"Codex thread #{thread_id[:8]} currently has an active writer; deferred native rollout mirror.",
             }
 
-        rpath = self.resolve_rollout_path(thread_id)
-        if rpath is None:
+        found_rf = self.resolve_rollout_file(thread_id)
+        if found_rf is None:
             return {
                 "ok": False,
                 "missing_rollout": True,
@@ -1064,6 +1231,18 @@ class CodexAdapter:
                 "mirrored_turns": 0,
                 "error": f"Rollout JSONL not found for Codex thread #{thread_id[:8]}.",
             }
+        rpath, is_zst = found_rf
+        if is_zst:
+            decompressed = self._decompress_zst_rollout(rpath)
+            if decompressed is None:
+                return {
+                    "ok": False,
+                    "missing_rollout": True,
+                    "thread_id": thread_id,
+                    "mirrored_turns": 0,
+                    "error": f"Rollout for Codex thread #{thread_id[:8]} is zstd-compressed and zstd is unavailable.",
+                }
+            rpath = decompressed
 
         self.config.ensure_dirs()
         side_lock_path = self.config.locks_dir / f"codex-rollout-{thread_id}.lock"
@@ -1083,6 +1262,7 @@ class CodexAdapter:
                 }
 
             last_ordinal = -1
+            last_rollout_ts_ms = 0
             existing_turn_ids: set[str] = set()
             with open(rpath, "r", encoding="utf-8", errors="replace") as rf:
                 for raw_line in rf:
@@ -1098,6 +1278,10 @@ class CodexAdapter:
                     ord_val = obj.get("ordinal")
                     if isinstance(ord_val, int):
                         last_ordinal = max(last_ordinal, ord_val)
+                    if obj.get("type") != "session_meta":
+                        rec_ts = _iso_to_ms(obj.get("timestamp"))
+                        if rec_ts > last_rollout_ts_ms:
+                            last_rollout_ts_ms = rec_ts
                     payload = obj.get("payload")
                     if isinstance(payload, dict):
                         pt = payload.get("turn_id")
@@ -1117,8 +1301,17 @@ class CodexAdapter:
                     continue
 
                 started_ms = int(turn.get("started_at_ms") or int(time.time() * 1000))
+                if last_rollout_ts_ms > 0 and started_ms < last_rollout_ts_ms:
+                    started_ms = last_rollout_ts_ms + 1000
                 completed_ms = max(started_ms + 50, int(turn.get("completed_at_ms") or started_ms + 50))
+                asst_start_ms = int(turn.get("assistant_started_at_ms") or started_ms)
+                asst_start_ms = max(started_ms, min(asst_start_ms, completed_ms))
+                last_rollout_ts_ms = max(last_rollout_ts_ms, completed_ms)
                 dur_ms = max(1, completed_ms - started_ms)
+                # Codex `task_started.started_at` and `task_complete.started_at/completed_at`
+                # are stored in Unix SECONDS (10 digits), while `item_completed` uses `*_at_ms` (13 digits).
+                started_sec = started_ms // 1000
+                completed_sec = max(started_sec, completed_ms // 1000)
                 ts_start_iso = _ms_to_iso_z(started_ms)
                 ts_end_iso = _ms_to_iso_z(completed_ms)
 
@@ -1130,7 +1323,7 @@ class CodexAdapter:
                             "type": "task_started",
                             "turn_id": turn_id,
                             "root_turn_id": turn_id,
-                            "started_at": started_ms,
+                            "started_at": started_sec,
                             "turn_attribution": {
                                 "turn_id": turn_id,
                                 "turn_trigger": "composer",
@@ -1160,6 +1353,8 @@ class CodexAdapter:
                                 "type": "item_completed",
                                 "thread_id": thread_id,
                                 "turn_id": turn_id,
+                                "started_at_ms": started_ms,
+                                "completed_at_ms": started_ms,
                                 "item": {
                                     "type": "UserMessage",
                                     "id": f"{BRIDGE_MIRROR_TURN_PREFIX}u-{turn_id}",
@@ -1177,6 +1372,8 @@ class CodexAdapter:
                                 "type": "item_completed",
                                 "thread_id": thread_id,
                                 "turn_id": turn_id,
+                                "started_at_ms": asst_start_ms,
+                                "completed_at_ms": completed_ms,
                                 "item": {
                                     "type": "AgentMessage",
                                     "id": f"{BRIDGE_MIRROR_TURN_PREFIX}a-{turn_id}",
@@ -1209,8 +1406,8 @@ class CodexAdapter:
                             "turn_id": turn_id,
                             "root_turn_id": turn_id,
                             "last_agent_message": asst_text,
-                            "started_at": started_ms,
-                            "completed_at": completed_ms,
+                            "started_at": started_sec,
+                            "completed_at": completed_sec,
                             "duration_ms": dur_ms,
                         },
                     }
@@ -1294,6 +1491,287 @@ class CodexAdapter:
             out["timestamps"] = ts_sync
         if projection_warning:
             out["projection_warning"] = projection_warning
+        return out
+
+    def has_legacy_ms_turns(self, thread_id: str) -> bool:
+        """Return True if thread_history_1.sqlite still holds legacy ms-scale started_at/completed_at (>= 1e11)."""
+        if not thread_id:
+            return False
+        conn = _open_ro_sqlite(self.config.codex_history_db)
+        if conn is None:
+            return False
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "thread_turns" not in tables:
+                return False
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ? AND (started_at >= 100000000000 OR completed_at >= 100000000000)",
+                (thread_id,),
+            ).fetchone()[0]
+            return int(cnt or 0) > 0
+        except sqlite3.Error:
+            return False
+        finally:
+            conn.close()
+
+    def repair_mirrored_thread(
+        self,
+        thread_id: str,
+        created_at_ms: int = 0,
+        updated_at_ms: int = 0,
+        strip_bridge_turns: bool = False,
+        refresh_projection: bool = True,
+    ) -> Dict[str, Any]:
+        """Repair legacy mirrored turns (ms->s unit bug, missing item ms, inversions, or echoed turns) and re-project.
+
+        Strictly refuses while the Codex thread writer lock is active.
+        """
+        if not thread_id:
+            return {"ok": False, "error": "Empty thread_id"}
+        if self.is_thread_writer_locked(thread_id) is True:
+            return {"ok": False, "locked": True, "thread_id": thread_id, "error": "Codex thread writer lock is active"}
+
+        found = self.resolve_rollout_file(thread_id)
+        if found is None:
+            return {"ok": False, "missing_rollout": True, "thread_id": thread_id, "error": "Rollout file not found"}
+        rpath, is_zst = found
+        if is_zst:
+            unpacked = self._decompress_zst_rollout(rpath)
+            if unpacked is None:
+                return {"ok": False, "thread_id": thread_id, "error": "Unable to decompress .jsonl.zst rollout"}
+            rpath = unpacked
+
+        self.config.ensure_dirs()
+        side_lock_path = self.config.locks_dir / f"codex-rollout-{thread_id}.lock"
+        lock_fd = os.open(str(side_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fixed_turns = 0
+        stripped_lines = 0
+        fixed_inversions = 0
+        changed = False
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if self.is_thread_writer_locked(thread_id) is True:
+                return {"ok": False, "locked": True, "thread_id": thread_id, "error": "writer lock became active"}
+
+            raw_lines = rpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            repaired_objs: List[Any] = []
+            turn_start_ms: Dict[str, int] = {}
+            turn_end_ms: Dict[str, int] = {}
+            last_bridge_ts_ms = 0
+
+            for raw in raw_lines:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    repaired_objs.append(s)
+                    continue
+                if not isinstance(obj, dict):
+                    repaired_objs.append(obj)
+                    continue
+
+                tp = obj.get("type")
+                pl = obj.get("payload")
+                is_bridge_rec = False
+                tid_val = ""
+                if isinstance(pl, dict):
+                    tid_val = str(pl.get("turn_id") or "")
+                    if is_bridge_mirror_id(tid_val) or is_bridge_mirror_id(pl.get("id")):
+                        is_bridge_rec = True
+                    elif isinstance(pl.get("item"), dict) and is_bridge_mirror_id(pl["item"].get("id")):
+                        is_bridge_rec = True
+
+                if strip_bridge_turns and is_bridge_rec:
+                    stripped_lines += 1
+                    changed = True
+                    continue
+
+                if is_bridge_rec and isinstance(pl, dict):
+                    pt = pl.get("type")
+                    rec_ts_ms = _iso_to_ms(obj.get("timestamp"))
+                    if tp == "event_msg" and pt == "task_started":
+                        st_raw = int(pl.get("started_at") or 0)
+                        st_ms = st_raw if st_raw >= 10**11 else (rec_ts_ms or (st_raw * 1000))
+                        if last_bridge_ts_ms > 0 and st_ms < last_bridge_ts_ms:
+                            st_ms = last_bridge_ts_ms + 1000
+                            fixed_inversions += 1
+                            changed = True
+                        turn_start_ms[tid_val] = st_ms
+                        last_bridge_ts_ms = max(last_bridge_ts_ms, st_ms)
+                        new_sec = st_ms // 1000
+                        new_iso = _ms_to_iso_z(st_ms)
+                        if st_raw != new_sec:
+                            pl["started_at"] = new_sec
+                            fixed_turns += 1
+                            changed = True
+                        if obj.get("timestamp") != new_iso:
+                            obj["timestamp"] = new_iso
+                            changed = True
+                    elif tp == "response_item" and pt == "message":
+                        role = pl.get("role")
+                        target_ms = turn_start_ms.get(tid_val, rec_ts_ms) if role == "user" else max(rec_ts_ms, turn_start_ms.get(tid_val, 0), last_bridge_ts_ms)
+                        if target_ms > 0:
+                            last_bridge_ts_ms = max(last_bridge_ts_ms, target_ms)
+                            if role != "user":
+                                turn_end_ms[tid_val] = max(turn_end_ms.get(tid_val, 0), target_ms)
+                            new_iso = _ms_to_iso_z(target_ms)
+                            if obj.get("timestamp") != new_iso:
+                                obj["timestamp"] = new_iso
+                                changed = True
+                    elif tp == "event_msg" and pt == "item_completed":
+                        item = pl.get("item") if isinstance(pl.get("item"), dict) else {}
+                        itype = item.get("type")
+                        t_start = turn_start_ms.get(tid_val, rec_ts_ms)
+                        if itype == "UserMessage":
+                            target_ms = t_start or rec_ts_ms
+                            s_ms = target_ms
+                            e_ms = target_ms
+                        else:
+                            target_ms = max(rec_ts_ms, t_start, last_bridge_ts_ms)
+                            s_ms = max(t_start, min(rec_ts_ms or target_ms, target_ms))
+                            e_ms = target_ms
+                            turn_end_ms[tid_val] = max(turn_end_ms.get(tid_val, 0), e_ms)
+                        if target_ms > 0:
+                            last_bridge_ts_ms = max(last_bridge_ts_ms, e_ms)
+                            new_iso = _ms_to_iso_z(e_ms)
+                            if obj.get("timestamp") != new_iso:
+                                obj["timestamp"] = new_iso
+                                changed = True
+                            if pl.get("started_at_ms") != s_ms or pl.get("completed_at_ms") != e_ms:
+                                pl["started_at_ms"] = s_ms
+                                pl["completed_at_ms"] = e_ms
+                                changed = True
+                    elif tp == "event_msg" and pt == "task_complete":
+                        st_raw = int(pl.get("started_at") or 0)
+                        co_raw = int(pl.get("completed_at") or 0)
+                        st_ms = turn_start_ms.get(tid_val) or (st_raw if st_raw >= 10**11 else (st_raw * 1000))
+                        co_ms_raw = co_raw if co_raw >= 10**11 else (rec_ts_ms or (co_raw * 1000))
+                        co_ms = max(st_ms + 50, turn_end_ms.get(tid_val, 0), co_ms_raw, last_bridge_ts_ms)
+                        last_bridge_ts_ms = max(last_bridge_ts_ms, co_ms)
+                        st_sec = st_ms // 1000
+                        co_sec = max(st_sec, co_ms // 1000)
+                        dur_ms = max(1, co_ms - st_ms)
+                        new_iso = _ms_to_iso_z(co_ms)
+                        if st_raw != st_sec or co_raw != co_sec or int(pl.get("duration_ms") or 0) != dur_ms:
+                            pl["started_at"] = st_sec
+                            pl["completed_at"] = co_sec
+                            pl["duration_ms"] = dur_ms
+                            changed = True
+                        if obj.get("timestamp") != new_iso:
+                            obj["timestamp"] = new_iso
+                            changed = True
+                elif tp != "session_meta":
+                    rec_ts_ms = _iso_to_ms(obj.get("timestamp"))
+                    if rec_ts_ms > last_bridge_ts_ms:
+                        last_bridge_ts_ms = rec_ts_ms
+
+                repaired_objs.append(obj)
+
+            if changed:
+                if stripped_lines > 0:
+                    for idx, item in enumerate(repaired_objs):
+                        if isinstance(item, dict) and "ordinal" in item:
+                            item["ordinal"] = idx
+                tmp_path = rpath.with_suffix(rpath.suffix + ".repair.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as wf:
+                    for item in repaired_objs:
+                        wf.write((item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)) + "\n")
+                    wf.flush()
+                    try:
+                        os.fsync(wf.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, rpath)
+        except OSError as exc:
+            return {"ok": False, "thread_id": thread_id, "error": str(exc)}
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+        reprojected = False
+        reproj_err = ""
+        # Check if thread_history_1.sqlite still holds stale ms-scale started_at even if rollout didn't change
+        needs_reproj = changed
+        hdb = self.config.codex_history_db
+        if not needs_reproj and hdb.exists():
+            rconn = _open_ro_sqlite(hdb)
+            if rconn is not None:
+                try:
+                    bad_cnt = rconn.execute(
+                        "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ? AND (started_at >= 100000000000 OR completed_at >= 100000000000)",
+                        (thread_id,),
+                    ).fetchone()[0]
+                    if int(bad_cnt or 0) > 0:
+                        needs_reproj = True
+                except sqlite3.Error:
+                    pass
+                finally:
+                    rconn.close()
+
+        if needs_reproj and refresh_projection and self.config.codex_bin:
+            if hdb.exists() and self.is_thread_writer_locked(thread_id) is not True:
+                hconn: Optional[sqlite3.Connection] = None
+                try:
+                    hconn = sqlite3.connect(str(hdb), timeout=5.0, isolation_level=None)
+                    hconn.execute("PRAGMA busy_timeout = 5000;")
+                    hconn.execute("BEGIN IMMEDIATE")
+                    for tbl in ("thread_history_projection_state", "thread_turns", "thread_items"):
+                        hconn.execute(f"DELETE FROM {tbl} WHERE thread_id = ?", (thread_id,))
+                    hconn.execute("COMMIT")
+                except sqlite3.Error as exc:
+                    if hconn is not None:
+                        try:
+                            hconn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    reproj_err = str(exc)
+                finally:
+                    if hconn is not None:
+                        try:
+                            hconn.close()
+                        except sqlite3.Error:
+                            pass
+            if not reproj_err:
+                _, err = self._run_rpc_session(
+                    [("thread/resume", {"threadId": thread_id, "persistExtendedHistory": True})],
+                    timeout_sec=15.0,
+                )
+                if err:
+                    reproj_err = err
+                else:
+                    reprojected = True
+
+        # Align timestamps + relocate bridge-only rollout path to match authentic created_at_ms
+        eff_c, eff_u = int(created_at_ms or 0), int(updated_at_ms or 0)
+        if eff_c <= 0 or eff_u <= 0:
+            auth_c, auth_u = self.get_authentic_thread_timestamps(thread_id)
+            eff_c = eff_c or auth_c
+            eff_u = eff_u or auth_u
+        ts_res = self.sync_thread_timestamps(thread_id, created_at_ms=eff_c, updated_at_ms=eff_u) if (eff_c > 0 or eff_u > 0) else {"ok": True}
+
+        out: Dict[str, Any] = {
+            "ok": not reproj_err and bool(ts_res.get("ok", True)),
+            "thread_id": thread_id,
+            "changed": changed,
+            "fixed_turns": fixed_turns,
+            "fixed_inversions": fixed_inversions,
+            "stripped_lines": stripped_lines,
+            "reprojected": reprojected,
+            "timestamps": ts_res,
+        }
+        if reproj_err:
+            out["error"] = reproj_err
         return out
 
     def create_thread_with_context(
@@ -1545,6 +2023,21 @@ class CodexAdapter:
                     if row and (row["mn"] or row["mx"]):
                         mn = int(row["mn"] or row["mx"] or 0)
                         mx = int(row["mx"] or mn)
+                        return mn, max(mn, mx)
+                    # Bridge-only AGY->Codex threads have only `bridge-sync-*` items; use their
+                    # authentic item timestamps rather than trusting a bumped `state_5.updated_at`.
+                    row_all = conn.execute(
+                        """
+                        SELECT MIN(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS mn,
+                               MAX(CASE WHEN created_at_ms > 0 THEN created_at_ms END) AS mx
+                          FROM thread_items
+                         WHERE thread_id = ?
+                        """,
+                        (thread_id,),
+                    ).fetchone()
+                    if row_all and (row_all["mn"] or row_all["mx"]):
+                        mn = int(row_all["mn"] or row_all["mx"] or 0)
+                        mx = int(row_all["mx"] or mn)
                         return mn, max(mn, mx)
             except sqlite3.Error:
                 pass

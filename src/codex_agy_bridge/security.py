@@ -312,6 +312,27 @@ def group_events_into_mirror_turns(
             return
         s_start = current["seq_start"]
         s_end = current["seq_end"]
+        # Ensure started_at_ms / completed_at_ms / assistant_started_at_ms are well-ordered
+        c_start = int(current.get("started_at_ms") or 0)
+        c_end = int(current.get("completed_at_ms") or 0)
+        if c_start <= 0 and c_end > 0:
+            c_start = c_end
+        if c_end < c_start:
+            c_end = c_start
+        if turns and c_start > 0:
+            prev_end = int(turns[-1].get("completed_at_ms") or 0)
+            if prev_end > 0 and c_start < prev_end:
+                c_start = prev_end + 1
+                if c_end < c_start:
+                    c_end = c_start
+        a_start = int(current.get("assistant_started_at_ms") or 0)
+        if a_start <= 0 or a_start < c_start:
+            a_start = c_start
+        if a_start > c_end:
+            a_start = c_end
+        current["started_at_ms"] = c_start
+        current["completed_at_ms"] = c_end
+        current["assistant_started_at_ms"] = a_start
         current["turn_id"] = f"{BRIDGE_MIRROR_TURN_PREFIX}{short_id(shared_id)}-{s_start}-{s_end}"
         turns.append(current)
         current = None
@@ -342,14 +363,19 @@ def group_events_into_mirror_turns(
                 "seq_end": seq,
                 "started_at_ms": ts_ms,
                 "completed_at_ms": ts_ms,
+                "assistant_started_at_ms": 0 if role == "user" else ts_ms,
                 "user_events": [],
                 "tool_events": [],
                 "assistant_events": [],
             }
         else:
             current["seq_end"] = max(current["seq_end"], seq)
-            if ts_ms:
+            if ts_ms > 0:
+                if current["started_at_ms"] <= 0:
+                    current["started_at_ms"] = ts_ms
                 current["completed_at_ms"] = max(current["completed_at_ms"], ts_ms)
+                if role != "user" and (current["assistant_started_at_ms"] <= 0 or ts_ms < current["assistant_started_at_ms"]):
+                    current["assistant_started_at_ms"] = ts_ms
             if not current["model"] and ev.get("model"):
                 current["model"] = str(ev["model"])
             if not current["git_branch"] and ev.get("git_branch"):
