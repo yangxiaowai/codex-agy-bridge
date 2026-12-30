@@ -31,6 +31,19 @@ from .security import (
 
 
 _SHELL_WRAP_RE = re.compile(r"^(?:/bin/(?:z|ba|da)?sh|zsh|bash|sh)\s+-(?:lc|c)\s+(.+)$", re.DOTALL)
+_CODEX_SYS_WRAPPER_PREFIXES = (
+    "<environment_context>",
+    "<permissions",
+    "# AGENTS.md instructions",
+    "<INSTRUCTIONS>",
+    "<collaboration_mode>",
+    "<turn_aborted>",
+)
+
+
+def _is_codex_system_wrapper_text(text: str) -> bool:
+    s = (text or "").lstrip()
+    return any(s.startswith(prefix) for prefix in _CODEX_SYS_WRAPPER_PREFIXES)
 
 
 def _clean_shell_command(cmd: str) -> str:
@@ -480,7 +493,7 @@ class CodexAdapter:
                 if itype == "userMessage":
                     flush_tools()
                     text = self._extract_codex_user_text(payload)
-                    if not text or has_bridge_marker(text):
+                    if not text or has_bridge_marker(text) or _is_codex_system_wrapper_text(text):
                         continue
                     events.append(
                         {
@@ -645,8 +658,8 @@ class CodexAdapter:
                             text = self._extract_responses_api_text(payload.get("content"))
                             if not text or has_bridge_marker(text):
                                 continue
-                            # Skip Codex injected environment_context / system wrapper blocks
-                            if text.startswith("<environment_context>") or text.startswith("<permissions"):
+                            # Skip Codex injected environment_context / AGENTS.md / system wrapper blocks
+                            if _is_codex_system_wrapper_text(text):
                                 continue
                             ts_ms = _iso_to_ms(obj.get("timestamp"))
                             ordinal = obj.get("ordinal", line_no)
@@ -945,7 +958,7 @@ class CodexAdapter:
             if is_bridge_mirror_id(payload.get("id")):
                 continue
             text = CodexAdapter._extract_responses_api_text(payload.get("content"))
-            if text and not text.startswith("<environment_context>") and not text.startswith("<permissions"):
+            if text and not _is_codex_system_wrapper_text(text):
                 return True
         return False
 
@@ -1192,6 +1205,219 @@ class CodexAdapter:
             "updated_at_ms": eff_u,
         }
 
+    @staticmethod
+    def _turn_start_ms_from_record(obj: Dict[str, Any], pl: Dict[str, Any]) -> int:
+        """Extract authentic turn start timestamp in milliseconds from a task_started record."""
+        iso_ms = _iso_to_ms(obj.get("timestamp"))
+        st_raw = int(pl.get("started_at") or 0)
+        st_ms = st_raw if st_raw >= 10**11 else (st_raw * 1000 if st_raw > 0 else 0)
+        if iso_ms > 0 and (st_ms <= 0 or abs(iso_ms - st_ms) <= 2000):
+            return iso_ms
+        return st_ms or iso_ms
+
+    @classmethod
+    def _partition_rollout_turn_blocks(
+        cls,
+        raw_objs: List[Any],
+    ) -> Tuple[List[Any], List[Dict[str, Any]], List[Any]]:
+        """Partition rollout JSONL records into `(preamble, turn_blocks, trailing_epilogue)`.
+
+        Preserves every native turn block atomically (never splitting internal lines, tool calls,
+        async post-turn `item_completed` records for the same `turn_id`, or `thread_settings_applied`
+        lead-in lines right ahead of the next `task_started`). Supports both full Codex rollouts
+        (delimited by `task_started` / `task_complete`) and minimal `response_item`-only rollouts.
+        """
+        has_task_started = any(
+            isinstance(o, dict)
+            and o.get("type") == "event_msg"
+            and isinstance(o.get("payload"), dict)
+            and o["payload"].get("type") == "task_started"
+            for o in raw_objs
+        )
+
+        preamble: List[Any] = []
+        blocks: List[Dict[str, Any]] = []
+        epilogue: List[Any] = []
+
+        if has_task_started:
+            pending_leadin: List[Any] = []
+            current: Optional[Dict[str, Any]] = None
+            current_completed = False
+
+            for obj in raw_objs:
+                if not isinstance(obj, dict):
+                    if current is None:
+                        preamble.append(obj)
+                    elif current_completed and pending_leadin:
+                        pending_leadin.append(obj)
+                    else:
+                        current["lines"].append(obj)
+                    continue
+
+                tp = obj.get("type")
+                pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                pt = pl.get("type")
+                rec_tid = str(pl.get("turn_id") or "")
+
+                if tp == "event_msg" and pt == "task_started":
+                    if current is not None:
+                        blocks.append(current)
+                    st_ms = cls._turn_start_ms_from_record(obj, pl)
+                    current = {
+                        "turn_id": rec_tid,
+                        "start_ts_ms": st_ms,
+                        "is_bridge": is_bridge_mirror_id(rec_tid),
+                        "lines": pending_leadin + [obj],
+                        "orig_idx": len(blocks),
+                    }
+                    pending_leadin = []
+                    current_completed = False
+                elif current is None:
+                    preamble.append(obj)
+                elif not current_completed:
+                    current["lines"].append(obj)
+                    if tp == "event_msg" and pt == "task_complete" and (not rec_tid or rec_tid == current["turn_id"]):
+                        current_completed = True
+                else:
+                    # Between `task_complete` and next `task_started`:
+                    # - Records carrying the just-completed turn_id (e.g. async item_completed) stay glued to it.
+                    # - `thread_settings_applied` belongs as the lead-in of the upcoming turn.
+                    if rec_tid and rec_tid == current["turn_id"]:
+                        current["lines"].append(obj)
+                    elif tp == "event_msg" and pt == "thread_settings_applied":
+                        pending_leadin.append(obj)
+                    elif pending_leadin:
+                        pending_leadin.append(obj)
+                    else:
+                        current["lines"].append(obj)
+
+            if current is not None:
+                blocks.append(current)
+            epilogue = pending_leadin
+            return preamble, blocks, epilogue
+
+        # Minimal rollout without `task_started`: group each user `response_item:message` + following items
+        current = None
+        for obj in raw_objs:
+            if not isinstance(obj, dict):
+                if current is None:
+                    preamble.append(obj)
+                else:
+                    current["lines"].append(obj)
+                continue
+            tp = obj.get("type")
+            pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+            if tp == "response_item" and pl.get("type") == "message" and pl.get("role") == "user":
+                text = cls._extract_responses_api_text(pl.get("content"))
+                if not _is_codex_system_wrapper_text(text):
+                    if current is not None:
+                        blocks.append(current)
+                    st_ms = _iso_to_ms(obj.get("timestamp"))
+                    current = {
+                        "turn_id": str(pl.get("id") or f"msg-{len(blocks)}"),
+                        "start_ts_ms": st_ms,
+                        "is_bridge": is_bridge_mirror_id(pl.get("id")),
+                        "lines": [obj],
+                        "orig_idx": len(blocks),
+                    }
+                    continue
+            if current is None:
+                preamble.append(obj)
+            else:
+                current["lines"].append(obj)
+        if current is not None:
+            blocks.append(current)
+        return preamble, blocks, epilogue
+
+    @staticmethod
+    def _blocks_need_chronological_splice(
+        existing_blocks: List[Dict[str, Any]],
+        new_blocks: List[Dict[str, Any]],
+    ) -> bool:
+        """Return True if existing turns are out of order OR any new turn predates an existing turn."""
+        prev_ts = 0
+        for blk in existing_blocks:
+            ts = int(blk.get("start_ts_ms") or 0)
+            if ts > 0:
+                if prev_ts > 0 and ts < prev_ts:
+                    return True
+                prev_ts = ts
+        max_existing = prev_ts
+        if not new_blocks or max_existing <= 0:
+            return False
+        for blk in new_blocks:
+            ts = int(blk.get("start_ts_ms") or 0)
+            if ts > 0 and ts < max_existing:
+                return True
+        return False
+
+    @staticmethod
+    def _merge_rollout_blocks_chronologically(
+        preamble: List[Any],
+        existing_blocks: List[Dict[str, Any]],
+        new_blocks: List[Dict[str, Any]],
+        epilogue: List[Any],
+    ) -> List[Any]:
+        """Stably interleave existing and new turn blocks by authentic start timestamp and renumber ordinals."""
+        tagged: List[Tuple[int, int, int, Dict[str, Any]]] = []
+        last_seen_ts = 0
+        for idx, blk in enumerate(existing_blocks):
+            ts = int(blk.get("start_ts_ms") or 0)
+            eff_ts = ts if ts > 0 else last_seen_ts
+            if ts > 0:
+                last_seen_ts = ts
+            tagged.append((eff_ts, 0, idx, blk))
+        for idx, blk in enumerate(new_blocks):
+            ts = int(blk.get("start_ts_ms") or 0)
+            eff_ts = ts if ts > 0 else (last_seen_ts + 1)
+            tagged.append((eff_ts, 1, idx, blk))
+        tagged.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        merged: List[Any] = list(preamble)
+        for _, _, _, blk in tagged:
+            merged.extend(blk["lines"])
+        merged.extend(epilogue)
+
+        ordinal = 0
+        for item in merged:
+            if isinstance(item, dict):
+                item["ordinal"] = ordinal
+            ordinal += 1
+        return merged
+
+    def _reset_thread_projection(self, thread_id: str) -> Optional[str]:
+        """Clear an idle thread's cached projection in thread_history_1.sqlite so thread/resume rebuilds cleanly."""
+        hdb = self.config.codex_history_db
+        if not hdb.exists() or self.is_thread_writer_locked(thread_id) is True:
+            return None
+        hconn: Optional[sqlite3.Connection] = None
+        try:
+            hconn = sqlite3.connect(str(hdb), timeout=5.0, isolation_level=None)
+            hconn.execute("PRAGMA busy_timeout = 5000;")
+            tables = {
+                r[0]
+                for r in hconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            hconn.execute("BEGIN IMMEDIATE")
+            for tbl in ("thread_history_projection_state", "thread_turns", "thread_items"):
+                if tbl in tables:
+                    hconn.execute(f"DELETE FROM {tbl} WHERE thread_id = ?", (thread_id,))
+            hconn.execute("COMMIT")
+            return None
+        except sqlite3.Error as exc:
+            if hconn is not None:
+                try:
+                    hconn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            return str(exc)
+        finally:
+            if hconn is not None:
+                try:
+                    hconn.close()
+                except sqlite3.Error:
+                    pass
+
     def mirror_events_to_rollout(
         self,
         thread_id: str,
@@ -1202,13 +1428,15 @@ class CodexAdapter:
         session_updated_ms: int = 0,
         sync_timestamps: bool = True,
     ) -> Dict[str, Any]:
-        """Mirror peer conversation turns directly into Codex's rollout JSONL and refresh UI projection.
+        """Mirror peer conversation turns into Codex's rollout JSONL in exact chronological order.
 
-        Appends Codex's standard turn records (`task_started`, `response_item:message`,
-        `event_msg:item_completed` for `UserMessage`/`AgentMessage`, and `task_complete`)
-        strictly when the Codex writer lock is NOT held, then triggers `thread/resume` so
-        Codex's own projector updates `thread_history_1.sqlite` (native chat bubbles + model memory)
-        at zero LLM token cost and zero direct SQLite writes.
+        - Fast path: when all new peer turns occur after the last existing turn (and existing turns
+          are already chronological), appends cleanly to EOF and increments projection via `thread/resume`.
+        - Chronological splice path: when importing historical/earlier peer turns into a conversation
+          that already contains newer native turns (or if existing turns are out of order), inserts
+          each peer turn atomically at its exact chronological turn boundary, renumbers ordinals,
+          and re-projects `thread_history_1.sqlite` via `thread/resume` so Codex Desktop renders
+          the full interleaved conversation in strict time order.
         """
         if not events:
             return {"ok": True, "thread_id": thread_id, "mirrored_turns": 0, "mirrored_seq": 0}
@@ -1249,6 +1477,9 @@ class CodexAdapter:
         lock_fd = os.open(str(side_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         appended_turns = 0
         max_mirrored_seq = 0
+        spliced = False
+        rollout_min_ts_ms = 0
+        rollout_max_ts_ms = 0
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             # Re-verify writer lock once inside our mutex
@@ -1262,8 +1493,8 @@ class CodexAdapter:
                 }
 
             last_ordinal = -1
-            last_rollout_ts_ms = 0
             existing_turn_ids: set[str] = set()
+            existing_objs: List[Any] = []
             with open(rpath, "r", encoding="utf-8", errors="replace") as rf:
                 for raw_line in rf:
                     raw_line = raw_line.strip()
@@ -1272,7 +1503,9 @@ class CodexAdapter:
                     try:
                         obj = json.loads(raw_line)
                     except json.JSONDecodeError:
+                        existing_objs.append(raw_line)
                         continue
+                    existing_objs.append(obj)
                     if not isinstance(obj, dict):
                         continue
                     ord_val = obj.get("ordinal")
@@ -1280,8 +1513,9 @@ class CodexAdapter:
                         last_ordinal = max(last_ordinal, ord_val)
                     if obj.get("type") != "session_meta":
                         rec_ts = _iso_to_ms(obj.get("timestamp"))
-                        if rec_ts > last_rollout_ts_ms:
-                            last_rollout_ts_ms = rec_ts
+                        if rec_ts > 0:
+                            rollout_min_ts_ms = rec_ts if rollout_min_ts_ms <= 0 else min(rollout_min_ts_ms, rec_ts)
+                            rollout_max_ts_ms = max(rollout_max_ts_ms, rec_ts)
                     payload = obj.get("payload")
                     if isinstance(payload, dict):
                         pt = payload.get("turn_id")
@@ -1289,7 +1523,7 @@ class CodexAdapter:
                             existing_turn_ids.add(pt)
 
             grouped_turns = group_events_into_mirror_turns(shared_id, events)
-            records_to_write: List[Dict[str, Any]] = []
+            new_blocks: List[Dict[str, Any]] = []
 
             for turn in grouped_turns:
                 turn_id = str(turn["turn_id"])
@@ -1301,12 +1535,9 @@ class CodexAdapter:
                     continue
 
                 started_ms = int(turn.get("started_at_ms") or int(time.time() * 1000))
-                if last_rollout_ts_ms > 0 and started_ms < last_rollout_ts_ms:
-                    started_ms = last_rollout_ts_ms + 1000
                 completed_ms = max(started_ms + 50, int(turn.get("completed_at_ms") or started_ms + 50))
                 asst_start_ms = int(turn.get("assistant_started_at_ms") or started_ms)
                 asst_start_ms = max(started_ms, min(asst_start_ms, completed_ms))
-                last_rollout_ts_ms = max(last_rollout_ts_ms, completed_ms)
                 dur_ms = max(1, completed_ms - started_ms)
                 # Codex `task_started.started_at` and `task_complete.started_at/completed_at`
                 # are stored in Unix SECONDS (10 digits), while `item_completed` uses `*_at_ms` (13 digits).
@@ -1413,25 +1644,53 @@ class CodexAdapter:
                     }
                 )
 
-                for rec in turn_recs:
-                    last_ordinal += 1
-                    rec["ordinal"] = last_ordinal
-                    records_to_write.append(rec)
+                new_blocks.append(
+                    {
+                        "turn_id": turn_id,
+                        "start_ts_ms": started_ms,
+                        "is_bridge": True,
+                        "lines": turn_recs,
+                        "orig_idx": len(new_blocks),
+                    }
+                )
                 appended_turns += 1
 
-            if records_to_write:
-                chunk = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records_to_write)
-                with open(rpath, "a", encoding="utf-8") as wf:
-                    wf.write(chunk)
-                    wf.flush()
-                    try:
-                        os.fsync(wf.fileno())
-                    except OSError:
-                        pass
+            if new_blocks:
+                preamble, existing_blocks, epilogue = self._partition_rollout_turn_blocks(existing_objs)
+                if self._blocks_need_chronological_splice(existing_blocks, new_blocks):
+                    merged_objs = self._merge_rollout_blocks_chronologically(
+                        preamble, existing_blocks, new_blocks, epilogue
+                    )
+                    tmp_path = rpath.with_suffix(rpath.suffix + ".splice.tmp")
+                    with open(tmp_path, "w", encoding="utf-8") as wf:
+                        for item in merged_objs:
+                            wf.write((item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)) + "\n")
+                        wf.flush()
+                        try:
+                            os.fsync(wf.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp_path, rpath)
+                    spliced = True
+                else:
+                    records_to_write: List[Dict[str, Any]] = []
+                    for blk in new_blocks:
+                        for rec in blk["lines"]:
+                            last_ordinal += 1
+                            rec["ordinal"] = last_ordinal
+                            records_to_write.append(rec)
+                    chunk = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records_to_write)
+                    with open(rpath, "a", encoding="utf-8") as wf:
+                        wf.write(chunk)
+                        wf.flush()
+                        try:
+                            os.fsync(wf.fileno())
+                        except OSError:
+                            pass
             if sync_timestamps:
                 ev_ts = [int(e.get("created_at_ms") or 0) for e in events if int(e.get("created_at_ms") or 0) > 0]
-                c_cands = [v for v in (session_created_ms, min(ev_ts) if ev_ts else 0) if v > 0]
-                u_cands = [v for v in (session_updated_ms, max(ev_ts) if ev_ts else 0) if v > 0]
+                c_cands = [v for v in (session_created_ms, min(ev_ts) if ev_ts else 0, rollout_min_ts_ms) if v > 0]
+                u_cands = [v for v in (session_updated_ms, max(ev_ts) if ev_ts else 0, rollout_max_ts_ms) if v > 0]
                 eff_c = min(c_cands) if c_cands else 0
                 eff_u = max(u_cands) if u_cands else eff_c
                 if eff_c > 0 or eff_u > 0:
@@ -1457,20 +1716,25 @@ class CodexAdapter:
         projected = False
         projection_warning = ""
         if appended_turns > 0 and refresh_projection and self.config.codex_bin:
-            _, err = self._run_rpc_session(
-                [("thread/resume", {"threadId": thread_id, "persistExtendedHistory": True})],
-                timeout_sec=12.0,
-            )
-            if err:
-                projection_warning = err
-            else:
-                projected = True
+            if spliced:
+                reset_err = self._reset_thread_projection(thread_id)
+                if reset_err:
+                    projection_warning = reset_err
+            if not projection_warning:
+                _, err = self._run_rpc_session(
+                    [("thread/resume", {"threadId": thread_id, "persistExtendedHistory": True})],
+                    timeout_sec=15.0,
+                )
+                if err:
+                    projection_warning = err
+                else:
+                    projected = True
 
         ts_sync: Optional[Dict[str, Any]] = None
         if sync_timestamps:
             ev_ts = [int(e.get("created_at_ms") or 0) for e in events if int(e.get("created_at_ms") or 0) > 0]
-            c_cands = [v for v in (session_created_ms, min(ev_ts) if ev_ts else 0) if v > 0]
-            u_cands = [v for v in (session_updated_ms, max(ev_ts) if ev_ts else 0) if v > 0]
+            c_cands = [v for v in (session_created_ms, min(ev_ts) if ev_ts else 0, rollout_min_ts_ms) if v > 0]
+            u_cands = [v for v in (session_updated_ms, max(ev_ts) if ev_ts else 0, rollout_max_ts_ms) if v > 0]
             eff_c = min(c_cands) if c_cands else 0
             eff_u = max(u_cands) if u_cands else eff_c
             if eff_c > 0 or eff_u > 0:
@@ -1485,6 +1749,7 @@ class CodexAdapter:
             "thread_id": thread_id,
             "mirrored_turns": appended_turns,
             "mirrored_seq": max_mirrored_seq,
+            "spliced": spliced,
             "projected": projected,
         }
         if ts_sync is not None:
@@ -1517,6 +1782,38 @@ class CodexAdapter:
         finally:
             conn.close()
 
+    def has_out_of_order_turns(self, thread_id: str) -> bool:
+        """Return True if projected turns in thread_history_1.sqlite are not monotonically ordered by start time."""
+        if not thread_id:
+            return False
+        conn = _open_ro_sqlite(self.config.codex_history_db)
+        if conn is None:
+            return False
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "thread_turns" not in tables:
+                return False
+            rows = conn.execute(
+                "SELECT started_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal ASC",
+                (thread_id,),
+            ).fetchall()
+            prev_s = 0
+            for r in rows:
+                st_raw = int(r["started_at"] or 0)
+                st_s = st_raw // 1000 if st_raw >= 10**11 else st_raw
+                if st_s > 0:
+                    if prev_s > 0 and st_s < prev_s:
+                        return True
+                    prev_s = st_s
+            return False
+        except sqlite3.Error:
+            return False
+        finally:
+            conn.close()
+
     def repair_mirrored_thread(
         self,
         thread_id: str,
@@ -1525,7 +1822,7 @@ class CodexAdapter:
         strip_bridge_turns: bool = False,
         refresh_projection: bool = True,
     ) -> Dict[str, Any]:
-        """Repair legacy mirrored turns (ms->s unit bug, missing item ms, inversions, or echoed turns) and re-project.
+        """Repair legacy mirrored turns (ms->s unit bug, missing item ms, out-of-order turn splicing, or echoed turns) and re-project.
 
         Strictly refuses while the Codex thread writer lock is active.
         """
@@ -1549,7 +1846,7 @@ class CodexAdapter:
         lock_fd = os.open(str(side_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         fixed_turns = 0
         stripped_lines = 0
-        fixed_inversions = 0
+        reordered = False
         changed = False
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -1560,8 +1857,8 @@ class CodexAdapter:
             repaired_objs: List[Any] = []
             turn_start_ms: Dict[str, int] = {}
             turn_end_ms: Dict[str, int] = {}
-            last_bridge_ts_ms = 0
 
+            # Pass 1: Normalize bridge turn units (ms -> s) & item_completed *_at_ms using EACH turn's OWN authentic timestamps!
             for raw in raw_lines:
                 s = raw.strip()
                 if not s:
@@ -1597,12 +1894,7 @@ class CodexAdapter:
                     if tp == "event_msg" and pt == "task_started":
                         st_raw = int(pl.get("started_at") or 0)
                         st_ms = st_raw if st_raw >= 10**11 else (rec_ts_ms or (st_raw * 1000))
-                        if last_bridge_ts_ms > 0 and st_ms < last_bridge_ts_ms:
-                            st_ms = last_bridge_ts_ms + 1000
-                            fixed_inversions += 1
-                            changed = True
                         turn_start_ms[tid_val] = st_ms
-                        last_bridge_ts_ms = max(last_bridge_ts_ms, st_ms)
                         new_sec = st_ms // 1000
                         new_iso = _ms_to_iso_z(st_ms)
                         if st_raw != new_sec:
@@ -1614,9 +1906,9 @@ class CodexAdapter:
                             changed = True
                     elif tp == "response_item" and pt == "message":
                         role = pl.get("role")
-                        target_ms = turn_start_ms.get(tid_val, rec_ts_ms) if role == "user" else max(rec_ts_ms, turn_start_ms.get(tid_val, 0), last_bridge_ts_ms)
+                        t_start = turn_start_ms.get(tid_val, rec_ts_ms)
+                        target_ms = t_start if role == "user" else max(rec_ts_ms, t_start)
                         if target_ms > 0:
-                            last_bridge_ts_ms = max(last_bridge_ts_ms, target_ms)
                             if role != "user":
                                 turn_end_ms[tid_val] = max(turn_end_ms.get(tid_val, 0), target_ms)
                             new_iso = _ms_to_iso_z(target_ms)
@@ -1632,12 +1924,11 @@ class CodexAdapter:
                             s_ms = target_ms
                             e_ms = target_ms
                         else:
-                            target_ms = max(rec_ts_ms, t_start, last_bridge_ts_ms)
+                            target_ms = max(rec_ts_ms, t_start)
                             s_ms = max(t_start, min(rec_ts_ms or target_ms, target_ms))
                             e_ms = target_ms
                             turn_end_ms[tid_val] = max(turn_end_ms.get(tid_val, 0), e_ms)
                         if target_ms > 0:
-                            last_bridge_ts_ms = max(last_bridge_ts_ms, e_ms)
                             new_iso = _ms_to_iso_z(e_ms)
                             if obj.get("timestamp") != new_iso:
                                 obj["timestamp"] = new_iso
@@ -1651,8 +1942,7 @@ class CodexAdapter:
                         co_raw = int(pl.get("completed_at") or 0)
                         st_ms = turn_start_ms.get(tid_val) or (st_raw if st_raw >= 10**11 else (st_raw * 1000))
                         co_ms_raw = co_raw if co_raw >= 10**11 else (rec_ts_ms or (co_raw * 1000))
-                        co_ms = max(st_ms + 50, turn_end_ms.get(tid_val, 0), co_ms_raw, last_bridge_ts_ms)
-                        last_bridge_ts_ms = max(last_bridge_ts_ms, co_ms)
+                        co_ms = max(st_ms + 50, turn_end_ms.get(tid_val, 0), co_ms_raw)
                         st_sec = st_ms // 1000
                         co_sec = max(st_sec, co_ms // 1000)
                         dur_ms = max(1, co_ms - st_ms)
@@ -1665,18 +1955,21 @@ class CodexAdapter:
                         if obj.get("timestamp") != new_iso:
                             obj["timestamp"] = new_iso
                             changed = True
-                elif tp != "session_meta":
-                    rec_ts_ms = _iso_to_ms(obj.get("timestamp"))
-                    if rec_ts_ms > last_bridge_ts_ms:
-                        last_bridge_ts_ms = rec_ts_ms
 
                 repaired_objs.append(obj)
 
+            # Pass 2: Reorder any out-of-order turn blocks into strict chronological order!
+            preamble, blocks, epilogue = self._partition_rollout_turn_blocks(repaired_objs)
+            if self._blocks_need_chronological_splice(blocks, []):
+                repaired_objs = self._merge_rollout_blocks_chronologically(preamble, blocks, [], epilogue)
+                reordered = True
+                changed = True
+            elif stripped_lines > 0:
+                for idx, item in enumerate(repaired_objs):
+                    if isinstance(item, dict) and "ordinal" in item:
+                        item["ordinal"] = idx
+
             if changed:
-                if stripped_lines > 0:
-                    for idx, item in enumerate(repaired_objs):
-                        if isinstance(item, dict) and "ordinal" in item:
-                            item["ordinal"] = idx
                 tmp_path = rpath.with_suffix(rpath.suffix + ".repair.tmp")
                 with open(tmp_path, "w", encoding="utf-8") as wf:
                     for item in repaired_objs:
@@ -1701,48 +1994,13 @@ class CodexAdapter:
 
         reprojected = False
         reproj_err = ""
-        # Check if thread_history_1.sqlite still holds stale ms-scale started_at even if rollout didn't change
-        needs_reproj = changed
-        hdb = self.config.codex_history_db
-        if not needs_reproj and hdb.exists():
-            rconn = _open_ro_sqlite(hdb)
-            if rconn is not None:
-                try:
-                    bad_cnt = rconn.execute(
-                        "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ? AND (started_at >= 100000000000 OR completed_at >= 100000000000)",
-                        (thread_id,),
-                    ).fetchone()[0]
-                    if int(bad_cnt or 0) > 0:
-                        needs_reproj = True
-                except sqlite3.Error:
-                    pass
-                finally:
-                    rconn.close()
+        needs_reproj = changed or self.has_legacy_ms_turns(thread_id) or self.has_out_of_order_turns(thread_id)
 
         if needs_reproj and refresh_projection and self.config.codex_bin:
-            if hdb.exists() and self.is_thread_writer_locked(thread_id) is not True:
-                hconn: Optional[sqlite3.Connection] = None
-                try:
-                    hconn = sqlite3.connect(str(hdb), timeout=5.0, isolation_level=None)
-                    hconn.execute("PRAGMA busy_timeout = 5000;")
-                    hconn.execute("BEGIN IMMEDIATE")
-                    for tbl in ("thread_history_projection_state", "thread_turns", "thread_items"):
-                        hconn.execute(f"DELETE FROM {tbl} WHERE thread_id = ?", (thread_id,))
-                    hconn.execute("COMMIT")
-                except sqlite3.Error as exc:
-                    if hconn is not None:
-                        try:
-                            hconn.execute("ROLLBACK")
-                        except sqlite3.Error:
-                            pass
-                    reproj_err = str(exc)
-                finally:
-                    if hconn is not None:
-                        try:
-                            hconn.close()
-                        except sqlite3.Error:
-                            pass
-            if not reproj_err:
+            reset_err = self._reset_thread_projection(thread_id)
+            if reset_err:
+                reproj_err = reset_err
+            else:
                 _, err = self._run_rpc_session(
                     [("thread/resume", {"threadId": thread_id, "persistExtendedHistory": True})],
                     timeout_sec=15.0,
@@ -1764,8 +2022,8 @@ class CodexAdapter:
             "ok": not reproj_err and bool(ts_res.get("ok", True)),
             "thread_id": thread_id,
             "changed": changed,
+            "reordered": reordered,
             "fixed_turns": fixed_turns,
-            "fixed_inversions": fixed_inversions,
             "stripped_lines": stripped_lines,
             "reprojected": reprojected,
             "timestamps": ts_res,

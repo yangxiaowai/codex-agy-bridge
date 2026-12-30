@@ -693,6 +693,118 @@ class TestNativeChatMirror(unittest.TestCase):
         self.assertTrue(str(ts_res["rollout_path"]).endswith(".jsonl"))
         self.assertTrue(Path(str(ts_res["rollout_path"]) + ".zst").is_file())
 
+    def test_codex_rollout_chronological_splice_and_agents_md_filter(self) -> None:
+        """Verify earlier peer turns splice into exact chronological turn boundaries (never appended to bottom) and AGENTS.md wrappers are ignored."""
+        tid = "codex-splice-01"
+        sessions_dir = self.cfg.codex_home / "sessions" / "2026" / "12" / "29"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        rpath = sessions_dir / f"rollout-2026-12-29T16-41-33-{tid}.jsonl"
+
+        # Seed a realistic Codex rollout with Turn 1 (Dec 29 16:41+08 = 08:41Z),
+        # Turn 2 (Dec 30 10:56+08 = 02:56Z) preceded by thread_settings_applied and followed by async item_completed!
+        t1_s = 1798533693  # 2026-12-29T08:41:33Z
+        t1_e = 1798535883  # 2026-12-29T09:18:03Z
+        t2_s = 1798599385  # 2026-12-30T02:56:25Z
+        t2_e = 1798601676  # 2026-12-30T03:34:36Z
+        raw_recs = [
+            {"ordinal": 0, "timestamp": "2026-12-29T08:41:33.000Z", "type": "session_meta", "payload": {"id": tid, "cwd": str(self.repo)}},
+            {"ordinal": 1, "timestamp": "2026-12-29T08:41:33.000Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "native-t1", "started_at": t1_s}},
+            {"ordinal": 2, "timestamp": "2026-12-29T08:41:33.100Z", "type": "response_item", "payload": {"type": "message", "id": "msg-sys-agents", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>do not leak</INSTRUCTIONS>"}]}},
+            {"ordinal": 3, "timestamp": "2026-12-29T08:41:33.200Z", "type": "response_item", "payload": {"type": "message", "id": "msg-u1", "role": "user", "content": [{"type": "input_text", "text": "Native Turn 1 prompt"}]}},
+            {"ordinal": 4, "timestamp": "2026-12-29T09:18:03.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg-a1", "role": "assistant", "content": [{"type": "output_text", "text": "Native Turn 1 reply"}]}},
+            {"ordinal": 5, "timestamp": "2026-12-29T09:18:03.500Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "native-t1", "started_at": t1_s, "completed_at": t1_e, "duration_ms": (t1_e - t1_s) * 1000}},
+            {"ordinal": 6, "timestamp": "2026-12-30T02:56:25.900Z", "type": "event_msg", "payload": {"type": "thread_settings_applied"}},
+            {"ordinal": 7, "timestamp": "2026-12-30T02:56:25.980Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "native-t2", "started_at": t2_s}},
+            {"ordinal": 8, "timestamp": "2026-12-30T02:56:26.100Z", "type": "response_item", "payload": {"type": "message", "id": "msg-u2", "role": "user", "content": [{"type": "input_text", "text": "Native Turn 2 prompt"}]}},
+            {"ordinal": 9, "timestamp": "2026-12-30T03:34:36.000Z", "type": "response_item", "payload": {"type": "message", "id": "msg-a2", "role": "assistant", "content": [{"type": "output_text", "text": "Native Turn 2 reply"}]}},
+            {"ordinal": 10, "timestamp": "2026-12-30T03:34:36.500Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "native-t2", "started_at": t2_s, "completed_at": t2_e, "duration_ms": (t2_e - t2_s) * 1000}},
+            {"ordinal": 11, "timestamp": "2026-12-30T03:34:38.000Z", "type": "event_msg", "payload": {"type": "item_completed", "turn_id": "native-t2", "item": {"type": "UserMessage", "id": "async-t2"}}},
+        ]
+        rpath.write_text("\n".join(json.dumps(r) for r in raw_recs) + "\n", encoding="utf-8")
+        # Register in state_5.sqlite
+        sconn = sqlite3.connect(str(self.cfg.codex_state_db))
+        sconn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+                created_at_ms INTEGER, updated_at_ms INTEGER, recency_at INTEGER, recency_at_ms INTEGER,
+                source TEXT, thread_source TEXT, originator TEXT, model_provider TEXT, model TEXT,
+                cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT, archived INTEGER,
+                history_mode TEXT, tokens_used INTEGER
+            )
+            """
+        )
+        sconn.execute(
+            "INSERT OR REPLACE INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'vscode', 'user', 'Codex Desktop', 'openai', 'gpt-6', ?, 'Splice Test', 'Splice Test', 'Native Turn 1', 'Native Turn 1', 0, 'paginated', 100)",
+            (tid, str(rpath), t1_s, t2_e, t1_s * 1000, t2_e * 1000, t2_e, t2_e * 1000, str(self.repo)),
+        )
+        sconn.commit()
+        sconn.close()
+
+        # 1. Verify `# AGENTS.md instructions` wrapper is filtered out when reading rollout
+        harvested = self.engine.codex._read_from_rollout_file(tid, rpath, "Codex", "gpt-6", 50)
+        self.assertFalse(any("AGENTS.md" in e["content_md"] for e in harvested))
+        self.assertEqual([e["content_md"] for e in harvested if e["role"] == "user"], ["Native Turn 1 prompt", "Native Turn 2 prompt"])
+
+        # 2. Mirror an Antigravity turn from Dec 29 21:39+08 (= 13:39Z, strictly BETWEEN Turn 1 and Turn 2!)
+        mid_events = [
+            {
+                "seq": 10,
+                "origin_app": APP_ANTIGRAVITY,
+                "origin_native_id": "agy-mid-01",
+                "origin_device_name": "Mac mini",
+                "role": "user",
+                "content_md": "Antigravity mid-session continuation at 21:39",
+                "created_at_ms": 1798551599000,  # 2026-12-29T13:39:59Z
+            },
+            {
+                "seq": 11,
+                "origin_app": APP_ANTIGRAVITY,
+                "origin_native_id": "agy-mid-01",
+                "origin_device_name": "Mac mini",
+                "model": "gemini-4-neon",
+                "role": "assistant",
+                "content_md": "Antigravity completed work at 22:02",
+                "created_at_ms": 1798552952000,  # 2026-12-29T14:02:32Z
+            },
+        ]
+        mres = self.engine.codex.mirror_events_to_rollout(
+            thread_id=tid,
+            shared_id="shared-splice-01",
+            events=mid_events,
+            refresh_projection=False,
+        )
+        self.assertTrue(mres.get("ok"))
+        self.assertTrue(mres.get("spliced"))
+        self.assertEqual(mres.get("mirrored_turns"), 1)
+
+        # Verify exact chronological turn order in rollout AND unbroken native turn boundaries!
+        objs = [json.loads(ln) for ln in rpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual([o["ordinal"] for o in objs], list(range(len(objs))))
+        started_turns = [
+            (o["payload"]["turn_id"], o["payload"]["started_at"])
+            for o in objs
+            if o.get("type") == "event_msg" and o.get("payload", {}).get("type") == "task_started"
+        ]
+        self.assertEqual(len(started_turns), 3)
+        self.assertEqual(started_turns[0][0], "native-t1")
+        self.assertTrue(started_turns[1][0].startswith(BRIDGE_MIRROR_TURN_PREFIX))
+        self.assertEqual(started_turns[2][0], "native-t2")
+        self.assertLess(started_turns[0][1], started_turns[1][1])
+        self.assertLess(started_turns[1][1], started_turns[2][1])
+
+        # Verify Turn 2's thread_settings_applied lead-in stayed immediately ahead of native-t2
+        t2_idx = next(i for i, o in enumerate(objs) if o.get("type") == "event_msg" and o.get("payload", {}).get("type") == "task_started" and o["payload"].get("turn_id") == "native-t2")
+        self.assertEqual(objs[t2_idx - 1]["payload"]["type"], "thread_settings_applied")
+        # Verify Turn 2's async post-turn item_completed stayed at the end of native-t2
+        self.assertEqual(objs[-1]["payload"]["type"], "item_completed")
+        self.assertEqual(objs[-1]["payload"]["turn_id"], "native-t2")
+        # Verify updated_at_ms did NOT regress backwards to 22:02 (kept Turn 2's 03:34Z)!
+        meta_after = self.engine.codex.get_thread_meta(tid)
+        self.assertIsNotNone(meta_after)
+        assert meta_after is not None
+        self.assertGreaterEqual(int(meta_after["updated_at_ms"]), t2_e * 1000)
+
     def test_multi_device_hub_push_auto_mirrors_into_remote_codex_rollout(self) -> None:
         # Mac mini Hub (has local Codex thread) + MacBook Pro Spoke (runs Antigravity)
         mini_root = self.tmp / "mini"
@@ -963,6 +1075,86 @@ class TestRealCodexNativeProjectionE2E(unittest.TestCase):
                     ids.index(tid_5d),
                     f"1d-ago thread did not sort ahead of 5d-ago thread for sortKey={sort_key}",
                 )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_real_codex_chronological_turn_splice_and_reprojection(self) -> None:
+        """Verify real codex app-server projects spliced interleaved turns and repair_mirrored_thread reorders out-of-order turns."""
+        codex_bin = BridgeConfig().codex_bin
+        if not codex_bin:
+            self.skipTest("codex CLI not installed in this environment")
+
+        tmp = Path(tempfile.mkdtemp(prefix="bridge_real_codex_splice_"))
+        try:
+            repo = tmp / "repo"
+            repo.mkdir()
+            cfg = BridgeConfig(
+                bridge_home=tmp / "bridge",
+                codex_home=tmp / "codex_home",
+                agy_home=tmp / "agy_home",
+                codex_bin=codex_bin,
+                device_id_override="dev-e2e-splice",
+                device_name_override="Mac mini",
+            )
+            eng = SyncEngine(cfg)
+
+            created = eng.codex.create_thread_with_context(cwd=str(repo), title="Interleaved Chronology")
+            self.assertTrue(created.get("ok"), f"create failed: {created}")
+            tid = created["thread_id"]
+            rpath = eng.codex.resolve_rollout_path(tid)
+            self.assertIsNotNone(rpath)
+            assert rpath is not None
+
+            # Seed Turn 1 (Dec 29 08:41Z) and Turn 2 (Dec 30 02:56Z) into rollout and project
+            t1_ms, t1_end = 1798533693000, 1798535883000
+            t2_ms, t2_end = 1798599385000, 1798601676000
+            mid_ms, mid_end = 1798551599000, 1798552952000
+
+            def _mk_native(turn_id: str, s_ms: int, e_ms: int, u_txt: str, a_txt: str, start_ord: int) -> list[dict]:
+                ts_s = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(s_ms / 1000.0))
+                ts_e = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(e_ms / 1000.0))
+                return [
+                    {"ordinal": start_ord, "timestamp": ts_s, "type": "event_msg", "payload": {"type": "task_started", "turn_id": turn_id, "root_turn_id": turn_id, "started_at": s_ms // 1000, "turn_attribution": {"turn_id": turn_id, "turn_trigger": "composer", "root_turn_id": turn_id}}},
+                    {"ordinal": start_ord + 1, "timestamp": ts_s, "type": "response_item", "payload": {"type": "message", "id": f"msg-u-{turn_id}", "role": "user", "content": [{"type": "input_text", "text": u_txt}]}},
+                    {"ordinal": start_ord + 2, "timestamp": ts_s, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": tid, "turn_id": turn_id, "started_at_ms": s_ms, "completed_at_ms": s_ms, "item": {"type": "UserMessage", "id": f"u-{turn_id}", "content": [{"type": "text", "text": u_txt, "text_elements": []}]}}},
+                    {"ordinal": start_ord + 3, "timestamp": ts_e, "type": "event_msg", "payload": {"type": "item_completed", "thread_id": tid, "turn_id": turn_id, "started_at_ms": e_ms, "completed_at_ms": e_ms, "item": {"type": "AgentMessage", "id": f"a-{turn_id}", "content": [{"type": "Text", "text": a_txt}], "phase": "final_answer"}}},
+                    {"ordinal": start_ord + 4, "timestamp": ts_e, "type": "response_item", "payload": {"type": "message", "status": "completed", "id": f"msg-a-{turn_id}", "role": "assistant", "content": [{"type": "output_text", "text": a_txt}], "phase": "final_answer"}},
+                    {"ordinal": start_ord + 5, "timestamp": ts_e, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": turn_id, "root_turn_id": turn_id, "last_agent_message": a_txt, "started_at": s_ms // 1000, "completed_at": e_ms // 1000, "duration_ms": e_ms - s_ms}},
+                ]
+
+            with open(rpath, "a", encoding="utf-8") as wf:
+                for rec in _mk_native("native-turn-1", t1_ms, t1_end, "Step 1 at Dec 29 16:41", "Reply 1", 10):
+                    wf.write(json.dumps(rec) + "\n")
+                for rec in _mk_native("native-turn-2", t2_ms, t2_end, "Step 3 at Dec 30 10:56", "Reply 3", 20):
+                    wf.write(json.dumps(rec) + "\n")
+            _, err = eng.codex._run_rpc_session([("thread/resume", {"threadId": tid, "persistExtendedHistory": True})])
+            self.assertIsNone(err)
+
+            # Now mirror an Antigravity turn from Dec 29 21:39 -> MUST splice BETWEEN Turn 1 and Turn 2!
+            mres = eng.codex.mirror_events_to_rollout(
+                thread_id=tid,
+                shared_id="shared-e2e-splice",
+                events=[
+                    {"seq": 1, "origin_app": APP_ANTIGRAVITY, "origin_native_id": "agy-e2e", "role": "user", "content_md": "Step 2 from Antigravity at Dec 29 21:39", "created_at_ms": mid_ms},
+                    {"seq": 2, "origin_app": APP_ANTIGRAVITY, "origin_native_id": "agy-e2e", "role": "assistant", "content_md": "Reply 2 from Antigravity", "created_at_ms": mid_end},
+                ],
+                refresh_projection=True,
+            )
+            self.assertTrue(mres.get("ok"), f"mirror splice failed: {mres}")
+            self.assertTrue(mres.get("spliced"))
+            self.assertTrue(mres.get("projected"))
+            self.assertFalse(eng.codex.has_out_of_order_turns(tid))
+
+            # Verify live thread/read(includeTurns=True) returns [Turn 1 -> AGY Mid Turn -> Turn 2]!
+            rr, rerr = eng.codex._run_rpc_session([("thread/read", {"threadId": tid, "includeTurns": True})])
+            self.assertIsNone(rerr)
+            turns = (((rr[0].get("result") or {}).get("thread") or {}).get("turns") or [])
+            self.assertEqual(len(turns), 3)
+            self.assertEqual(turns[0]["id"], "native-turn-1")
+            self.assertTrue(str(turns[1]["id"]).startswith(BRIDGE_MIRROR_TURN_PREFIX))
+            self.assertEqual(turns[2]["id"], "native-turn-2")
+            self.assertLess(int(turns[0]["startedAt"]), int(turns[1]["startedAt"]))
+            self.assertLess(int(turns[1]["startedAt"]), int(turns[2]["startedAt"]))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

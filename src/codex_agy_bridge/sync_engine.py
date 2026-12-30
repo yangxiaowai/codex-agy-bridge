@@ -1123,7 +1123,7 @@ class SyncEngine:
                     errors.append({"shared_id": sid, "step": "create_missing_codex", "error": created_cx["error"]})
 
             if not has_local_ag and direction in ("both", "to_antigravity") and (resolved_pid or not require_agy_project):
-                all_ev = self.store.list_events(shared_id=sid, limit=500)
+                all_ev = self.store.list_events(shared_id=sid, limit=500, causal_order=True)
                 created_ag = self._create_agy_peer_conversation(
                     shared_id=sid,
                     title=badged_title_ag,
@@ -1245,7 +1245,7 @@ class SyncEngine:
                     workspace_path=t_ws,
                 )
                 sid = str(bound["shared_id"])
-                all_ev = self.store.list_events(shared_id=sid, limit=500)
+                all_ev = self.store.list_events(shared_id=sid, limit=500, causal_order=True)
                 _, s_u = self._canonical_session_timestamps(sid)
                 contributing = self.store.get_contributing_apps(sid) or [APP_CODEX]
                 badged_title = format_badged_session_title(base_title, contributing, target_app=APP_ANTIGRAVITY)
@@ -1876,7 +1876,7 @@ class SyncEngine:
                             synced_seq=int(mres["mirrored_seq"]),
                         )
                     results.append({"app_kind": APP_CODEX, "native_id": native_id, **mres})
-                if self.codex.has_legacy_ms_turns(native_id):
+                if self.codex.has_legacy_ms_turns(native_id) or self.codex.has_out_of_order_turns(native_id):
                     rres = self.codex.repair_mirrored_thread(
                         native_id,
                         created_at_ms=s_created_ms,
@@ -1887,7 +1887,7 @@ class SyncEngine:
                             {
                                 "app_kind": APP_CODEX,
                                 "native_id": native_id,
-                                "mode": "legacy_turn_ts_repair",
+                                "mode": "chronological_turn_repair",
                                 **rres,
                             }
                         )
@@ -2059,7 +2059,7 @@ class SyncEngine:
                     needs_work = True
                     break
                 if b["app_kind"] == APP_CODEX and self.config.mirror_codex_native:
-                    if self.codex.has_legacy_ms_turns(b["native_id"]):
+                    if self.codex.has_legacy_ms_turns(b["native_id"]) or self.codex.has_out_of_order_turns(b["native_id"]):
                         needs_work = True
                         break
                     if s_c > 0 or s_u > 0:
@@ -2075,6 +2075,93 @@ class SyncEngine:
                 if res.get("mirrored"):
                     per_session.append(res)
         return {"ok": True, "sessions_checked": len(sessions), "results": per_session}
+
+    def rebuild_agy_chronological(
+        self,
+        shared_id: str,
+        archive_old: bool = True,
+    ) -> Dict[str, Any]:
+        """Rebuild an Antigravity peer chat in strict chronological order across ALL Codex + Antigravity turns.
+
+        Because Antigravity's ConversationService / hook API is append-only (cannot splice into an
+        existing .pb trajectory mid-stream), this creates a fresh peer conversation hydrated in exact
+        `causal_order=True` chronological order, rebinds the shared session, and reversibly archives
+        the superseded Antigravity conversation (strictly refusing to touch the active caller chat).
+        """
+        sess = self.store.get_shared_session(shared_id)
+        if not sess:
+            return {"ok": False, "error": f"Shared session not found: {shared_id}"}
+        if not self.agy.has_ls_credentials:
+            return {"ok": False, "error": "Antigravity ConversationService credentials unavailable"}
+
+        self.harvest_all_bindings(shared_id)
+        sess = self.store.get_shared_session(shared_id) or sess
+        my_did = self.store.device["device_id"]
+        caller_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        old_ag = next(
+            (
+                b for b in (sess.get("bindings") or [])
+                if b["app_kind"] == APP_ANTIGRAVITY and (not b.get("device_id") or b["device_id"] == my_did)
+            ),
+            None,
+        )
+        old_cid = str(old_ag["native_id"]) if old_ag else ""
+        if old_cid and caller_cid and old_cid == caller_cid:
+            return {"ok": False, "error": "Refusing to archive/replace the currently active Antigravity conversation."}
+        if old_cid and self.agy.is_conversation_running(old_cid) is True:
+            return {"ok": False, "locked": True, "error": "Antigravity conversation is currently running."}
+
+        all_ev = self.store.list_events(shared_id=shared_id, limit=500, causal_order=True)
+        if not all_ev:
+            return {"ok": False, "error": "No events to rebuild"}
+
+        ws = normalize_workspace_path(sess.get("workspace_path")) or ""
+        pid = ""
+        if old_cid:
+            om = self.agy.get_conversation_meta(old_cid) or {}
+            pid = str(om.get("project_id") or "")
+        if not pid and ws:
+            pid = self.agy.resolve_project_id(ws)
+        contributing = self.store.get_contributing_apps(shared_id)
+        title = format_badged_session_title(str(sess.get("title") or ""), contributing, target_app=APP_ANTIGRAVITY)
+
+        if old_cid:
+            self.store.unbind_native_session(APP_ANTIGRAVITY, old_cid)
+
+        created = self._create_agy_peer_conversation(
+            shared_id=shared_id,
+            title=title,
+            project_id=pid,
+            workspace_path=ws,
+            events=all_ev,
+            tags=["codex-agy-bridge", f"shared:{shared_id[:8]}"],
+            hydrate=True,
+        )
+        if not (created.get("ok") and created.get("conversation_id")):
+            if old_cid:
+                self.store.bind_native_session(
+                    shared_id=shared_id,
+                    app_kind=APP_ANTIGRAVITY,
+                    native_id=old_cid,
+                    originator="Antigravity App",
+                    synced_seq=int((old_ag or {}).get("synced_seq") or 0),
+                )
+            return {"ok": False, "error": created.get("error") or "Failed to create chronological Antigravity chat"}
+
+        new_cid = str(created["conversation_id"])
+        archived_old = False
+        if old_cid and archive_old:
+            ares = self.agy.archive_conversation(old_cid, archived=True)
+            archived_old = bool(ares.get("ok"))
+
+        return {
+            "ok": True,
+            "shared_id": shared_id,
+            "old_conversation_id": old_cid,
+            "new_conversation_id": new_cid,
+            "archived_old": archived_old,
+            "events": len(all_ev),
+        }
 
     def prepare_passive_sync(
         self,

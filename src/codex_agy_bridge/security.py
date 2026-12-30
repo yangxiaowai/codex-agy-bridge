@@ -319,7 +319,7 @@ def group_events_into_mirror_turns(
             c_start = c_end
         if c_end < c_start:
             c_end = c_start
-        if turns and c_start > 0:
+        if turns and c_start > 0 and turns[-1].get("origin_key") == current.get("origin_key"):
             prev_end = int(turns[-1].get("completed_at_ms") or 0)
             if prev_end > 0 and c_start < prev_end:
                 c_start = prev_end + 1
