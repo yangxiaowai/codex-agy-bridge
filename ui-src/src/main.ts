@@ -5,7 +5,40 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-type AppKind = 'codex' | 'antigravity';
+type AppKind = 'codex' | 'antigravity' | (string & {});
+
+interface HarnessSpecInfo {
+  kind: string;
+  display_name: string;
+  short_tag: string;
+  glyph?: string;
+  accent_color?: string;
+  capabilities?: Record<string, boolean>;
+}
+
+interface ContinuityBrief {
+  has_context: boolean;
+  turn_outcome: string;
+  needs_continuation: boolean;
+  active_user_goal: string;
+  initial_user_goal?: string;
+  last_harness: string;
+  last_harness_label: string;
+  last_model?: string;
+  last_assistant_summary?: string;
+  trailing_tool_steps?: number;
+  pending_tasks?: string[];
+  completed_tasks?: string[];
+  recently_touched_files?: string[];
+  git_state?: {
+    is_git_repo?: boolean;
+    git_branch?: string;
+    git_sha?: string;
+    dirty_count?: number;
+    dirty_files?: string[];
+  };
+  resume_prompt: string;
+}
 
 interface Binding {
   shared_id: string;
@@ -149,6 +182,8 @@ interface SessionsPayload {
   shared_sessions: SharedSession[];
   codex_threads: NativeItem[];
   antigravity_conversations: NativeItem[];
+  extra_sessions?: Record<string, NativeItem[]>;
+  harnesses?: HarnessSpecInfo[];
   devices?: PeerDevice[];
   auto_sync?: AutoSyncStatus;
   remote?: {
@@ -340,6 +375,8 @@ let oldestLoadedSeq = 0;
 let timelineFilterTerm = '';
 let chatOnlyMode = false;
 let currentDetailSession: Record<string, any> = {};
+let currentContinuity: ContinuityBrief | null = null;
+const harnessSpecs: Record<string, HarnessSpecInfo> = {};
 let lastTimelineTitle = '';
 let lastSelectedKey = '';
 let lastTimelineFingerprint = '';
@@ -445,7 +482,7 @@ function buildProjectSessionButton(entry: ProjectSessionItem): HTMLButtonElement
     const codexTabOpen = s.bindings.some((b) => b.app_kind === 'codex' && b.writer_locked && !b.turn_running);
     const behindCount = s.bindings.reduce((acc, b) => acc + Number(b.unsynced_peer_events || 0), 0);
     if (s.lock?.locked && s.lock.lease) {
-      const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
+      const who = harnessShortTag(s.lock.lease.holder_app);
       top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}`));
     } else if (codexRunning) {
       top.appendChild(el('span', 'pill pill-locked', '🔒 Codex'));
@@ -514,11 +551,14 @@ const lockBarEl = $<HTMLDivElement>('lock-bar');
 const lockTextEl = $<HTMLSpanElement>('lock-text');
 const lockActionsEl = $<HTMLDivElement>('lock-actions');
 const queueStripEl = $<HTMLDivElement>('queue-strip');
+const continuityStripEl = $<HTMLDivElement>('continuity-strip');
 const timelineFilterInputEl = $<HTMLInputElement>('timeline-filter-input');
 const chatOnlyBtn = $<HTMLButtonElement>('btn-chat-only');
 const exportMdBtn = $<HTMLButtonElement>('btn-export-md');
 const timelineEl = $<HTMLDivElement>('timeline');
+const dockTargetsEl = $<HTMLDivElement>('dock-targets');
 const promptInput = $<HTMLTextAreaElement>('prompt-input');
+const btnResumeTask = $<HTMLButtonElement>('btn-resume-task');
 const dockFeedback = $<HTMLParagraphElement>('dock-feedback');
 const dockExtras = $<HTMLDivElement>('dock-extras');
 const devicePill = $<HTMLSpanElement>('device-pill');
@@ -673,7 +713,7 @@ function createCopyButton(getText: () => string, ariaLabel: string): HTMLSpanEle
 }
 
 function appendInlineMarkdown(parent: HTMLElement, text: string): void {
-  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:https?:\/\/|file:\/\/\/|conversation:\/\/)[^)\s]+\))/g;
   let lastIdx = 0;
   let m: RegExpExecArray | null;
   while ((m = tokenRe.exec(text)) !== null) {
@@ -685,6 +725,36 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
       parent.appendChild(el('code', 'md-inline-code', tok.slice(1, -1)));
     } else if (tok.startsWith('**') && tok.endsWith('**')) {
       parent.appendChild(el('strong', '', tok.slice(2, -2)));
+    } else if (tok.startsWith('[')) {
+      const lm = tok.match(/^\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/\/|conversation:\/\/)[^)\s]+)\)$/);
+      if (lm) {
+        const label = lm[1];
+        const url = lm[2];
+        const a = el('a', 'md-link', label);
+        a.href = url;
+        if (url.startsWith('http://') || url.startsWith('https://')) {
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+        } else {
+          a.classList.add('md-file-link');
+          const cleanTarget = (() => {
+            try {
+              return decodeURIComponent(url.replace(/^file:\/\//, ''));
+            } catch {
+              return url;
+            }
+          })();
+          a.title = `Click to copy: ${cleanTarget}`;
+          a.addEventListener('click', async (ev) => {
+            ev.preventDefault();
+            const ok = await writeTextToClipboard(cleanTarget);
+            showToast(ok ? `Copied "${baseName(cleanTarget) || cleanTarget}"` : 'Clipboard copy failed');
+          });
+        }
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
     } else {
       parent.appendChild(document.createTextNode(tok));
     }
@@ -693,6 +763,15 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
   if (lastIdx < text.length) {
     parent.appendChild(document.createTextNode(text.slice(lastIdx)));
   }
+}
+
+const MD_TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/;
+
+function splitMarkdownTableCells(rawLine: string): string[] {
+  let trimmed = rawLine.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  return trimmed.split('|').map((c) => c.trim());
 }
 
 function renderMarkdownSegment(
@@ -736,6 +815,61 @@ function renderMarkdownSegment(
       container.appendChild(box);
       blockIdx++;
       continue;
+    }
+
+    // GFM Pipe Table (accessible scrollable region + sticky headers per Modern Web Guidance responsive-table)
+    if (line.includes('|') && i + 1 < lines.length && MD_TABLE_SEP_RE.test(lines[i + 1])) {
+      const headers = splitMarkdownTableCells(line);
+      const sepCells = splitMarkdownTableCells(lines[i + 1]);
+      if (headers.length >= 2) {
+        const aligns: Array<'left' | 'center' | 'right'> = headers.map((_, idx) => {
+          const s = (sepCells[idx] || '').trim();
+          if (s.startsWith(':') && s.endsWith(':')) return 'center';
+          if (s.endsWith(':')) return 'right';
+          return 'left';
+        });
+        i += 2;
+        const bodyRows: string[][] = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !/^\s*```/.test(lines[i])) {
+          bodyRows.push(splitMarkdownTableCells(lines[i]));
+          i++;
+        }
+        const wrap = el('div', 'md-table-wrap');
+        wrap.tabIndex = 0;
+        wrap.setAttribute('role', 'region');
+        wrap.setAttribute('aria-label', headers.filter(Boolean).slice(0, 3).join(' · ') || 'Data table');
+        const table = el('table', 'md-table');
+        const thead = el('thead');
+        const headTr = el('tr');
+        headers.forEach((h, colIdx) => {
+          const th = el('th');
+          th.scope = 'col';
+          if (aligns[colIdx] !== 'left') th.style.textAlign = aligns[colIdx];
+          appendInlineMarkdown(th, h);
+          headTr.appendChild(th);
+        });
+        thead.appendChild(headTr);
+        table.appendChild(thead);
+
+        const tbody = el('tbody');
+        for (const rCells of bodyRows) {
+          const tr = el('tr');
+          headers.forEach((hLabel, colIdx) => {
+            const cellVal = rCells[colIdx] ?? '';
+            const td = el('td');
+            if (hLabel) td.dataset.label = hLabel;
+            if (aligns[colIdx] !== 'left') td.style.textAlign = aligns[colIdx];
+            appendInlineMarkdown(td, cellVal);
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        blockIdx++;
+        continue;
+      }
     }
 
     // Heading: # .. ####
@@ -789,7 +923,8 @@ function renderMarkdownSegment(
       !/^\s*```/.test(lines[i]) &&
       !/^(#{1,4})\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
-      !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i])
+      !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && MD_TABLE_SEP_RE.test(lines[i + 1]))
     ) {
       pLines.push(lines[i]);
       i++;
@@ -936,9 +1071,59 @@ function hydrateStaticAppIcons(): void {
   }
 }
 
+function harnessLabel(kind: AppKind): string {
+  if (kind === 'codex') return 'Codex';
+  if (kind === 'antigravity') return 'Antigravity';
+  return harnessSpecs[kind]?.display_name || harnessSpecs[kind]?.short_tag || kind;
+}
+
+function harnessShortTag(kind: AppKind): string {
+  if (kind === 'codex') return 'Codex';
+  if (kind === 'antigravity') return 'AGY';
+  return harnessSpecs[kind]?.short_tag || kind;
+}
+
+function harnessPillClass(kind: AppKind): string {
+  if (kind === 'codex') return 'pill pill-codex';
+  if (kind === 'antigravity') return 'pill pill-agy';
+  return 'pill pill-custom';
+}
+
+function renderDockTargets(): void {
+  const extraKinds = Object.keys(harnessSpecs).filter((k) => k !== 'codex' && k !== 'antigravity');
+  const desiredKinds: AppKind[] = ['codex', 'antigravity', ...extraKinds];
+  const existing = Array.from(dockTargetsEl.querySelectorAll<HTMLButtonElement>('.target-btn')).map(
+    (b) => b.dataset.target || '',
+  );
+  if (existing.length === desiredKinds.length && existing.every((k, i) => k === desiredKinds[i])) {
+    return;
+  }
+  dockTargetsEl.replaceChildren();
+  for (const kind of desiredKinds) {
+    const btn = el('button', `target-btn${targetApp === kind ? ' active' : ''}`);
+    btn.type = 'button';
+    btn.dataset.target = kind;
+    btn.appendChild(createAppSvgIcon(kind, true));
+    btn.appendChild(el('span', '', `Continue in ${kind === 'antigravity' ? 'Antigravity' : harnessLabel(kind)}`));
+    btn.addEventListener('click', () => setTargetApp(kind));
+    dockTargetsEl.appendChild(btn);
+  }
+}
+
+function syncHarnessSpecs(specs?: HarnessSpecInfo[]): void {
+  if (!Array.isArray(specs)) return;
+  for (const sp of specs) {
+    if (sp && sp.kind) {
+      harnessSpecs[sp.kind] = sp;
+    }
+  }
+  renderDockTargets();
+}
+
 async function loadRealAppIcons(): Promise<void> {
   try {
     const health = await callBackend('bridge_health', {});
+    syncHarnessSpecs(health?.harnesses);
     const icons = health?.app_icons;
     if (icons && typeof icons === 'object') {
       let updated = false;
@@ -952,6 +1137,7 @@ async function loadRealAppIcons(): Promise<void> {
       }
       if (updated) {
         hydrateStaticAppIcons();
+        renderDockTargets();
         renderList();
       }
     }
@@ -961,6 +1147,17 @@ async function loadRealAppIcons(): Promise<void> {
 }
 
 function createAppSvgIcon(kind: AppKind, small = false): HTMLSpanElement {
+  if (kind !== 'codex' && kind !== 'antigravity') {
+    const spec = harnessSpecs[kind];
+    const wrap = el('span', `app-icon app-icon-custom${small ? ' app-icon-sm' : ''}`);
+    wrap.title = spec?.display_name || kind;
+    if (spec?.accent_color) {
+      wrap.style.setProperty('--harness-accent', spec.accent_color);
+    }
+    const glyphTxt = spec?.glyph || (spec?.short_tag || kind).slice(0, 2).toUpperCase();
+    wrap.appendChild(el('span', 'app-icon-glyph', glyphTxt));
+    return wrap;
+  }
   const realSrc = realAppIcons[kind];
   const wrap = el(
     'span',
@@ -986,19 +1183,23 @@ function createAppSvgIcon(kind: AppKind, small = false): HTMLSpanElement {
 }
 
 function createOriginIcons(apps: AppKind[], small = false): HTMLSpanElement {
-  const set = new Set(apps);
-  const hasCx = set.has('codex');
-  const hasAg = set.has('antigravity');
-  const wrap = el('span', `origin-icons${hasCx && hasAg ? ' dual' : ''}`);
-  if (hasCx) wrap.appendChild(createAppSvgIcon('codex', small));
-  if (hasAg) wrap.appendChild(createAppSvgIcon('antigravity', small));
-  if (hasCx && hasAg) {
-    wrap.title = 'Edited in both Codex & Antigravity';
-  } else if (hasCx) {
-    wrap.title = 'OpenAI Codex';
-  } else if (hasAg) {
-    wrap.title = 'Google Antigravity';
+  const unique = Array.from(new Set(apps.filter(Boolean)));
+  const ordered: AppKind[] = [];
+  if (unique.includes('codex')) ordered.push('codex');
+  if (unique.includes('antigravity')) ordered.push('antigravity');
+  for (const k of unique) {
+    if (k !== 'codex' && k !== 'antigravity') ordered.push(k);
   }
+  const wrap = el('span', `origin-icons${ordered.length > 1 ? ' dual' : ''}`);
+  for (const k of ordered) {
+    wrap.appendChild(createAppSvgIcon(k, small));
+  }
+  wrap.title =
+    ordered.length > 1
+      ? `Edited across ${ordered.map((k) => harnessLabel(k)).join(' & ')}`
+      : ordered.length === 1
+        ? harnessLabel(ordered[0])
+        : 'Session';
   return wrap;
 }
 
@@ -1219,7 +1420,7 @@ function renderList(): void {
       titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(s.title)));
       top.appendChild(titleWrap);
       if (s.lock?.locked && s.lock.lease) {
-        const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
+        const who = harnessShortTag(s.lock.lease.holder_app);
         const dtag = s.lock.lease.holder_device_name ? `@${s.lock.lease.holder_device_name}` : '';
         top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}${dtag}`));
       }
@@ -1478,8 +1679,8 @@ function renderDetail(data: any, forceScrollBottom = false): void {
   if (isShared) {
     const bindings: Binding[] = sess.bindings || [];
     for (const b of bindings) {
-      const cls = b.app_kind === 'codex' ? 'pill pill-codex pill-clickable' : 'pill pill-agy pill-clickable';
-      const label = b.app_kind === 'codex' ? 'Codex' : 'Antigravity';
+      const cls = `${harnessPillClass(b.app_kind)} pill-clickable`;
+      const label = harnessLabel(b.app_kind);
       const dtag = b.device_name ? `@${b.device_name}` : '';
       const behindTag = (b.unsynced_peer_events || 0) > 0 ? ` · ↻${b.unsynced_peer_events}` : '';
       const pillBtn = el('button', cls, `${label}${dtag} · #${shortId(b.native_id)}${behindTag}`);
@@ -1488,7 +1689,7 @@ function renderDetail(data: any, forceScrollBottom = false): void {
       pillBtn.title =
         b.app_kind === 'codex'
           ? `Click to copy: codex resume ${b.native_id}`
-          : `Click to copy Antigravity ID: ${b.native_id}`;
+          : `Click to copy ${label} ID: ${b.native_id}`;
       pillBtn.addEventListener('click', async () => {
         const ok = await writeTextToClipboard(copyPayload);
         showToast(ok ? `Copied "${copyPayload}"` : 'Clipboard copy failed');
@@ -1523,8 +1724,8 @@ function renderDetail(data: any, forceScrollBottom = false): void {
     const nid: string = sess.native_id || (selection?.mode === 'standalone' ? selection.nativeId : '');
     const pillBtn = el(
       'button',
-      `${kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy'} pill-clickable`,
-      `${kind} · #${shortId(nid)} (unbound)`,
+      `${harnessPillClass(kind)} pill-clickable`,
+      `${harnessLabel(kind)} · #${shortId(nid)} (unbound)`,
     );
     pillBtn.type = 'button';
     const copyPayload = kind === 'codex' ? `codex resume ${nid}` : nid;
@@ -1537,10 +1738,13 @@ function renderDetail(data: any, forceScrollBottom = false): void {
     const promoteBtn = el('button', 'btn btn-sm', 'Promote to Shared');
     promoteBtn.type = 'button';
     promoteBtn.addEventListener('click', async () => {
-      const res = await callBackend('bridge_bind_sessions', {
-        codex_thread_id: kind === 'codex' ? nid : undefined,
-        agy_conversation_id: kind === 'antigravity' ? nid : undefined,
-      });
+      const bindArgs: Record<string, unknown> =
+        kind === 'codex'
+          ? { codex_thread_id: nid }
+          : kind === 'antigravity'
+            ? { agy_conversation_id: nid }
+            : { app_kind: kind, native_id: nid };
+      const res = await callBackend('bridge_bind_sessions', bindArgs);
       if (res?.ok && res.session?.shared_id) {
         showToast(`Created shared session #${shortId(res.session.shared_id)}`);
         await refreshAll();
@@ -1594,7 +1798,7 @@ function renderDetail(data: any, forceScrollBottom = false): void {
   const lock: LockInfo | undefined = isShared ? sess.lock : undefined;
   if (isShared && lock?.locked && lock.lease) {
     lockBarEl.className = 'lock-bar lock-active';
-    const who = lock.lease.holder_app === 'codex' ? 'Codex' : 'Antigravity';
+    const who = harnessLabel(lock.lease.holder_app);
     const devPart = lock.lease.holder_device_name ? ` on ${lock.lease.holder_device_name}` : '';
     const age = Math.max(0, Math.floor((lock.age_ms || 0) / 1000));
     lockTextEl.textContent = `🔒 Exclusive write lock held by ${who}${devPart} (#${shortId(lock.lease.holder_native_id)}) · ${age}s`;
@@ -1637,9 +1841,173 @@ function renderDetail(data: any, forceScrollBottom = false): void {
       : 'Standalone session — switch & sync below to bind automatically';
   }
 
+  currentContinuity = (data.continuity || null) as ContinuityBrief | null;
   renderQueueStrip(isShared ? String(sess.shared_id || '') : '', (data.queue || []) as QueueItem[]);
+  renderContinuityStrip(currentContinuity);
   renderTimelineCards(forceScrollBottom);
   renderDockExtras();
+}
+
+function renderContinuityStrip(cont: ContinuityBrief | null): void {
+  continuityStripEl.replaceChildren();
+  const dirtyCount = Number(cont?.git_state?.dirty_count || 0);
+  if (cont?.resume_prompt) {
+    btnResumeTask.title = `Resume: ${cont.resume_prompt}`;
+  } else {
+    btnResumeTask.title = 'Auto-synthesize Task Continuity resume prompt & continue unfinished task';
+  }
+  if (!cont || !cont.has_context || (!cont.needs_continuation && dirtyCount === 0)) {
+    continuityStripEl.classList.add('hidden');
+    return;
+  }
+
+  continuityStripEl.classList.remove('hidden');
+  const isUrgent = cont.turn_outcome === 'interrupted_mid_turn' || cont.turn_outcome === 'unanswered_user_prompt';
+  continuityStripEl.className = `continuity-strip${isUrgent ? ' is-urgent' : ''}`;
+
+  const head = el('div', 'continuity-head');
+  const statusWrap = el('div', 'continuity-status');
+  const fromLbl = cont.last_harness_label || harnessShortTag(cont.last_harness || 'codex');
+  let headline = '';
+  if (cont.turn_outcome === 'interrupted_mid_turn') {
+    const steps = Number(cont.trailing_tool_steps || 0);
+    headline = `⚡ Interrupted mid-turn in ${fromLbl}${steps > 0 ? ` (${steps} tool step${steps === 1 ? '' : 's'} executed)` : ''}`;
+  } else if (cont.turn_outcome === 'unanswered_user_prompt') {
+    headline = `⚡ Pending unanswered request in ${fromLbl}`;
+  } else if (cont.turn_outcome === 'has_pending_subtasks') {
+    const pCount = (cont.pending_tasks || []).length;
+    headline = `↻ ${pCount} remaining checklist step${pCount === 1 ? '' : 's'} from ${fromLbl}`;
+  } else {
+    const branch = cont.git_state?.git_branch ? ` on ${cont.git_state.git_branch}` : '';
+    headline = `✓ Active working tree${branch} (${dirtyCount} uncommitted file${dirtyCount === 1 ? '' : 's'})`;
+  }
+  statusWrap.appendChild(el('span', 'continuity-title', headline));
+  if (dirtyCount > 0 && cont.turn_outcome !== 'completed') {
+    statusWrap.appendChild(el('span', 'pill pill-muted', `${dirtyCount} dirty git file${dirtyCount === 1 ? '' : 's'}`));
+  }
+  head.appendChild(statusWrap);
+
+  const actions = el('div', 'continuity-actions');
+  const resumeBtn = el('button', 'btn btn-primary btn-xs', `⚡ Resume in ${harnessShortTag(targetApp)}`);
+  resumeBtn.type = 'button';
+  resumeBtn.dataset.role = 'continuity-resume-btn';
+  resumeBtn.title = cont.resume_prompt || 'Switch & auto-resume task';
+  resumeBtn.addEventListener('click', () => {
+    runHandoff(false, true).catch(() => {});
+  });
+  actions.appendChild(resumeBtn);
+
+  if (cont.resume_prompt) {
+    const editBtn = el('button', 'btn btn-ghost btn-xs', 'Edit Prompt');
+    editBtn.type = 'button';
+    editBtn.title = 'Pre-fill composer with suggested continuation prompt';
+    editBtn.addEventListener('click', () => {
+      promptInput.value = cont.resume_prompt;
+      promptInput.focus();
+    });
+    actions.appendChild(editBtn);
+  }
+  head.appendChild(actions);
+  continuityStripEl.appendChild(head);
+
+  // Compact on-demand disclosure (per Modern Web Guidance content-first-noise-reduction)
+  const pendingItems = cont.pending_tasks || [];
+  const dirtyFiles = cont.git_state?.dirty_files || [];
+  if (cont.active_user_goal || pendingItems.length > 0 || dirtyFiles.length > 0) {
+    const det = el('details', 'continuity-details');
+    const parts: string[] = [];
+    if (cont.active_user_goal) parts.push(`Goal: ${cont.active_user_goal.slice(0, 72)}${cont.active_user_goal.length > 72 ? '…' : ''}`);
+    else if (pendingItems.length > 0) parts.push(`Next: ${pendingItems[0].slice(0, 72)}`);
+    det.appendChild(el('summary', '', parts.join(' · ') || 'Inspect Task Continuity Capsule'));
+    const body = el('div', 'continuity-details-body');
+    if (cont.active_user_goal) {
+      const gRow = el('p', 'continuity-goal');
+      gRow.append(el('strong', '', 'Active goal: '), document.createTextNode(cont.active_user_goal));
+      body.appendChild(gRow);
+    }
+    if (pendingItems.length > 0) {
+      const ul = el('ul', 'continuity-checklist');
+      for (const item of pendingItems.slice(0, 5)) {
+        ul.appendChild(el('li', '', `☐ ${item}`));
+      }
+      body.appendChild(ul);
+    }
+    if (dirtyFiles.length > 0) {
+      const chips = el('div', 'file-chips');
+      for (const df of dirtyFiles.slice(0, 8)) {
+        const chip = el('span', 'file-chip', df);
+        chip.title = df;
+        chips.appendChild(chip);
+      }
+      body.appendChild(chips);
+    }
+    det.appendChild(body);
+    continuityStripEl.appendChild(det);
+  }
+}
+
+interface TimelineDisplayUnit {
+  primary: BridgeEvent;
+  precedingTools: BridgeEvent[];
+  mergedFiles: string[];
+}
+
+function coalesceTimelineUnits(events: BridgeEvent[]): TimelineDisplayUnit[] {
+  const units: TimelineDisplayUnit[] = [];
+  let pendingTools: BridgeEvent[] = [];
+
+  const flushOrphanTools = () => {
+    for (const te of pendingTools) {
+      units.push({
+        primary: te,
+        precedingTools: [],
+        mergedFiles: Array.from(new Set(te.changed_files || [])),
+      });
+    }
+    pendingTools = [];
+  };
+
+  for (const ev of events) {
+    if (ev.role === 'tool_summary') {
+      if (
+        pendingTools.length > 0 &&
+        (pendingTools[0].origin_app !== ev.origin_app || pendingTools[0].origin_native_id !== ev.origin_native_id)
+      ) {
+        flushOrphanTools();
+      }
+      pendingTools.push(ev);
+      continue;
+    }
+
+    if (
+      ev.role === 'assistant' &&
+      pendingTools.length > 0 &&
+      pendingTools[0].origin_app === ev.origin_app &&
+      pendingTools[0].origin_native_id === ev.origin_native_id
+    ) {
+      const files = new Set<string>();
+      for (const te of pendingTools) {
+        for (const f of te.changed_files || []) if (f) files.add(f);
+      }
+      for (const f of ev.changed_files || []) if (f) files.add(f);
+      units.push({
+        primary: ev,
+        precedingTools: pendingTools,
+        mergedFiles: Array.from(files),
+      });
+      pendingTools = [];
+      continue;
+    }
+
+    flushOrphanTools();
+    units.push({
+      primary: ev,
+      precedingTools: [],
+      mergedFiles: Array.from(new Set(ev.changed_files || [])),
+    });
+  }
+  flushOrphanTools();
+  return units;
 }
 
 function renderTimelineCards(forceScrollBottom = false): void {
@@ -1705,29 +2073,31 @@ function renderTimelineCards(forceScrollBottom = false): void {
       ),
     );
   } else {
-    for (const ev of visibleEvents) {
-      const card = el(
-        'article',
-        `event-card origin-${ev.origin_app} role-${ev.role}`,
-      );
+    const units = coalesceTimelineUnits(visibleEvents);
+    for (const unit of units) {
+      const ev = unit.primary;
+      const originCls =
+        ev.origin_app === 'codex' || ev.origin_app === 'antigravity'
+          ? `origin-${ev.origin_app}`
+          : 'origin-custom';
+      const card = el('article', `event-card ${originCls} role-${ev.role}`);
+      const customAccent = harnessSpecs[ev.origin_app]?.accent_color;
+      if (originCls === 'origin-custom' && customAccent) {
+        card.style.setProperty('--harness-accent', customAccent);
+      }
       const head = el('div', 'event-head');
       const originWrap = el('div', 'event-origin');
       originWrap.appendChild(createAppSvgIcon(ev.origin_app, true));
-      originWrap.appendChild(
-        el(
-          'span',
-          ev.origin_app === 'codex' ? 'pill pill-codex' : 'pill pill-agy',
-          ev.origin_app === 'codex' ? 'Codex' : 'Antigravity',
-        ),
-      );
+      originWrap.appendChild(el('span', harnessPillClass(ev.origin_app), harnessLabel(ev.origin_app)));
       const gitTag = ev.git_branch || ev.git_sha ? `git:${ev.git_branch || ''}${ev.git_sha ? '@' + ev.git_sha : ''}` : '';
+      const roleTag = ev.role === 'tool_summary' ? 'INTERRUPTED / TOOLS' : ev.role.toUpperCase();
       const provenance = [
         ev.origin_device_name ? `@${ev.origin_device_name}` : '',
         ev.origin_client && ev.origin_client !== ev.origin_app ? ev.origin_client : '',
         `#${shortId(ev.origin_native_id)}`,
         ev.model || '',
         gitTag,
-        ev.role.toUpperCase(),
+        roleTag,
       ]
         .filter(Boolean)
         .join(' · ');
@@ -1752,18 +2122,43 @@ function renderTimelineCards(forceScrollBottom = false): void {
       head.appendChild(rightWrap);
       card.appendChild(head);
 
+      // Coalesced tool steps folded neatly inside the assistant turn card for effortless human reading
+      if (!chatOnlyMode && unit.precedingTools.length > 0) {
+        const combinedTools = unit.precedingTools
+          .map((t) => (t.content_md || '').trim())
+          .filter(Boolean)
+          .join('\n');
+        if (combinedTools) {
+          const det = el('details', 'tool-details turn-tools-grouped');
+          const tKey = `turn-tools-${ev.seq}`;
+          det.dataset.disclosureKey = tKey;
+          if (openDisclosureKeys.has(tKey)) det.open = true;
+          const stepLines = combinedTools.split('\n').filter((ln) => ln.trim()).length;
+          const touchedCount = unit.mergedFiles.length;
+          det.appendChild(
+            el(
+              'summary',
+              '',
+              `Executed ${stepLines} tool step${stepLines === 1 ? '' : 's'}${touchedCount > 0 ? ` · ${touchedCount} file(s) touched` : ''}`,
+            ),
+          );
+          det.appendChild(el('pre', '', combinedTools));
+          card.appendChild(det);
+        }
+      }
+
       if (ev.role === 'tool_summary') {
         const det = el('details', 'tool-details');
         const tKey = `tool-${ev.seq}`;
         det.dataset.disclosureKey = tKey;
-        if (openDisclosureKeys.has(tKey)) det.open = true;
+        if (openDisclosureKeys.has(tKey) || ev === visibleEvents[visibleEvents.length - 1]) det.open = true;
         const lineCount = ev.content_md ? ev.content_md.split('\n').filter(Boolean).length : 0;
-        const fileCount = (ev.changed_files || []).length;
+        const fileCount = unit.mergedFiles.length;
         det.appendChild(
           el(
             'summary',
             '',
-            `Tool activity (${lineCount} step${lineCount === 1 ? '' : 's'}${fileCount > 0 ? ` · ${fileCount} file(s) touched` : ''})`,
+            `⚡ Unfinished / standalone tool steps (${lineCount} step${lineCount === 1 ? '' : 's'}${fileCount > 0 ? ` · ${fileCount} file(s) touched` : ''})`,
           ),
         );
         det.appendChild(el('pre', '', ev.content_md));
@@ -1775,9 +2170,9 @@ function renderTimelineCards(forceScrollBottom = false): void {
         card.appendChild(renderSafeEventBody(rawBody, ev.seq, openDisclosureKeys));
       }
 
-      if (!chatOnlyMode && ev.changed_files && ev.changed_files.length > 0) {
+      if (!chatOnlyMode && unit.mergedFiles.length > 0) {
         const chips = el('div', 'file-chips');
-        for (const f of ev.changed_files.slice(0, 10)) {
+        for (const f of unit.mergedFiles.slice(0, 10)) {
           const chip = el('span', 'file-chip', baseName(f));
           chip.title = f;
           chips.appendChild(chip);
@@ -1848,6 +2243,10 @@ function setTargetApp(app: AppKind): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.target-btn')) {
     btn.classList.toggle('active', btn.dataset.target === app);
   }
+  const contBtn = continuityStripEl.querySelector<HTMLButtonElement>('button[data-role="continuity-resume-btn"]');
+  if (contBtn) {
+    contBtn.textContent = `⚡ Resume in ${harnessShortTag(app)}`;
+  }
 }
 
 // ------------------------------------------------------------------
@@ -1871,6 +2270,7 @@ async function refreshAll(): Promise<void> {
   }
   if (res && Array.isArray(res.shared_sessions)) {
     stateData = res;
+    syncHarnessSpecs(res.harnesses);
     renderList();
     if (res.focus_shared_id && !selection) {
       await selectSession({ mode: 'shared', sharedId: res.focus_shared_id });
@@ -1984,6 +2384,7 @@ function openProjectSyncModal(): void {
 function openPairModal(): void {
   const cxSel = $<HTMLSelectElement>('pair-codex-select');
   const agSel = $<HTMLSelectElement>('pair-agy-select');
+  const extraBox = $<HTMLDivElement>('pair-extra-harnesses');
   cxSel.replaceChildren(new Option('— None (bind later) —', ''));
   for (const t of stateData.codex_threads) {
     cxSel.appendChild(new Option(`[#${shortId(t.native_id)}] ${t.title}`, t.native_id));
@@ -1992,27 +2393,43 @@ function openPairModal(): void {
   for (const c of stateData.antigravity_conversations) {
     agSel.appendChild(new Option(`[#${shortId(c.native_id)}] ${c.title}`, c.native_id));
   }
+  extraBox.replaceChildren();
+  const extraMap = stateData.extra_sessions || {};
+  for (const [kind, items] of Object.entries(extraMap)) {
+    if (!Array.isArray(items) || items.length === 0) continue;
+    const lbl = el('label', 'field');
+    lbl.appendChild(el('span', '', `${harnessLabel(kind)} Session`));
+    const sel = el('select', 'pair-extra-select');
+    sel.dataset.harnessKind = kind;
+    sel.appendChild(new Option('— None (bind later) —', ''));
+    for (const item of items) {
+      sel.appendChild(new Option(`[#${shortId(item.native_id)}] ${item.title}`, item.native_id));
+    }
+    lbl.appendChild(sel);
+    extraBox.appendChild(lbl);
+  }
   $<HTMLInputElement>('pair-title').value = '';
   pairDialog.showModal();
 }
 
-async function runHandoff(queueOnly = false): Promise<void> {
+async function runHandoff(queueOnly = false, autoResume = false): Promise<void> {
   if (!selection) return;
   const prompt = promptInput.value.trim();
 
   if (queueOnly) {
-    if (selection.mode !== 'shared' || !prompt) {
+    const qMsg = prompt || (autoResume ? currentContinuity?.resume_prompt || '' : '');
+    if (selection.mode !== 'shared' || !qMsg) {
       dockFeedback.textContent = 'Queue requires a bound shared session and non-empty message.';
       return;
     }
     const res = await callBackend('bridge_queue_message', {
       shared_id: selection.sharedId,
       target_app: targetApp,
-      message_text: prompt,
+      message_text: qMsg,
     });
     if (res?.ok) {
       promptInput.value = '';
-      dockFeedback.textContent = `Queued message #${res.queue_item?.id} for ${targetApp}.`;
+      dockFeedback.textContent = `Queued message #${res.queue_item?.id} for ${harnessLabel(targetApp)}.`;
       showToast('Message added to bridge queue');
       await refreshAll();
     } else {
@@ -2021,10 +2438,13 @@ async function runHandoff(queueOnly = false): Promise<void> {
     return;
   }
 
-  dockFeedback.textContent = `Switching to ${targetApp}…`;
+  dockFeedback.textContent = autoResume
+    ? `Resuming task in ${harnessLabel(targetApp)} with Task Continuity Capsule…`
+    : `Switching to ${harnessLabel(targetApp)}…`;
   const args: Record<string, unknown> = {
     target_app: targetApp,
     prompt,
+    auto_resume: autoResume,
   };
   if (selection.mode === 'shared') {
     args.shared_id = selection.sharedId;
@@ -2182,7 +2602,7 @@ function setupEventListeners(): void {
     }
     const mdLines: string[] = [`# ${lastTimelineTitle}`, ''];
     for (const ev of filtered) {
-      const appLbl = ev.origin_app === 'codex' ? 'Codex' : 'Antigravity';
+      const appLbl = harnessLabel(ev.origin_app);
       const ts = ev.created_at_ms ? new Date(ev.created_at_ms).toISOString().replace('T', ' ').slice(0, 16) : '';
       mdLines.push(`### [${appLbl} · #${shortId(ev.origin_native_id)} · ${ev.role.toUpperCase()}${ts ? ' · ' + ts : ''}] (seq #${ev.seq})`);
       mdLines.push(ev.content_md || '');
@@ -2234,8 +2654,9 @@ function setupEventListeners(): void {
     tbtn.addEventListener('click', () => setTargetApp(tbtn.dataset.target as AppKind));
   }
 
-  $('btn-handoff').addEventListener('click', () => runHandoff(false));
-  $('btn-queue').addEventListener('click', () => runHandoff(true));
+  $('btn-handoff').addEventListener('click', () => runHandoff(false, false));
+  btnResumeTask.addEventListener('click', () => runHandoff(false, true));
+  $('btn-queue').addEventListener('click', () => runHandoff(true, false));
 
   pairDialog.addEventListener('close', async () => {
     const val = pairDialog.returnValue;
@@ -2243,14 +2664,20 @@ function setupEventListeners(): void {
     if (val !== 'confirm') return;
     const codexId = $<HTMLSelectElement>('pair-codex-select').value || undefined;
     const agyId = $<HTMLSelectElement>('pair-agy-select').value || undefined;
+    const extraBindings: Record<string, string> = {};
+    for (const sel of pairDialog.querySelectorAll<HTMLSelectElement>('select.pair-extra-select')) {
+      const k = sel.dataset.harnessKind;
+      if (k && sel.value) extraBindings[k] = sel.value;
+    }
     const title = $<HTMLInputElement>('pair-title').value.trim();
-    if (!codexId && !agyId) {
-      showToast('Pick at least one Codex or Antigravity session');
+    if (!codexId && !agyId && Object.keys(extraBindings).length === 0) {
+      showToast('Pick at least one session to pair');
       return;
     }
     const res = await callBackend('bridge_bind_sessions', {
       codex_thread_id: codexId,
       agy_conversation_id: agyId,
+      extra_bindings: Object.keys(extraBindings).length > 0 ? extraBindings : undefined,
       title,
     });
     if (res?.ok && res.session?.shared_id) {
@@ -2378,12 +2805,13 @@ async function boot(): Promise<void> {
   setupEventListeners();
 
   if (isEmbeddedIframe) {
-    const app = new App({ name: 'codex-agy-bridge', version: '0.2.0' }, {});
+    const app = new App({ name: 'codex-agy-bridge', version: '0.3.0' }, {});
     // Register handlers BEFORE connect() so no initial notification is missed
     app.ontoolresult = (result: any) => {
       const sc = result?.structuredContent;
       if (sc && Array.isArray(sc.shared_sessions)) {
         stateData = sc;
+        syncHarnessSpecs(sc.harnesses);
         renderList();
         if (sc.focus_shared_id) {
           selectSession({ mode: 'shared', sharedId: sc.focus_shared_id });

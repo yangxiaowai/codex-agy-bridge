@@ -32,7 +32,8 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 | Pain Point | Without Bridge | With `codex-agy-bridge` |
 | :--- | :--- | :--- |
 | **Fragmented History** | Codex and Antigravity keep separate, incompatible local stores | **Direct Native In-Chat Mirroring**: peer turns appear directly inside both apps' native conversations with `[App · @Device · #id · Model · git]` badges (plus a unified Console) |
-| **Re-explaining Context** | Manually copy-pasting diffs & summaries when switching models or quotas | **Shared Model Memory (Zero Tokens)**: Antigravity turns project natively into Codex rollout history & Antigravity receives full `<peer_session_sync>` memory automatically |
+| **Re-explaining Context** | Manually copy-pasting diffs & summaries when switching models or quotas | **Shared Model Memory + Task Continuity Capsule**: Antigravity turns project natively into Codex rollout history & switching harnesses mid-task transfers active goals, interrupted tool steps, uncommitted `git status` files, and `- [ ]` checklists |
+| **Locked Into 2 Tools** | Hardcoded point-to-point scripts can't add Claude Code, Gemini CLI, or Cursor | **Extensible Multi-Harness Adapter SPI**: Drop a zero-dep `*.py` adapter into `~/.codex-agy-bridge/harnesses/` to federate additional coding agents with pointer-only storage & shared write locks |
 | **Concurrent Overwrites** | Two apps or two Macs editing the same repo/session collide silently | **SSH-Style Exclusive Write Lease**: hard-blocks concurrent turns on both ends (with queueing, TTL recovery & force-steal) |
 | **Multi-Machine Drift** | Different checkout paths on MacBook Pro vs Mac mini don't match | **Hub-Spoke + Folder Sync**: matches repos via normalized Git `repo_fingerprint`, syncs over Tailscale/LAN/SSH or iCloud/Syncthing, and auto-mirrors into the remote Mac's native Codex chats |
 | **Fragile Hacks** | Directly mutating private SQLite/Protobuf files breaks on updates | **Strictly Safe Native Integration**: Antigravity `.db` & Codex SQLite are strictly read-only; uses Codex's own `thread/resume` rollout projector, `ConversationService`, `agentapi`, and official lifecycle hooks |
@@ -49,6 +50,13 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 
 ## Key Features
 
+- **Seamless Cross-Harness Task Continuity (`<task_continuity_capsule>` + 1-Click `⚡ Resume`)**:
+  - Switching apps or models mid-task (for example after hitting a rate limit or interrupting a long turn) never stalls your work: the bridge synthesizes a structured **`<task_continuity_capsule>`** capturing the active user goal, whether the previous harness stopped mid-turn (`interrupted_mid_turn`), completed vs remaining `- [ ]` checklist items, recently modified files, and live uncommitted working-tree state (`git status --porcelain`).
+  - The Session Bridge Console surfaces an on-demand **Task Continuity Banner** and **`⚡ Resume`** action (`bridge_handoff(auto_resume=True)` / `codex-agy-bridge handoff --resume`) so the receiving model picks up partial edits cleanly without restarting from scratch.
+- **Extensible Multi-Harness Adapter SPI (`HarnessAdapter` / `HarnessRegistry`)**:
+  - Clean Service Provider Interface (`BaseHarnessAdapter` in `codex_agy_bridge.harness`) allowing contributors to plug in **Claude Code**, **Gemini CLI**, **Cursor**, **Windsurf**, **Aider**, or custom internal harnesses by dropping a `*.py` file into `~/.codex-agy-bridge/harnesses/` (or `CODEX_AGY_BRIDGE_HARNESS_DIRS`). See **[Extending Harnesses](./docs/EXTENDING_HARNESSES.md)**.
+- **Human-Readable Turn-Grouped Conversations & GFM Tables**:
+  - Coalesces tool-call execution summaries directly inside each assistant turn's collapsible `<details>` block across Antigravity inline cards, Codex native bubbles (with compact file basenames), and the Session Bridge Console UI — plus renders responsive sticky-header GFM Markdown data tables and safe clickable links.
 - **Hands-Free Auto-Sync Toggle (`Auto-Sync` ON/OFF)**:
   - Flip **Auto-Sync** ON in the Console header (or run `./bin/codex-agy-bridge auto-sync on` / MCP `bridge_auto_sync`) to continuously synchronize merged projects and conversations across Codex and Antigravity in the background (default every 20 s, zero LLM tokens, strictly idempotent, skips writer-locked Codex threads).
 - **Federated Shared Projects & Sleek Codex/Antigravity Mini Icons**:
@@ -195,12 +203,13 @@ flowchart TB
 <summary><b>CLI Commands Reference</b></summary>
 
 ```bash
-# Diagnostics, SQLite compaction & unified session browser
+# Diagnostics, SQLite compaction, registered harnesses & unified session browser
 ./bin/codex-agy-bridge doctor [--compact]
+./bin/codex-agy-bridge harnesses
 ./bin/codex-agy-bridge list [--workspace /path/to/repo] [-q keyword]
 
-# Pair an existing Codex thread and Antigravity conversation
-./bin/codex-agy-bridge bind --codex <thread_id> --agy <conversation_id> --title "Auth refactor"
+# Pair an existing Codex thread, Antigravity conversation, or custom harness session
+./bin/codex-agy-bridge bind --codex <thread_id> --agy <conversation_id> [--harness claude-code:<id>] --title "Auth refactor"
 
 # Inspect origin-badged merged timeline
 ./bin/codex-agy-bridge timeline --shared-id <shared_id>
@@ -220,7 +229,8 @@ flowchart TB
 ./bin/codex-agy-bridge sync-project "MyProject" --dry-run
 ./bin/codex-agy-bridge sync-project /path/to/repo --direction both --limit 20
 
-# Seamless handoff & direct native in-chat mirroring
+# Seamless handoff (with optional --resume Task Continuity prompt) & direct native in-chat mirroring
+./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex --resume
 ./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex -p "Review the latest diff"
 ./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]
 ./bin/codex-agy-bridge mirror --agy-live-push on|off   # toggle instant zero-token multi-turn hydration into Antigravity (default ON)
@@ -260,6 +270,7 @@ flowchart TB
 ## Documentation & Governance
 
 - **[Architecture Deep Dive](./docs/ARCHITECTURE.md)** — Federated model, Sidecar credential host pattern, lock state machine, multi-device Lamport ordering.
+- **[Extending with Custom Harnesses](./docs/EXTENDING_HARNESSES.md)** — `BaseHarnessAdapter` SPI, drop-in `~/.codex-agy-bridge/harnesses/*.py` plugins, and a complete Claude Code adapter example.
 - **[Protocol Specification (v2)](./docs/PROTOCOL.md)** — Wire contracts, HTTP `/api/sync/*` schema, append-only JSONL folder format, and peer-framing spec.
 - **[Security Policy](./SECURITY.md)** — Threat model, loopback/Bearer isolation, indirect prompt-injection defenses, and vulnerability reporting.
 - **[Contributing Guide](./CONTRIBUTING.md)** — Running tests (`python3 -m unittest discover -s tests -v`), rebuilding `ui/app.html`, and PR checklist.

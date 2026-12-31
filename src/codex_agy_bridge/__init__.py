@@ -7,7 +7,7 @@ incremental delta synchronization, origin badges, and a dual-mode console UI.
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 APP_NAME = "codex-agy-bridge"
 APP_ANTIGRAVITY = "antigravity"
 APP_CODEX = "codex"

@@ -488,6 +488,26 @@ class BridgeConfig:
         except OSError:
             pass
 
+    def append_daemon_log(
+        self,
+        level: str,
+        message: str,
+        max_bytes: int = 1_048_576,
+    ) -> None:
+        """Append a timestamped log entry to `logs/daemon.log` with automatic 1 MB rotation."""
+        try:
+            self.ensure_dirs()
+            log_file = self.logs_dir / "daemon.log"
+            if log_file.is_file() and log_file.stat().st_size >= max_bytes:
+                rotated = self.logs_dir / "daemon.log.1"
+                os.replace(log_file, rotated)
+            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            line = f"[{ts_str}] [{level.upper()}] {message.rstrip()}\n"
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
     # ------------------------------------------------------------------
     # Persistent Local Device Identity (MBP / Mac mini / etc.)
     # ------------------------------------------------------------------

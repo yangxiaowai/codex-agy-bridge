@@ -11,6 +11,8 @@ from . import APP_ANTIGRAVITY, APP_CODEX, VALID_APPS
 from .agy_adapter import AgyAdapter
 from .codex_adapter import CodexAdapter
 from .config import BridgeConfig, detect_git_context, normalize_workspace_path
+from .continuity import build_task_continuity_brief
+from .harness import AgyHarnessAdapter, CodexHarnessAdapter, HarnessRegistry, get_known_harness_spec
 from .locks import LeaseLockManager, LockResult
 from .remote_sync import RemoteSyncCoordinator
 from .security import (
@@ -25,11 +27,11 @@ from .security import (
     short_id,
     strip_origin_title_prefix,
 )
-from .store import BridgeStore, now_ms
+from .store import BridgeStore, is_valid_harness_kind, now_ms
 
 
 class SyncEngine:
-    """Coordinates Codex and Antigravity sessions locally and across multiple machines."""
+    """Coordinates Codex, Antigravity, and extensible coding-agent harnesses locally and across devices."""
 
     def __init__(
         self,
@@ -44,6 +46,10 @@ class SyncEngine:
         self.store = store or BridgeStore(self.config)
         self.codex = codex or CodexAdapter(self.config)
         self.agy = agy or AgyAdapter(self.config)
+        self.harnesses = HarnessRegistry(self.config)
+        self.harnesses.register(CodexHarnessAdapter(self.config, self.codex))
+        self.harnesses.register(AgyHarnessAdapter(self.config, self.agy))
+        self.harnesses.discover_external_plugins()
         self.remote = remote or RemoteSyncCoordinator(self.config, self.store)
         self.locks = locks or LeaseLockManager(
             self.config,
@@ -52,10 +58,14 @@ class SyncEngine:
             remote=self.remote,
         )
         self._auto_sync_lock = threading.Lock()
-        self.store.set_event_hydrator(self.hydrate_events)
+        self.store.set_event_hydrator(self.hydrate_events, source_checker=self._has_local_native_source)
+
+    def _has_local_native_source(self, app_kind: str, native_id: str, raw_ref: str) -> bool:
+        adapter = self.harnesses.get(app_kind)
+        return bool(adapter is not None and adapter.has_local_native_source(native_id, raw_ref))
 
     def hydrate_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Hydrate pointer-only events directly from local Codex / Antigravity native databases on demand."""
+        """Hydrate pointer-only events directly from local Codex / Antigravity / custom harness stores on demand."""
         if not events:
             return events
         my_did = self.store.device["device_id"]
@@ -72,6 +82,10 @@ class SyncEngine:
                 self.codex.hydrate_pointer_events(native_id, group)
             elif app_kind == APP_ANTIGRAVITY:
                 self.agy.hydrate_pointer_events(native_id, group)
+            else:
+                adapter = self.harnesses.get(app_kind)
+                if adapter is not None:
+                    adapter.hydrate_pointer_events(native_id, group)
         return events
 
     def _probe_native_active(self, app_kind: str, native_id: str) -> Optional[bool]:
@@ -79,6 +93,13 @@ class SyncEngine:
             return self.codex.is_thread_writer_locked(native_id)
         if app_kind == APP_ANTIGRAVITY:
             return self.agy.is_conversation_running(native_id)
+        adapter = self.harnesses.get(app_kind)
+        if adapter is not None:
+            wl = adapter.is_session_writer_locked(native_id)
+            tr = adapter.is_session_running(native_id)
+            if wl is None and tr is None:
+                return None
+            return bool(wl or tr)
         return None
 
     def _trigger_remote_sync(self, auto_mirror: bool = True) -> Optional[Dict[str, Any]]:
@@ -161,6 +182,11 @@ class SyncEngine:
                             turn_running = agy_running_map[nid]
                         else:
                             turn_running = bool(self.agy.is_conversation_running(nid, use_cache=True))
+                    else:
+                        ext_ad = self.harnesses.get(b["app_kind"])
+                        if ext_ad is not None:
+                            turn_running = bool(ext_ad.is_session_running(b["native_id"]))
+                            writer_locked = bool(ext_ad.is_session_writer_locked(b["native_id"]))
                 native_active = turn_running or writer_locked
                 bindings_enriched.append(
                     {
@@ -193,6 +219,21 @@ class SyncEngine:
             item["shared_id"] = bound_lookup.get((APP_ANTIGRAVITY, item["native_id"]))
             item["device_name"] = self.store.device["device_name"]
 
+        extra_sessions: Dict[str, List[Dict[str, Any]]] = {}
+        for ext_kind in self.harnesses.extra_kinds():
+            ext_ad = self.harnesses.get(ext_kind)
+            if ext_ad is None:
+                continue
+            try:
+                rows = ext_ad.list_sessions(workspace_path=workspace_path, query=query, limit=limit)
+            except Exception:
+                rows = []
+            for item in rows:
+                item.setdefault("app_kind", ext_kind)
+                item["shared_id"] = bound_lookup.get((ext_kind, str(item.get("native_id") or "")))
+                item["device_name"] = self.store.device["device_name"]
+            extra_sessions[ext_kind] = rows
+
         devices = self.store.list_peer_devices()
         remote_cfg = self.config.load_remote_config()
 
@@ -200,6 +241,8 @@ class SyncEngine:
             "shared_sessions": shared_enriched,
             "codex_threads": codex_threads,
             "antigravity_conversations": agy_convs,
+            "extra_sessions": extra_sessions,
+            "harnesses": self.harnesses.list_specs(),
             "devices": devices,
             "remote": {
                 "mode": remote_cfg.mode,
@@ -212,6 +255,8 @@ class SyncEngine:
                 "shared_count": len(shared_enriched),
                 "codex_count": len(codex_threads),
                 "antigravity_count": len(agy_convs),
+                "extra_count": sum(len(v) for v in extra_sessions.values()),
+                "harness_count": len(self.harnesses.kinds()),
                 "locked_count": sum(1 for s in shared_enriched if s["lock"].get("locked")),
                 "device_count": len(devices),
             },
@@ -228,12 +273,46 @@ class SyncEngine:
         shared_id: Optional[str] = None,
         title: str = "",
         workspace_path: str = "",
+        extra_bindings: Optional[Dict[str, str]] = None,
+        app_kind: Optional[str] = None,
+        native_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not codex_thread_id and not agy_conversation_id:
-            raise ValueError("Provide at least one of codex_thread_id or agy_conversation_id")
+        ext_map: Dict[str, str] = {}
+        if extra_bindings:
+            for k, v in extra_bindings.items():
+                ks = str(k or "").strip().lower()
+                vs = str(v or "").strip()
+                if not ks or not vs:
+                    continue
+                if ks == APP_CODEX and not codex_thread_id:
+                    codex_thread_id = vs
+                elif ks == APP_ANTIGRAVITY and not agy_conversation_id:
+                    agy_conversation_id = vs
+                else:
+                    if not is_valid_harness_kind(ks):
+                        raise ValueError(f"Invalid harness kind: {ks}")
+                    ext_map[ks] = vs
+        if app_kind and native_id:
+            ks = str(app_kind).strip().lower()
+            vs = str(native_id).strip()
+            if ks == APP_CODEX and not codex_thread_id:
+                codex_thread_id = vs
+            elif ks == APP_ANTIGRAVITY and not agy_conversation_id:
+                agy_conversation_id = vs
+            elif vs:
+                if not is_valid_harness_kind(ks):
+                    raise ValueError(f"Invalid harness kind: {ks}")
+                ext_map[ks] = vs
+
+        if not codex_thread_id and not agy_conversation_id and not ext_map:
+            raise ValueError("Provide at least one session ID to bind (codex_thread_id, agy_conversation_id, or extra_bindings)")
 
         codex_meta = self.codex.get_thread_meta(codex_thread_id) if codex_thread_id else None
         agy_meta = self.agy.get_conversation_meta(agy_conversation_id) if agy_conversation_id else None
+        ext_metas: Dict[str, Optional[Dict[str, Any]]] = {}
+        for k, nid in ext_map.items():
+            ad = self.harnesses.get(k)
+            ext_metas[k] = ad.get_session_meta(nid) if ad is not None else None
 
         resolved_sid = shared_id
         if not resolved_sid and codex_thread_id:
@@ -244,29 +323,39 @@ class SyncEngine:
             b = self.store.find_binding(APP_ANTIGRAVITY, agy_conversation_id)
             if b:
                 resolved_sid = b["shared_id"]
+        if not resolved_sid:
+            for k, nid in ext_map.items():
+                b = self.store.find_binding(k, nid)
+                if b:
+                    resolved_sid = b["shared_id"]
+                    break
 
+        first_ext_meta = next((m for m in ext_metas.values() if m), None)
         inferred_title = (
             title
             or (agy_meta or {}).get("title")
             or (codex_meta or {}).get("title")
+            or (first_ext_meta or {}).get("title")
             or "Shared Session"
         )
         inferred_ws = normalize_workspace_path(
             workspace_path
             or (agy_meta or {}).get("workspace_path")
             or (codex_meta or {}).get("workspace_path")
+            or (first_ext_meta or {}).get("workspace_path")
             or ""
         )
 
         if not resolved_sid or not self.store.get_shared_session(resolved_sid):
+            all_metas = [agy_meta, codex_meta, *ext_metas.values()]
             c_cands = [
                 int(m.get("created_at_ms") or 0)
-                for m in (agy_meta, codex_meta)
+                for m in all_metas
                 if m and int(m.get("created_at_ms") or 0) > 0
             ]
             u_cands = [
                 int(m.get("updated_at_ms") or 0)
-                for m in (agy_meta, codex_meta)
+                for m in all_metas
                 if m and int(m.get("updated_at_ms") or 0) > 0
             ]
             created = self.store.create_shared_session(
@@ -293,6 +382,16 @@ class SyncEngine:
                 native_id=agy_conversation_id,
                 originator=(agy_meta or {}).get("originator", "Antigravity App"),
                 model=(agy_meta or {}).get("model", ""),
+            )
+        for k, nid in ext_map.items():
+            em = ext_metas.get(k) or {}
+            spec = get_known_harness_spec(k)
+            self.store.bind_native_session(
+                shared_id=resolved_sid,
+                app_kind=k,
+                native_id=nid,
+                originator=str(em.get("originator") or (spec.display_name if spec else k)),
+                model=str(em.get("model") or ""),
             )
 
         harvested = self.harvest_all_bindings(resolved_sid)
@@ -342,7 +441,10 @@ class SyncEngine:
                 skip_user_hashes=skip_hashes,
             )
         else:
-            return 0
+            ext_ad = self.harnesses.get(app_kind)
+            if ext_ad is None:
+                return 0
+            events = ext_ad.read_session_events(native_id)
 
         if not events:
             return 0
@@ -373,6 +475,10 @@ class SyncEngine:
                 skip_hashes = self.store.get_agy_mirrored_user_hashes(b["native_id"])
                 skip_hashes.update(self.store.get_peer_user_hashes(shared_id, exclude_app=APP_ANTIGRAVITY))
                 all_events.extend(self.agy.read_conversation_events(b["native_id"], skip_user_hashes=skip_hashes))
+            else:
+                ext_ad = self.harnesses.get(b["app_kind"])
+                if ext_ad is not None:
+                    all_events.extend(ext_ad.read_session_events(b["native_id"]))
         self._stamp_local_event_metadata(shared_id, all_events)
         all_events.sort(key=lambda e: (int(e.get("created_at_ms") or 0), str(e.get("dedup_key") or "")))
         inserted, _ = self.store.append_events(shared_id, all_events, advance_origin_binding=True)
@@ -510,6 +616,13 @@ class SyncEngine:
                     s_c, s_u = self._canonical_session_timestamps(shared_id)
                     if s_c > 0 or s_u > 0:
                         self.codex.sync_thread_timestamps(native_id, created_at_ms=s_c, updated_at_ms=s_u)
+            else:
+                ext_ad = self.harnesses.get(app_kind)
+                if ext_ad is not None and (force or prev_applied != app_title):
+                    tres = ext_ad.set_session_title(native_id, app_title)
+                    if tres.get("ok") and not tres.get("skipped"):
+                        self.store.set_meta(cache_key, app_title)
+                        updated.append({"app_kind": app_kind, "native_id": native_id, "title": app_title, **tres})
 
         return {
             "ok": True,
@@ -1598,6 +1711,10 @@ class SyncEngine:
                     results.append(
                         {"app_kind": APP_ANTIGRAVITY, **self.agy.archive_conversation(b["native_id"], archived=archived)}
                     )
+                else:
+                    ext_ad = self.harnesses.get(b["app_kind"])
+                    if ext_ad is not None and ext_ad.spec.capabilities.archive:
+                        results.append({"app_kind": b["app_kind"], **ext_ad.archive_session(b["native_id"], archived=archived)})
             self.store.archive_shared_session(sid, archived=archived)
             return {"ok": True, "shared_id": sid, "archived": archived, "results": results}
 
@@ -1607,6 +1724,9 @@ class SyncEngine:
         if app_kind == APP_ANTIGRAVITY and native_id:
             res = self.agy.archive_conversation(native_id, archived=archived)
             return {"ok": bool(res.get("ok")), "app_kind": APP_ANTIGRAVITY, "native_id": native_id, **res}
+        if app_kind and native_id and self.harnesses.get(app_kind) is not None:
+            res = self.harnesses.get(app_kind).archive_session(native_id, archived=archived)  # type: ignore[union-attr]
+            return {"ok": bool(res.get("ok")), "app_kind": app_kind, "native_id": native_id, **res}
         return {"ok": False, "error": "Provide shared_id or (app_kind, native_id)"}
 
     def delete_session(
@@ -1636,6 +1756,10 @@ class SyncEngine:
                     results.append({"app_kind": APP_CODEX, **self.codex.delete_thread(b["native_id"])})
                 elif b["app_kind"] == APP_ANTIGRAVITY:
                     results.append({"app_kind": APP_ANTIGRAVITY, **self.agy.delete_conversation(b["native_id"])})
+                else:
+                    ext_ad = self.harnesses.get(b["app_kind"])
+                    if ext_ad is not None and ext_ad.spec.capabilities.delete:
+                        results.append({"app_kind": b["app_kind"], **ext_ad.delete_session(b["native_id"])})
             self.store.delete_shared_session(sid)
             return {"ok": True, "shared_id": sid, "deleted": True, "results": results}
 
@@ -1649,6 +1773,10 @@ class SyncEngine:
             res = self.codex.delete_thread(native_id)
             self.store.unbind_native_session(APP_CODEX, native_id)
             return {"ok": bool(res.get("ok")), "app_kind": APP_CODEX, "native_id": native_id, **res}
+        if app_kind and native_id and self.harnesses.get(app_kind) is not None:
+            res = self.harnesses.get(app_kind).delete_session(native_id)  # type: ignore[union-attr]
+            self.store.unbind_native_session(app_kind, native_id)
+            return {"ok": bool(res.get("ok")), "app_kind": app_kind, "native_id": native_id, **res}
         return {"ok": False, "error": "Provide shared_id or (app_kind, native_id)"}
 
     def cleanup_sessions(
@@ -2080,6 +2208,20 @@ class SyncEngine:
                         **send_res,
                     }
                 )
+            elif delta_events and app_kind not in (APP_CODEX, APP_ANTIGRAVITY):
+                ext_ad = self.harnesses.get(app_kind)
+                if ext_ad is not None and ext_ad.spec.capabilities.native_mirror:
+                    mres = ext_ad.mirror_events_natively(
+                        native_id=native_id,
+                        shared_id=shared_id,
+                        events=delta_events,
+                        session_created_ms=s_created_ms,
+                        session_updated_ms=s_updated_ms,
+                    )
+                    mseq = int(mres.get("mirrored_seq") or (delta_events[-1]["seq"] if mres.get("ok") and not mres.get("skipped") else 0))
+                    if mseq > 0:
+                        self.store.update_binding_cursors(app_kind, native_id, synced_seq=mseq)
+                    results.append({"app_kind": app_kind, "native_id": native_id, **mres})
 
         return {"ok": True, "shared_id": shared_id, "mirrored": results}
 
@@ -2274,6 +2416,7 @@ class SyncEngine:
             causal_order=True,
         )
 
+        sess = self.store.get_shared_session(shared_id)
         model_context = ""
         user_markdown = ""
         status_message = ""
@@ -2284,6 +2427,7 @@ class SyncEngine:
                 target_app=app_kind,
                 events=delta_events,
                 char_budget=self.config.sync_char_budget,
+                workspace_path=str((sess or {}).get("workspace_path") or ""),
             )
             user_markdown = build_agy_user_markdown(shared_id, delta_events)
             status_message = build_codex_status_message(shared_id, delta_events)
@@ -2292,7 +2436,6 @@ class SyncEngine:
                     app_kind, native_id, synced_seq=delta_events[-1]["seq"]
                 )
 
-        sess = self.store.get_shared_session(shared_id)
         return {
             "bound": True,
             "shared_id": shared_id,
@@ -2367,11 +2510,13 @@ class SyncEngine:
         stats: Dict[str, Any] = {"total_events": 0, "included_events": 0, "omitted_events": 0}
 
         if delta_events:
+            sess = self.store.get_shared_session(shared_id)
             model_context, stats = build_model_delta_payload(
                 shared_id=shared_id,
                 target_app=app_kind,
                 events=delta_events,
                 char_budget=self.config.sync_char_budget,
+                workspace_path=str((sess or {}).get("workspace_path") or ""),
             )
             user_markdown = build_agy_user_markdown(shared_id, delta_events)
             status_message = build_codex_status_message(shared_id, delta_events)
@@ -2506,6 +2651,24 @@ class SyncEngine:
                         err_s = str(sres.get("error") or "agentapi send-message failed")
                         self.store.update_queue_status(qid, "pending", err_s[:240])
                         deferred.append({"queue_id": qid, "shared_id": sid, "reason": err_s[:160]})
+                else:
+                    ext_ad = self.harnesses.get(target_app)
+                    ext_b = next((b for b in local_bindings if b["app_kind"] == target_app), None)
+                    if not ext_ad or not ext_b or not ext_ad.spec.capabilities.live_queue:
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": f"no_local_{target_app}_live_queue"})
+                        continue
+                    nid = str(ext_b["native_id"])
+                    if ext_ad.is_session_running(nid) is True:
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": f"{target_app}_session_running"})
+                        continue
+                    dres = ext_ad.dispatch_message(nid, msg_txt)
+                    if dres.get("ok"):
+                        self.store.update_queue_status(qid, "dispatched")
+                        dispatched.append({"queue_id": qid, "shared_id": sid, "target_app": target_app, "native_id": nid})
+                    else:
+                        err_s = str(dres.get("error") or f"{target_app} dispatch failed")
+                        self.store.update_queue_status(qid, "pending", err_s[:240])
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": err_s[:160]})
 
         return {
             "ok": True,
@@ -2579,6 +2742,11 @@ class SyncEngine:
                         wl = bool(self.codex.is_thread_writer_locked(b["native_id"]))
                     elif b["app_kind"] == APP_ANTIGRAVITY:
                         tr = bool(self.agy.is_conversation_running(b["native_id"], use_cache=True))
+                    else:
+                        ext_ad = self.harnesses.get(b["app_kind"])
+                        if ext_ad is not None:
+                            tr = bool(ext_ad.is_session_running(b["native_id"]))
+                            wl = bool(ext_ad.is_session_writer_locked(b["native_id"]))
                 unsynced = self.store.count_unsynced_peer_events(shared_id, b["app_kind"], b["native_id"])
                 enriched_bindings.append(
                     {
@@ -2591,6 +2759,10 @@ class SyncEngine:
                         "writer_locked": wl,
                     }
                 )
+            continuity = build_task_continuity_brief(
+                events,
+                workspace_path=str(session.get("workspace_path") or ""),
+            )
             return {
                 "ok": True,
                 "mode": "shared",
@@ -2599,6 +2771,7 @@ class SyncEngine:
                 "has_older": has_older,
                 "oldest_seq": min_seq,
                 "queue": queue_items,
+                "continuity": continuity,
             }
 
         if app_kind == APP_CODEX and native_id:
@@ -2613,6 +2786,10 @@ class SyncEngine:
                 "session": meta or {"app_kind": APP_CODEX, "native_id": native_id, "title": native_id[:8]},
                 "events": events,
                 "queue": [],
+                "continuity": build_task_continuity_brief(
+                    events,
+                    workspace_path=str((meta or {}).get("workspace_path") or ""),
+                ),
             }
 
         if app_kind == APP_ANTIGRAVITY and native_id:
@@ -2627,6 +2804,30 @@ class SyncEngine:
                 "session": meta or {"app_kind": APP_ANTIGRAVITY, "native_id": native_id, "title": native_id[:8]},
                 "events": events,
                 "queue": [],
+                "continuity": build_task_continuity_brief(
+                    events,
+                    workspace_path=str((meta or {}).get("workspace_path") or ""),
+                ),
+            }
+
+        if app_kind and native_id and self.harnesses.get(app_kind) is not None:
+            ext_ad = self.harnesses.get(app_kind)
+            assert ext_ad is not None
+            meta = ext_ad.get_session_meta(native_id)
+            events = ext_ad.read_session_events(native_id, limit=limit)
+            for idx, ev in enumerate(events, start=1):
+                ev["seq"] = idx
+                ev.setdefault("origin_device_name", self.store.device["device_name"])
+            return {
+                "ok": True,
+                "mode": "standalone",
+                "session": meta or {"app_kind": app_kind, "native_id": native_id, "title": native_id[:8]},
+                "events": events,
+                "queue": [],
+                "continuity": build_task_continuity_brief(
+                    events,
+                    workspace_path=str((meta or {}).get("workspace_path") or ""),
+                ),
             }
 
         return {"ok": False, "error": "Specify shared_id or (app_kind, native_id)"}
@@ -2644,9 +2845,11 @@ class SyncEngine:
         prompt: str = "",
         workspace_path: str = "",
         force_steal: bool = False,
+        auto_resume: bool = False,
     ) -> Dict[str, Any]:
-        if target_app not in VALID_APPS:
-            return {"ok": False, "error": f"Invalid target_app: {target_app}"}
+        target_app = str(target_app or "").strip().lower()
+        if target_app not in VALID_APPS and not self.harnesses.is_registered(target_app):
+            return {"ok": False, "error": f"Invalid or unregistered target_app: {target_app}"}
 
         if not shared_id and (not source_app or not source_native_id):
             c_sid, c_app, c_nid = self.resolve_caller_session()
@@ -2660,6 +2863,8 @@ class SyncEngine:
             bound = self.bind_sessions(
                 codex_thread_id=source_native_id if source_app == APP_CODEX else None,
                 agy_conversation_id=source_native_id if source_app == APP_ANTIGRAVITY else None,
+                app_kind=source_app if source_app not in (APP_CODEX, APP_ANTIGRAVITY) else None,
+                native_id=source_native_id if source_app not in (APP_CODEX, APP_ANTIGRAVITY) else None,
                 workspace_path=workspace_path,
             )
             shared_id = bound["shared_id"]
@@ -2670,6 +2875,12 @@ class SyncEngine:
         session = self.store.get_shared_session(shared_id)
         if not session:
             return {"ok": False, "error": f"Shared session not found: {shared_id}"}
+
+        ws = workspace_path or session.get("workspace_path") or ""
+        continuity_events = self.store.list_events(shared_id=shared_id, limit=80, causal_order=True)
+        continuity = build_task_continuity_brief(continuity_events, workspace_path=ws)
+        if auto_resume and not prompt.strip():
+            prompt = str(continuity.get("resume_prompt") or "").strip()
 
         lock_info = self.locks.inspect_lock(shared_id)
         my_did = self.store.device["device_id"]
@@ -2694,6 +2905,7 @@ class SyncEngine:
                         "shared_id": shared_id,
                         "queue_item": qitem,
                         "lock": lock_info,
+                        "continuity": continuity,
                         "message": (
                             f"Peer ({holder.get('holder_app')}@{holder.get('holder_device_name') or 'peer'} "
                             f"#{short_id(holder.get('holder_native_id', ''))}) holds the write lock; queued safely."
@@ -2704,6 +2916,7 @@ class SyncEngine:
                     "status": "locked",
                     "shared_id": shared_id,
                     "lock": lock_info,
+                    "continuity": continuity,
                     "error": (
                         f"Shared session is currently locked by {holder.get('holder_app')} "
                         f"on {holder.get('holder_device_name') or 'peer'} "
@@ -2735,11 +2948,92 @@ class SyncEngine:
             target_app=target_app,
             events=all_events,
             char_budget=self.config.sync_char_budget,
+            workspace_path=ws,
         )
-        ws = workspace_path or session.get("workspace_path") or ""
         base_title = strip_origin_title_prefix(session.get("title") or "") or f"Shared {short_id(shared_id)}"
         contributing = self.store.get_contributing_apps(shared_id)
         badged_title = format_badged_session_title(base_title, contributing, target_app=target_app)
+
+        if target_app not in (APP_CODEX, APP_ANTIGRAVITY):
+            ext_ad = self.harnesses.get(target_app)
+            if ext_ad is None:
+                return {"ok": False, "error": f"Unregistered target harness: {target_app}"}
+            s_c, s_u = self._canonical_session_timestamps(shared_id)
+            combined_ext = (
+                f"{delta_text}\n\n---\nUser continuation request:\n{prompt}"
+                if (delta_text and prompt)
+                else (prompt or delta_text)
+            )
+            if existing_local_target:
+                nid = str(existing_local_target["native_id"])
+                mres = (
+                    ext_ad.mirror_events_natively(nid, shared_id, all_events, s_c, s_u)
+                    if all_events and ext_ad.spec.capabilities.native_mirror
+                    else None
+                )
+                if mres and mres.get("ok") and not mres.get("skipped") and all_events:
+                    self.store.update_binding_cursors(target_app, nid, synced_seq=all_events[-1]["seq"])
+                dres = ext_ad.dispatch_message(nid, prompt) if (prompt and ext_ad.spec.capabilities.live_queue) else None
+                self.sync_session_title_badges(shared_id)
+                self._trigger_remote_sync(auto_mirror=False)
+                return {
+                    "ok": True,
+                    "status": "dispatched_existing" if (dres and dres.get("ok")) else "synced_existing",
+                    "shared_id": shared_id,
+                    "target_app": target_app,
+                    "target_native_id": nid,
+                    "delta_stats": stats,
+                    "continuity": continuity,
+                    "used_resume_prompt": prompt if auto_resume else "",
+                    "ready_prompt": combined_ext,
+                    "resume_command": ext_ad.resume_command(nid, ws),
+                    "hint": f"Resume {ext_ad.spec.display_name} session '{badged_title}' (#{short_id(nid)}) using `{ext_ad.resume_command(nid, ws)}`.",
+                }
+            created_ext = ext_ad.create_session_with_context(
+                workspace_path=ws,
+                title=badged_title,
+                context_text=delta_text,
+                first_prompt=prompt,
+                mirror_events=all_events,
+                shared_id=shared_id,
+                session_created_ms=s_c,
+                session_updated_ms=s_u,
+            )
+            if created_ext.get("ok") and created_ext.get("native_id"):
+                nid = str(created_ext["native_id"])
+                self.store.bind_native_session(
+                    shared_id=shared_id,
+                    app_kind=target_app,
+                    native_id=nid,
+                    originator=ext_ad.spec.display_name,
+                    synced_seq=all_events[-1]["seq"] if all_events else 0,
+                )
+                self.sync_session_title_badges(shared_id, force=True)
+                self._trigger_remote_sync(auto_mirror=False)
+                return {
+                    "ok": True,
+                    "status": "created_and_synced",
+                    "shared_id": shared_id,
+                    "target_app": target_app,
+                    "target_native_id": nid,
+                    "delta_stats": stats,
+                    "continuity": continuity,
+                    "used_resume_prompt": prompt if auto_resume else "",
+                    "resume_command": ext_ad.resume_command(nid, ws),
+                    "hint": f"Created {ext_ad.spec.display_name} session '{badged_title}' (#{short_id(nid)}).",
+                }
+            return {
+                "ok": True,
+                "status": "needs_client_launch",
+                "shared_id": shared_id,
+                "target_app": target_app,
+                "suggested_title": badged_title,
+                "ready_prompt": combined_ext,
+                "delta_stats": stats,
+                "continuity": continuity,
+                "used_resume_prompt": prompt if auto_resume else "",
+                "hint": f"Copy the Task Continuity Capsule prompt into {ext_ad.spec.display_name} to continue seamlessly.",
+            }
 
         if target_app == APP_CODEX:
             s_c, s_u = self._canonical_session_timestamps(shared_id)
@@ -2778,6 +3072,8 @@ class SyncEngine:
                     "target_app": APP_CODEX,
                     "target_native_id": tid,
                     "delta_stats": stats,
+                    "continuity": continuity,
+                    "used_resume_prompt": prompt if auto_resume else "",
                     "mirror": mirror_res,
                     "queue_result": q_res,
                     "resume_command": f"codex resume {tid}",
@@ -2813,6 +3109,8 @@ class SyncEngine:
                 "target_app": APP_CODEX,
                 "target_native_id": tid,
                 "delta_stats": stats,
+                "continuity": continuity,
+                "used_resume_prompt": prompt if auto_resume else "",
                 "mirror": created.get("mirror"),
                 "resume_command": f"codex resume {tid}",
                 "hint": f"Created Codex thread '{badged_title}' (#{short_id(tid)}) on {self.store.device['device_name']} with native mirrored chat bubbles.",
@@ -2836,6 +3134,8 @@ class SyncEngine:
                         "target_app": APP_ANTIGRAVITY,
                         "target_native_id": cid,
                         "delta_stats": stats,
+                        "continuity": continuity,
+                        "used_resume_prompt": prompt if auto_resume else "",
                         "hint": f"Dispatched prompt to Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']}.",
                     }
             elif self.config.agy_live_push and (all_events or self._is_agy_conversation_empty(cid)):
@@ -2847,6 +3147,7 @@ class SyncEngine:
                 "target_app": APP_ANTIGRAVITY,
                 "target_native_id": cid,
                 "delta_stats": stats,
+                "continuity": continuity,
                 "ready_prompt": combined_prompt,
                 "hint": f"Open Antigravity conversation '{badged_title}' (#{short_id(cid)}) on {self.store.device['device_name']} and send your next message.",
             }

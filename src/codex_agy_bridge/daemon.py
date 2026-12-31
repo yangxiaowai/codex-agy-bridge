@@ -11,13 +11,20 @@ import signal
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from . import APP_NAME, __version__
 from .config import BridgeConfig
@@ -64,8 +71,17 @@ def compute_code_fingerprint(package_dir: Optional[Path] = None) -> str:
     return h.hexdigest()[:16]
 
 
+class BridgeHTTPServer(ThreadingHTTPServer):
+    """Daemon-threaded HTTP/1.1 server with immediate address reuse."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class SSEBroadcaster:
-    """Thread-safe fan-out broadcaster for live UI state updates."""
+    """Thread-safe bounded fan-out broadcaster for live UI state updates."""
+
+    MAX_SUBSCRIBERS = 24
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -74,6 +90,8 @@ class SSEBroadcaster:
     def subscribe(self) -> "queue.Queue[str]":
         q: "queue.Queue[str]" = queue.Queue(maxsize=64)
         with self._lock:
+            while len(self._subscribers) >= self.MAX_SUBSCRIBERS:
+                self._subscribers.pop(0)
             self._subscribers.append(q)
         return q
 
@@ -86,11 +104,17 @@ class SSEBroadcaster:
         payload = f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
         with self._lock:
             subs = list(self._subscribers)
+        stale: List["queue.Queue[str]"] = []
         for q in subs:
             try:
                 q.put_nowait(payload)
             except queue.Full:
-                pass
+                stale.append(q)
+        if stale:
+            with self._lock:
+                for sq in stale:
+                    if sq in self._subscribers and sq.full():
+                        self._subscribers.remove(sq)
 
 
 class BridgeDaemon:
@@ -131,6 +155,10 @@ class BridgeDaemon:
         self._sync_stop = threading.Event()
         self._auto_sync_kick = threading.Event()
         self._auto_sync_running = False
+        self._auto_sync_runs = 0
+        self._maintenance_runs = 0
+        self._recent_errors: "deque[Dict[str, Any]]" = deque(maxlen=15)
+        self._singleton_lock_fp: Optional[Any] = None
         self._sync_thread: Optional[threading.Thread] = None
         self._can_exec_reload = False
         self._reload_requested = False
@@ -147,11 +175,17 @@ class BridgeDaemon:
     def _is_hub_mode(self) -> bool:
         return self.config.load_remote_config().mode == "hub"
 
+    def _record_error(self, scope: str, exc: BaseException) -> None:
+        msg = str(exc)[:300]
+        self._recent_errors.append({"ts_ms": now_ms(), "scope": scope, "error": msg})
+        self.config.append_daemon_log("ERROR", f"{scope}: {exc}\n{traceback.format_exc()}")
+
     def _make_handler(self) -> type:
         daemon = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30.0
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -291,6 +325,11 @@ class BridgeDaemon:
                             "host": daemon.host,
                             "port": daemon.bound_port,
                             "started_at_ms": daemon.started_at_ms,
+                            "uptime_sec": max(0.0, round((now_ms() - daemon.started_at_ms) / 1000.0, 1)),
+                            "auto_sync_runs": daemon._auto_sync_runs,
+                            "maintenance_runs": daemon._maintenance_runs,
+                            "recent_errors": list(daemon._recent_errors),
+                            "harnesses": daemon.engine.harnesses.list_specs(),
                             "has_agy_ls": daemon.engine.agy.has_ls_credentials,
                             "has_codex_bin": bool(daemon.config.codex_bin),
                             "has_agentapi_bin": bool(daemon.config.agentapi_bin),
@@ -302,6 +341,17 @@ class BridgeDaemon:
                             "agy_live_push_mode": daemon.config.agy_live_push_mode,
                             "app_icons": daemon.config.get_local_app_icon_data_urls(),
                             "auto_sync": daemon.engine.get_auto_sync_status(running=daemon._auto_sync_running),
+                        },
+                    )
+                    return
+
+                if path == "/api/harnesses":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "harnesses": daemon.engine.harnesses.list_specs(),
+                            "plugin_errors": daemon.engine.harnesses.plugin_errors,
                         },
                     )
                     return
@@ -357,6 +407,10 @@ class BridgeDaemon:
                     return
 
                 if path == "/api/events/stream":
+                    try:
+                        self.connection.settimeout(None)
+                    except OSError:
+                        pass
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
@@ -591,6 +645,9 @@ class BridgeDaemon:
                             shared_id=body.get("shared_id"),
                             title=body.get("title", ""),
                             workspace_path=body.get("workspace_path", ""),
+                            extra_bindings=body.get("extra_bindings"),
+                            app_kind=body.get("app_kind"),
+                            native_id=body.get("native_id"),
                         )
                         daemon.broadcaster.publish("state_changed", {"action": "bind", "shared_id": res["shared_id"]})
                         self._send_json(HTTPStatus.OK, {"ok": True, "session": res})
@@ -738,6 +795,7 @@ class BridgeDaemon:
                             prompt=str(body.get("prompt", "")),
                             workspace_path=str(body.get("workspace_path", "")),
                             force_steal=bool(body.get("force_steal", False)),
+                            auto_resume=bool(body.get("auto_resume", False)),
                         )
                         daemon.broadcaster.publish("state_changed", {"action": "handoff", "shared_id": res.get("shared_id")})
                         self._send_json(HTTPStatus.OK, res)
@@ -785,6 +843,7 @@ class BridgeDaemon:
                 except KeyError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Missing field: {exc}"})
                 except Exception as exc:
+                    daemon._record_error(f"POST {path}", exc)
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
 
         return Handler
@@ -799,6 +858,7 @@ class BridgeDaemon:
         last_remote_ts = 0.0
         last_auto_ts = 0.0
         last_code_check_ts = time.monotonic()
+        last_maint_ts = time.monotonic()
         try:
             self.engine.locks.cleanup_stale_lock_files()
         except Exception:
@@ -819,6 +879,17 @@ class BridgeDaemon:
                     self.request_reload()
                     return
 
+            # 0b. Periodic non-blocking SQLite WAL & stale-lock maintenance every 6 hours
+            if not self._auto_sync_running and (now_mono - last_maint_ts >= 21600.0):
+                last_maint_ts = now_mono
+                try:
+                    self.engine.store.passive_maintenance()
+                    self.engine.locks.cleanup_stale_lock_files()
+                    self._maintenance_runs += 1
+                    self.config.append_daemon_log("INFO", f"passive_maintenance completed (run #{self._maintenance_runs})")
+                except Exception as exc:
+                    self._record_error("passive_maintenance", exc)
+
             # 1. Cross-device Hub/Folder background sync
             remote_interval = max(1.0, float(cfg.sync_interval_sec or 5.0))
             if (cfg.mode == "spoke" or cfg.sync_dir) and (now_mono - last_remote_ts >= remote_interval):
@@ -835,8 +906,8 @@ class BridgeDaemon:
                             "state_changed",
                             {"action": "bg_sync", "events_inserted": pulled_ev + folder_ev},
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._record_error("remote_bg_sync", exc)
 
             # 2. Hands-free Auto-Sync (automatically syncs projects + sessions across Codex & Antigravity!)
             kicked = self._auto_sync_kick.is_set()
@@ -846,6 +917,7 @@ class BridgeDaemon:
                 self._auto_sync_kick.clear()
                 last_auto_ts = now_mono
                 self._auto_sync_running = True
+                self._auto_sync_runs += 1
                 self.broadcaster.publish(
                     "auto_sync_changed",
                     self.engine.get_auto_sync_status(running=True),
@@ -861,13 +933,7 @@ class BridgeDaemon:
                     if changed > 0:
                         self.broadcaster.publish("state_changed", {"action": "auto_sync", "summary": sm})
                 except Exception as exc:
-                    import traceback
-                    try:
-                        self.config.ensure_dirs()
-                        with open(self.config.logs_dir / "daemon.log", "a", encoding="utf-8") as lf:
-                            lf.write(f"[{now_ms()}] auto_sync error: {exc}\n{traceback.format_exc()}\n")
-                    except OSError:
-                        pass
+                    self._record_error("auto_sync", exc)
                 finally:
                     self._auto_sync_running = False
                     self.broadcaster.publish(
@@ -920,13 +986,51 @@ class BridgeDaemon:
             pass
 
     def start_background(self) -> int:
-        self._httpd = ThreadingHTTPServer((self.host, self.port), self._make_handler())
-        self._httpd.daemon_threads = True
+        self._httpd = BridgeHTTPServer((self.host, self.port), self._make_handler())
         self._write_runtime_file()
         self._start_bg_sync_if_enabled()
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
         return self.bound_port
+
+    def _acquire_singleton_guard(self) -> bool:
+        """Prevent duplicate Sidecar daemons from racing over runtime.json."""
+        if fcntl is None or self.port != 0:
+            return True
+        try:
+            self.config.ensure_dirs()
+            lock_path = self.config.locks_dir / "daemon-singleton.lock"
+            fp = open(lock_path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._singleton_lock_fp = fp
+                return True
+            except BlockingIOError:
+                fp.close()
+                live = DaemonClient(self.config).request("GET", "/api/health", timeout=1.2)
+                if live and live.get("ok") and live.get("code_fingerprint") == self.code_fingerprint:
+                    self.config.append_daemon_log(
+                        "INFO",
+                        f"Singleton daemon already active on port {live.get('port')} (pid={live.get('pid')}); exiting duplicate spawn.",
+                    )
+                    return False
+                return True
+        except OSError:
+            return True
+
+    def _release_singleton_guard(self) -> None:
+        fp = self._singleton_lock_fp
+        self._singleton_lock_fp = None
+        if fp is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fp.close()
+            except OSError:
+                pass
 
     def stop(self) -> None:
         self._sync_stop.set()
@@ -935,6 +1039,7 @@ class BridgeDaemon:
             self._httpd.server_close()
             self._httpd = None
         self._remove_runtime_file()
+        self._release_singleton_guard()
 
     def request_reload(self) -> None:
         """Stop the HTTP server cleanly and request an in-place exec reload (if running as main server)."""
@@ -943,9 +1048,10 @@ class BridgeDaemon:
         threading.Thread(target=self.stop, daemon=True).start()
 
     def serve_forever(self) -> None:
+        if not self._acquire_singleton_guard():
+            return
         self._can_exec_reload = True
-        self._httpd = ThreadingHTTPServer((self.host, self.port), self._make_handler())
-        self._httpd.daemon_threads = True
+        self._httpd = BridgeHTTPServer((self.host, self.port), self._make_handler())
         self._write_runtime_file()
         self._start_bg_sync_if_enabled()
 
@@ -954,6 +1060,11 @@ class BridgeDaemon:
 
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
+        self.config.append_daemon_log(
+            "INFO",
+            f"BridgeDaemon v{__version__} (fp={self.code_fingerprint}) started on {self.host}:{self.bound_port} "
+            f"harnesses={list(self.engine.harnesses.kinds())}",
+        )
         sys.stderr.write(
             f"[{APP_NAME}] Bridge daemon ({self.engine.store.device['device_name']}, "
             f"mode={self.config.load_remote_config().mode}) listening on "
@@ -965,6 +1076,7 @@ class BridgeDaemon:
         finally:
             self._sync_stop.set()
             self._remove_runtime_file()
+            self._release_singleton_guard()
 
         if self._reload_requested and self._entry_script and os.path.isfile(self._entry_script):
             try:

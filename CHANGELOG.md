@@ -4,6 +4,21 @@ All notable changes to `codex-agy-bridge` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Extensible Multi-Harness Adapter SPI (`HarnessAdapter`, `BaseHarnessAdapter`, `HarnessRegistry`)**:
+  - Added `src/codex_agy_bridge/harness.py` defining a zero-dependency protocol for plugging additional coding-agent harnesses (such as Claude Code, Gemini CLI, Cursor, Windsurf, Aider, or OpenCode) into `SyncEngine`, `BridgeStore` pointer-only hydration, `LeaseLockManager`, MCP tools, CLI (`codex-agy-bridge harnesses`, `bind --harness KIND:ID`), and the Session Bridge Console UI.
+  - Automatic drop-in `*.py` plugin discovery from `~/.codex-agy-bridge/harnesses/` and `CODEX_AGY_BRIDGE_HARNESS_DIRS`, plus `GET /api/harnesses` and a complete developer guide (`docs/EXTENDING_HARNESSES.md`) with a copy-pasteable Claude Code adapter.
+- **Cross-Harness Task Continuity Engine (`<task_continuity_capsule>` & 1-Click `⚡ Resume`)**:
+  - Added `src/codex_agy_bridge/continuity.py` (`build_task_continuity_brief`, `format_task_continuity_xml`, TTL-cached `probe_workspace_working_tree`) and Codex interrupted-turn detection (`interrupted` / `failed` / `aborted` / `cancelled` in `thread_turns`) so switching apps/models mid-task transfers active user goals, interrupted partial tool steps, live uncommitted `git status --porcelain` files, and completed vs remaining `- [ ]` checklist items without restarting or breaking flow.
+  - Added `auto_resume: bool` to `SyncEngine.handoff()`, `bridge_handoff`, `POST /api/handoff`, `codex-agy-bridge handoff --resume`, and an interactive **Task Continuity Banner** + **`⚡ Resume`** action in the Console UI.
+- **Human-Readable Turn-Grouped Conversations, GFM Data Tables & Safe Clickable Links**:
+  - Coalesced consecutive `tool_summary` execution steps directly inside each assistant turn card (both in `build_agy_user_markdown()` inline Antigravity sync cards and in the Session Bridge Console UI) with compact file basenames in `format_codex_mirror_turn()`.
+  - Added zero-`innerHTML` DOM rendering for responsive sticky-header GFM Markdown pipe tables and scheme-validated clickable links (`https://`, `http://`, `file:///`, `conversation://`) in `ui-src/`.
+- **24/7 Long-Running Daemon Stability & Self-Healing Maintenance**:
+  - Added atomic 1 MB log rotation (`BridgeConfig.append_daemon_log`), non-blocking `daemon-singleton.lock` duplicate-spawn protection, 30 s HTTP keep-alive socket timeouts, bounded `SSEBroadcaster` subscriber queues (`MAX_SUBSCRIBERS = 24`), 6-hour non-blocking `BridgeStore.passive_maintenance()` (`wal_checkpoint(PASSIVE)` + `PRAGMA optimize` + journal pruning), and extended `/api/health` telemetry (`uptime_sec`, `auto_sync_runs`, `maintenance_runs`, `recent_errors`, `harnesses`).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

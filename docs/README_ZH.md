@@ -32,7 +32,8 @@
 | 痛点 | 没有 Bridge 时 | 使用 `codex-agy-bridge` 后 |
 | :--- | :--- | :--- |
 | **历史记录割裂** | Codex 和 Antigravity 各自存储，格式完全不兼容 | **原生会话内直写同步**：对端消息直接出现在 Codex 和 Antigravity 的原生聊天窗口中，每条清楚标明 `[软件 · @设备 · #短ID · 模型 · git]` 来源 |
-| **切换丢失记忆** | 额度用尽或换模型时，需要手动复制上下文重新解释背景 | **零 Token 共享模型记忆**：Antigravity 对话原生投影进 Codex 历史气泡与模型上下文，Antigravity 内联渲染完整同步卡片并写入模型轨迹记忆 |
+| **切换中断任务** | 额度用尽、中途打断或换模型时，需要手动复制上下文重新解释进度 | **零 Token 共享记忆 + 任务接续胶囊（`<task_continuity_capsule>`）**：自动提取当前目标、中途打断的工具步骤、工作区未提交 `git status` 改动与 `- [ ]` 待办清单，切换软件后直接接续完成 |
+| **难以扩展其他工具** | 点对点死绑定脚本无法接入 Claude Code、Gemini CLI、Cursor 等 | **可扩展多 Harness 适配器接口（SPI）**：只需在 `~/.codex-agy-bridge/harnesses/` 放入零依赖 `*.py` 插件即可接入新智能体并共享指针索引与写锁 |
 | **并发写冲突** | 两款软件或两台电脑同时对同一任务发指令，互相踩工作区 | **仿 Codex SSH 排他写锁**：双端 Hook 硬拦截正在运行的共享会话（支持安全排队、TTL 防僵尸锁与一键强释） |
 | **多机路径不一致** | MBP 和 Mac mini 的本地代码目录路径不同，会话对不上号 | **跨设备协同 + 自动原生镜像**：通过标准化的 Git `repo_fingerprint` 跨路径匹配仓库，支持 Hub-Spoke / iCloud 同步并在到达后自动写回本机 Codex 原生对话 |
 | **篡改原生库风险** | 强行改写原生 Protobuf/SQLite 一升级就崩溃或丢数据 | **严格安全集成**：Antigravity `.db` 与 Codex SQLite 均严格只读，仅通过 Codex 官方 `thread/resume` 投影器、`ConversationService`、`agentapi` 与 Hooks 完成 |
@@ -49,6 +50,12 @@
 
 ## 核心特性
 
+- **跨 Harness 无缝任务接续（`<task_continuity_capsule>` + 一键 `⚡ Resume`）**：
+  - 切换软件或模型（包括因限流或中途停止导致未完成的回合）不再中断任务：自动提炼结构化**任务接续胶囊**（包含用户当前目标、`interrupted_mid_turn` 中断检测、已完成/未完成 `- [ ]` 检查项、最近改动文件以及实时 `git status --porcelain` 未提交文件状态），配合控制台顶部的任务接续横幅与 **`⚡ Resume`** 按钮（`bridge_handoff(auto_resume=True)` / `handoff --resume`），让接手模型保留已有改动并直接把剩余工作做完。
+- **可扩展多 Harness 适配器协议（`HarnessAdapter` / `HarnessRegistry`）**：
+  - 内置标准多智能体 SPI（`BaseHarnessAdapter`），第三方开发者只需在 `~/.codex-agy-bridge/harnesses/` 放入单个 `*.py` 插件即可扩充同步 **Claude Code**、**Gemini CLI**、**Cursor**、**Windsurf**、**Aider** 等会话（自动享受零重复指针加载、来源图标与排他写锁）。详见 **[多 Harness 扩展开发指南](./EXTENDING_HARNESSES.md)**。
+- **高可读性回合聚合时间线 + 响应式 GFM 表格**：
+  - 将工具调用摘要自动折叠聚合进对应助手回答卡片内（不再拆散成零碎的 `TOOL_SUMMARY` 卡片），文件改动精简为紧凑文件名，并在控制台原生支持粘性表头 GFM Markdown 数据表格与安全可点击链接。
 - **一键「Auto-Sync 自动同步」开关（零手动干预）**：
   - 在控制台顶栏一键打开 **`Auto-Sync`** 开关（或执行 `./bin/codex-agy-bridge auto-sync on` / MCP `bridge_auto_sync`），后台守护进程会每隔 20 秒（可调）自动发现并双向同步两边所有活跃项目与会话：零 LLM Token、严格幂等、不抢占正在运行的 Codex 写锁，全程无需再手动点同步！
 - **跨端共享项目自动合并 + Codex / Antigravity 定制矢量小图标**：
@@ -145,15 +152,16 @@ cd codex-agy-bridge
 
 ```bash
 ./bin/codex-agy-bridge doctor [--compact]                               # 环境与服务体检（--compact 一键紧缩数据库并清理旧锁）
+./bin/codex-agy-bridge harnesses                                        # 查看已注册的内置与第三方自定义 Harness 适配器
 ./bin/codex-agy-bridge list [--workspace /path/to/repo] [-q 关键词]      # 查看共享与单端会话
-./bin/codex-agy-bridge bind --codex <thread_id> --agy <conv_id>         # 绑定双端会话
+./bin/codex-agy-bridge bind --codex <id> --agy <id> [--harness kind:id] # 绑定双端或多 Harness 会话
 ./bin/codex-agy-bridge timeline --shared-id <shared_id>                 # 查看带来源徽章的合流记录
 ./bin/codex-agy-bridge lock inspect|release|steal <shared_id>           # 查看/释放/抢占排他写锁
 ./bin/codex-agy-bridge queue <shared_id> --target codex -m "后续指令"    # 锁定期间安全排队
 ./bin/codex-agy-bridge auto-sync on|off|status|run                      # 开启/关闭/查看全自动双向同步（也可在界面顶部直接拨动开关）
 ./bin/codex-agy-bridge projects                                         # 查看自动合并后的共享项目列表（支持同目录异名/同名合并）
 ./bin/codex-agy-bridge sync-project [项目路径或名称] [--dry-run]          # 一键共享项目并同步旗下会话，自动分入折叠分组并标记 ❖/✦/⇄ 极简符号
-./bin/codex-agy-bridge handoff --shared-id <shared_id> --target codex   # 切换并原生镜像对话气泡到对端
+./bin/codex-agy-bridge handoff --shared-id <id> --target codex --resume # 一键生成任务接续指令并无缝切换软件继续完成任务
 ./bin/codex-agy-bridge mirror [--shared-id <shared_id>] [--push-agy]    # 立即触发本地原生会话镜像与时间戳对齐
 ./bin/codex-agy-bridge mirror --agy-live-push on|off                    # 开关 Antigravity 零 Token 即时内容填充（默认已开启）
 ./bin/codex-agy-bridge remote status / sync                             # 查看多机状态或立即同步
@@ -165,7 +173,7 @@ cd codex-agy-bridge
 
 ## 相关文档与开源协议
 
-- **[架构深度解析](./ARCHITECTURE.md)** · **[同步与锁协议规范 v2](./PROTOCOL.md)**
+- **[架构深度解析](./ARCHITECTURE.md)** · **[多 Harness 扩展开发指南](./EXTENDING_HARNESSES.md)** · **[同步与锁协议规范 v2](./PROTOCOL.md)**
 - **[安全策略与威胁模型](../SECURITY.md)** · **[贡献指南](../CONTRIBUTING.md)** · **[行为准则](../CODE_OF_CONDUCT.md)** · **[更新日志](../CHANGELOG.md)** · **[MIT 开源协议](../LICENSE)**
 
 ## 设计致谢

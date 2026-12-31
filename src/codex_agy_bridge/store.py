@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -195,6 +196,20 @@ _MIGRATIONS = (
 )
 
 
+_VALID_HARNESS_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def is_valid_harness_kind(app_kind: str) -> bool:
+    s = str(app_kind or "").strip()
+    return s in VALID_APPS or bool(_VALID_HARNESS_SLUG_RE.match(s))
+
+
+def order_contributing_apps(found: set[str]) -> List[str]:
+    core = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in found]
+    extras = sorted(a for a in found if a and a not in (APP_CODEX, APP_ANTIGRAVITY))
+    return core + extras
+
+
 class BridgeStore:
     """Thread- and multi-process-safe SQLite WAL persistence layer with CRDT-style multi-device merge."""
 
@@ -204,6 +219,7 @@ class BridgeStore:
         self.db_path: Path = config.db_path
         self.device = self.config.get_device_identity()
         self._event_hydrator: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None
+        self._native_source_checker: Optional[Callable[[str, str, str], bool]] = None
         self._fallback_codex: Any = None
         self._fallback_agy: Any = None
         self._init_schema()
@@ -217,9 +233,12 @@ class BridgeStore:
     def set_event_hydrator(
         self,
         hydrator: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
+        source_checker: Optional[Callable[[str, str, str], bool]] = None,
     ) -> None:
-        """Register SyncEngine's shared adapter hydrator for zero-duplicate pointer events."""
+        """Register SyncEngine's shared adapter hydrator & native source checker for pointer events."""
         self._event_hydrator = hydrator
+        if source_checker is not None:
+            self._native_source_checker = source_checker
 
     def has_local_native_source(
         self,
@@ -227,7 +246,7 @@ class BridgeStore:
         origin_native_id: str,
         raw_ref: str,
     ) -> bool:
-        """Return True iff `raw_ref` points to an existing local Codex or Antigravity log/DB on this Mac."""
+        """Return True iff `raw_ref` points to an existing local harness log/DB on this machine."""
         if not raw_ref or not origin_native_id:
             return False
         if origin_app == APP_CODEX:
@@ -239,6 +258,8 @@ class BridgeStore:
         if origin_app == APP_ANTIGRAVITY and raw_ref.startswith("transcript:"):
             logs_dir = self.config.agy_brain_dir / origin_native_id / ".system_generated" / "logs"
             return (logs_dir / "transcript.jsonl").is_file() or (logs_dir / "transcript_full.jsonl").is_file()
+        if self._native_source_checker is not None:
+            return bool(self._native_source_checker(origin_app, origin_native_id, raw_ref))
         return False
 
     def hydrate_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -842,7 +863,7 @@ class BridgeStore:
         device_id: Optional[str] = None,
         device_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if app_kind not in VALID_APPS:
+        if not is_valid_harness_kind(app_kind):
             raise ValueError(f"Unsupported app_kind: {app_kind}")
         ts = now_ms()
         did = device_id or self.device["device_id"]
@@ -2104,6 +2125,35 @@ class BridgeStore:
             "expired_push_tokens_removed": len(expired_keys),
         }
 
+    def passive_maintenance(self) -> Dict[str, Any]:
+        """Lightweight, non-blocking 24/7 background maintenance (no VACUUM table lock)."""
+        cutoff_ms = now_ms() - 3600_000
+        removed_tokens = 0
+        with self._tx(immediate=True) as conn:
+            expired: List[str] = []
+            for r in conn.execute(
+                "SELECT key, value FROM schema_meta WHERE key LIKE 'pending_agy_push%'"
+            ).fetchall():
+                try:
+                    pl = json.loads(str(r["value"] or "{}"))
+                    if int(pl.get("created_at_ms") or 0) < cutoff_ms:
+                        expired.append(str(r["key"]))
+                except json.JSONDecodeError:
+                    expired.append(str(r["key"]))
+            for k in expired:
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (k,))
+            removed_tokens = len(expired)
+
+        conn = self._connect()
+        try:
+            ck = conn.execute("PRAGMA wal_checkpoint(PASSIVE);").fetchone()
+            wal_frames = int(ck[1]) if ck and len(ck) > 1 and ck[1] is not None else 0
+        except sqlite3.Error:
+            wal_frames = 0
+        finally:
+            conn.close()
+        return {"ok": True, "expired_push_tokens_removed": removed_tokens, "wal_frames": wal_frames}
+
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
@@ -2127,7 +2177,7 @@ class BridgeStore:
         found = {a for a in (event_apps or []) if a}
         if not found:
             found = {str(b["app_kind"]) for b in d["bindings"] if b.get("app_kind")}
-        contributing = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in found]
+        contributing = order_contributing_apps(found)
         d["contributing_apps"] = contributing
         d["origin_badge"] = origin_icon_for_apps(contributing)
         d["badged_title"] = format_badged_session_title(str(d.get("title") or ""), contributing)

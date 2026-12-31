@@ -92,7 +92,7 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_read_timeline",
             "title": "Read Shared or Native Timeline",
-            "description": "Read chronological messages with software/thread origin badges from a shared session or a standalone Codex/Antigravity conversation. Supports seq pagination.",
+            "description": "Read chronological messages with software/thread origin badges and Task Continuity brief from a shared session or a standalone Codex/Antigravity/custom harness conversation. Supports seq pagination.",
             "annotations": {
                 "readOnlyHint": True,
                 "destructiveHint": False,
@@ -103,7 +103,10 @@ def _tool_specs() -> List[Dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "shared_id": {"type": "string"},
-                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "app_kind": {
+                        "type": "string",
+                        "description": "Harness slug: 'codex', 'antigravity', or any registered custom harness.",
+                    },
                     "native_id": {"type": "string"},
                     "after_seq": {"type": "integer", "default": 0},
                     "before_seq": {"type": "integer"},
@@ -113,8 +116,8 @@ def _tool_specs() -> List[Dict[str, Any]]:
         },
         {
             "name": "bridge_bind_sessions",
-            "title": "Bind Codex & Antigravity Sessions",
-            "description": "Pair a Codex thread and/or Antigravity conversation into a federated SharedSession with automatic bidirectional delta sync and exclusive write locking.",
+            "title": "Bind Codex, Antigravity & Custom Harness Sessions",
+            "description": "Pair a Codex thread, Antigravity conversation, and/or custom harness session into a federated SharedSession with automatic bidirectional delta sync and exclusive write locking.",
             "annotations": {
                 "readOnlyHint": False,
                 "destructiveHint": False,
@@ -129,13 +132,20 @@ def _tool_specs() -> List[Dict[str, Any]]:
                     "shared_id": {"type": "string"},
                     "title": {"type": "string"},
                     "workspace_path": {"type": "string"},
+                    "app_kind": {"type": "string", "description": "Optional registered custom harness slug."},
+                    "native_id": {"type": "string", "description": "Optional custom harness session ID."},
+                    "extra_bindings": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Optional map of {harness_kind: native_session_id} for 3+ harness federation.",
+                    },
                 },
             },
         },
         {
             "name": "bridge_unbind_session",
             "title": "Unbind Native Session",
-            "description": "Detach a Codex thread or Antigravity conversation from its shared session.",
+            "description": "Detach a Codex thread, Antigravity conversation, or custom harness session from its shared session.",
             "annotations": {
                 "readOnlyHint": False,
                 "destructiveHint": False,
@@ -145,7 +155,7 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "app_kind": {"type": "string"},
                     "native_id": {"type": "string"},
                 },
                 "required": ["app_kind", "native_id"],
@@ -153,8 +163,8 @@ def _tool_specs() -> List[Dict[str, Any]]:
         },
         {
             "name": "bridge_handoff",
-            "title": "Handoff / Switch Software",
-            "description": "Seamlessly switch a conversation to Codex or Antigravity: binds if needed, respects active peer locks (or queues/steals), and syncs incremental context.",
+            "title": "Handoff / Switch Software with Task Continuity",
+            "description": "Seamlessly switch a conversation to Codex, Antigravity, or a registered custom harness: binds if needed, transfers the Task Continuity Capsule (goals, interrupted partial turns, dirty git files, checklist), respects active peer locks, and optionally auto-dispatches a resume prompt.",
             "annotations": {
                 "readOnlyHint": False,
                 "destructiveHint": False,
@@ -164,13 +174,21 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target_app": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "target_app": {
+                        "type": "string",
+                        "description": "Target harness slug: 'codex', 'antigravity', or a registered custom harness.",
+                    },
                     "shared_id": {"type": "string"},
-                    "source_app": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "source_app": {"type": "string"},
                     "source_native_id": {"type": "string"},
                     "prompt": {"type": "string"},
                     "workspace_path": {"type": "string"},
                     "force_steal": {"type": "boolean", "default": False},
+                    "auto_resume": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Automatically synthesize and send a task-continuity resume prompt when prompt is empty.",
+                    },
                 },
                 "required": ["target_app"],
             },
@@ -190,7 +208,7 @@ def _tool_specs() -> List[Dict[str, Any]]:
                 "properties": {
                     "action": {"type": "string", "enum": ["inspect", "acquire", "release", "steal"]},
                     "shared_id": {"type": "string"},
-                    "app_kind": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "app_kind": {"type": "string"},
                     "native_id": {"type": "string"},
                 },
                 "required": ["action", "shared_id"],
@@ -215,7 +233,7 @@ def _tool_specs() -> List[Dict[str, Any]]:
                         "default": "enqueue",
                     },
                     "shared_id": {"type": "string"},
-                    "target_app": {"type": "string", "enum": ["codex", "antigravity"]},
+                    "target_app": {"type": "string"},
                     "message_text": {"type": "string"},
                     "queue_id": {"type": "integer"},
                 },
@@ -581,6 +599,7 @@ class BridgeMCPServer:
                 "has_codex_bin": bool(self.config.codex_bin),
                 "has_agentapi_bin": bool(self.config.agentapi_bin),
                 "bridge_home": str(self.config.bridge_home),
+                "harnesses": self.engine.harnesses.list_specs(),
                 "app_icons": self.config.get_local_app_icon_data_urls(),
             }
             if d_health:
@@ -638,7 +657,14 @@ class BridgeMCPServer:
             if not data.get("ok"):
                 return self._err_result(str(data.get("error") or "Timeline read failed"))
             events = data.get("events") or []
+            cont = data.get("continuity") or {}
             lines = [f"Timeline ({data.get('mode')}, {len(events)} events):"]
+            if cont.get("has_context"):
+                lines.append(
+                    f"[Continuity: {cont.get('turn_outcome')} | last={cont.get('last_harness_label')} | "
+                    f"pending_items={len(cont.get('pending_tasks') or [])} | "
+                    f"dirty_git={(cont.get('git_state') or {}).get('dirty_count', 0)}]"
+                )
             for ev in events[-30:]:
                 hdr = format_origin_header(ev)
                 body = str(ev.get("content_md") or "").strip().replace("\n", " ")
@@ -657,6 +683,9 @@ class BridgeMCPServer:
                         shared_id=args.get("shared_id"),
                         title=args.get("title", ""),
                         workspace_path=args.get("workspace_path", ""),
+                        extra_bindings=args.get("extra_bindings"),
+                        app_kind=args.get("app_kind"),
+                        native_id=args.get("native_id"),
                     )
                     data = {"ok": True, "session": sess}
                 except Exception as exc:
@@ -745,6 +774,7 @@ class BridgeMCPServer:
                     prompt=str(ho_args.get("prompt", "")),
                     workspace_path=str(ho_args.get("workspace_path", "")),
                     force_steal=bool(ho_args.get("force_steal", False)),
+                    auto_resume=bool(ho_args.get("auto_resume", False)),
                 )
             if not data.get("ok"):
                 return self._err_result(str(data.get("error") or "Handoff failed"), data)

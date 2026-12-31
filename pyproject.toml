@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-agy-bridge"
-version = "0.1.0"
-description = "Federated session bridge connecting OpenAI Codex and Google Antigravity with SSH-style write leases, origin-badged timelines, and incremental context sync."
+version = "0.3.0"
+description = "Federated multi-device session bridge connecting OpenAI Codex, Google Antigravity, and extensible coding-agent harnesses with Task Continuity Capsules, pointer-only indexing, and SSH-style write leases."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"

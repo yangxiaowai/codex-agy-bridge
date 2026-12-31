@@ -87,17 +87,29 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     rem_sub.add_parser("disable", help="Return to local standalone mode")
 
+    # harnesses
+    p_har = sub.add_parser("harnesses", help="List built-in and custom drop-in agent harness adapters")
+    p_har.add_argument("--json", action="store_true")
+
     # list
-    p_list = sub.add_parser("list", help="List shared, Codex, and Antigravity sessions")
+    p_list = sub.add_parser("list", help="List shared, Codex, Antigravity, and custom harness sessions")
     p_list.add_argument("--workspace", default=None)
     p_list.add_argument("--query", "-q", default="")
     p_list.add_argument("--limit", type=int, default=30)
     p_list.add_argument("--json", action="store_true")
 
     # bind
-    p_bind = sub.add_parser("bind", help="Bind a Codex thread and/or Antigravity conversation into a shared session")
+    p_bind = sub.add_parser("bind", help="Bind a Codex thread, Antigravity conversation, and/or custom harness session")
     p_bind.add_argument("--codex", dest="codex_id", default=None)
     p_bind.add_argument("--agy", dest="agy_id", default=None)
+    p_bind.add_argument(
+        "--harness",
+        dest="extra_harnesses",
+        action="append",
+        default=[],
+        metavar="KIND:ID",
+        help="Bind an additional registered harness session, e.g. --harness claude-code:sess_123",
+    )
     p_bind.add_argument("--shared-id", default=None)
     p_bind.add_argument("--title", default="")
     p_bind.add_argument("--workspace", default="")
@@ -105,13 +117,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # unbind
     p_un = sub.add_parser("unbind", help="Detach a native conversation/thread from its shared session")
-    p_un.add_argument("--app", required=True, choices=[APP_CODEX, APP_ANTIGRAVITY])
+    p_un.add_argument("--app", required=True, help="Harness kind (codex, antigravity, or custom slug)")
     p_un.add_argument("--id", required=True)
 
     # timeline
     p_tl = sub.add_parser("timeline", help="Inspect merged conversation timeline with origin & device badges")
     p_tl.add_argument("--shared-id", default=None)
-    p_tl.add_argument("--app", choices=[APP_CODEX, APP_ANTIGRAVITY], default=None)
+    p_tl.add_argument("--app", default=None, help="Harness kind (codex, antigravity, or custom slug)")
     p_tl.add_argument("--id", default=None)
     p_tl.add_argument("--limit", type=int, default=40)
     p_tl.add_argument("--json", action="store_true")
@@ -120,23 +132,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_lock = sub.add_parser("lock", help="Inspect, acquire, release, or force-steal a shared session lock")
     p_lock.add_argument("action", choices=["inspect", "acquire", "release", "steal"])
     p_lock.add_argument("shared_id")
-    p_lock.add_argument("--app", choices=[APP_CODEX, APP_ANTIGRAVITY], default=APP_CODEX)
+    p_lock.add_argument("--app", default=APP_CODEX)
     p_lock.add_argument("--id", default="cli-manual")
     p_lock.add_argument("--json", action="store_true")
 
     # queue
     p_q = sub.add_parser("queue", help="Queue a follow-up message while peer holds the write lock")
     p_q.add_argument("shared_id")
-    p_q.add_argument("--target", required=True, choices=[APP_CODEX, APP_ANTIGRAVITY])
+    p_q.add_argument("--target", required=True)
     p_q.add_argument("--message", "-m", required=True)
 
     # handoff
-    p_ho = sub.add_parser("handoff", help="Switch and sync a session to Codex or Antigravity on this device")
-    p_ho.add_argument("--target", required=True, choices=[APP_CODEX, APP_ANTIGRAVITY])
+    p_ho = sub.add_parser("handoff", help="Switch and sync a session to Codex, Antigravity, or a custom harness")
+    p_ho.add_argument("--target", required=True, help="Target harness slug (codex, antigravity, or custom)")
     p_ho.add_argument("--shared-id", default=None)
-    p_ho.add_argument("--from-app", choices=[APP_CODEX, APP_ANTIGRAVITY], default=None)
+    p_ho.add_argument("--from-app", default=None)
     p_ho.add_argument("--from-id", default=None)
     p_ho.add_argument("--prompt", "-p", default="")
+    p_ho.add_argument("--resume", action="store_true", help="Auto-synthesize a Task Continuity resume prompt")
     p_ho.add_argument("--workspace", default="")
     p_ho.add_argument("--steal", action="store_true")
     p_ho.add_argument("--json", action="store_true")
@@ -393,6 +406,20 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     engine = SyncEngine(config)
 
+    if args.cmd == "harnesses":
+        specs = engine.harnesses.list_specs()
+        errs = engine.harnesses.plugin_errors
+        if args.json:
+            _print_json({"ok": True, "harnesses": specs, "plugin_errors": errs})
+            return 0
+        print(f"Registered agent harnesses ({len(specs)}):")
+        for sp in specs:
+            caps = [k for k, v in (sp.get("capabilities") or {}).items() if v]
+            print(f"  {sp.get('glyph', '◈')} {sp['kind']:<14} | {sp['display_name']} [{sp['short_tag']}] | caps={','.join(caps)}")
+        for err in errs:
+            print(f"  ! plugin error ({err.get('file')}): {err.get('error')}")
+        return 0
+
     if args.cmd == "list":
         data = engine.list_unified_sessions(
             workspace_path=args.workspace, query=args.query, limit=args.limit
@@ -432,12 +459,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "bind":
+        extra_map: dict = {}
+        for pair in getattr(args, "extra_harnesses", []) or []:
+            if ":" not in pair:
+                print(f"Error: --harness expects KIND:ID, got '{pair}'", file=sys.stderr)
+                return 1
+            hk, hid = pair.split(":", 1)
+            extra_map[hk.strip().lower()] = hid.strip()
         res = engine.bind_sessions(
             codex_thread_id=args.codex_id,
             agy_conversation_id=args.agy_id,
             shared_id=args.shared_id,
             title=args.title,
             workspace_path=args.workspace,
+            extra_bindings=extra_map or None,
         )
         if args.json:
             _print_json(res)
@@ -638,6 +673,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "prompt": args.prompt,
                 "workspace_path": args.workspace,
                 "force_steal": args.steal,
+                "auto_resume": args.resume,
             },
             timeout=25.0,
         )
@@ -649,6 +685,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             prompt=args.prompt,
             workspace_path=args.workspace,
             force_steal=args.steal,
+            auto_resume=args.resume,
         )
         _print_json(res)
         return 0 if res.get("ok") else 1

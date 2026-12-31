@@ -202,6 +202,7 @@
                 <div class="lock-actions" id="lock-actions"></div>
               </div>
               <div id="queue-strip" class="queue-strip hidden" aria-label="Queued messages"></div>
+              <div id="continuity-strip" class="continuity-strip hidden" aria-label="Task continuity handoff brief"></div>
               <div class="timeline-toolbar" aria-label="Timeline filters and actions">
                 <input
                   id="timeline-filter-input"
@@ -236,7 +237,7 @@
 
             <div class="dock" id="action-dock">
               <div class="dock-top">
-                <div class="dock-targets" role="group" aria-label="Target runtime">
+                <div class="dock-targets" id="dock-targets" role="group" aria-label="Target runtime">
                   <button type="button" class="target-btn active" data-target="codex">
                     <span class="app-icon app-icon-sm app-icon-codex"><svg><use href="#icon-codex"/></svg></span>
                     <span>Continue in Codex</span>
@@ -252,11 +253,14 @@
                 <textarea
                   id="prompt-input"
                   rows="2"
-                  placeholder="Optional continuation prompt (Cmd/Ctrl+Enter to switch & sync, or leave blank to sync context)…"
+                  placeholder="Optional continuation prompt (Cmd/Ctrl+Enter to switch & sync, or click ⚡ Resume to continue unfinished work)…"
                 ></textarea>
                 <div class="dock-send-col">
                   <button id="btn-handoff" type="button" class="btn btn-primary">Switch &amp; Sync</button>
-                  <button id="btn-queue" type="button" class="btn btn-ghost btn-sm" title="Queue while peer holds lock">Queue</button>
+                  <div class="dock-send-subrow">
+                    <button id="btn-resume-task" type="button" class="btn btn-subtle btn-sm" title="Auto-synthesize Task Continuity resume prompt & continue unfinished task">⚡ Resume</button>
+                    <button id="btn-queue" type="button" class="btn btn-ghost btn-sm" title="Queue while peer holds lock">Queue</button>
+                  </div>
                 </div>
               </div>
               <p id="dock-feedback" class="dock-feedback" role="status"></p>
@@ -286,6 +290,7 @@
           <span>Antigravity Conversation</span>
           <select id="pair-agy-select"></select>
         </label>
+        <div id="pair-extra-harnesses" class="dialog-extra-fields"></div>
         <div class="dialog-footer">
           <button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button>
           <button type="submit" value="confirm" class="btn btn-primary">Bind &amp; Mirror</button>

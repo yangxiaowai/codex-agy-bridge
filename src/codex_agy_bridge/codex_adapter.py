@@ -628,6 +628,7 @@ class CodexAdapter:
             # 2) Track `final_agent_item_id` so intermediate mid-turn commentary folds cleanly into
             #    the turn's collapsed tool/progress summary rather than cluttering the chat stream.
             in_progress_turns: set[str] = set()
+            interrupted_turns: set[str] = set()
             final_agent_ids: Dict[str, str] = {}
             turn_sig_list: List[Tuple[str, str, str]] = []
             tables = {
@@ -648,6 +649,8 @@ class CodexAdapter:
                     turn_sig_list.append((tid_k, st_v, fa_v))
                     if not include_in_progress and st_v == "inProgress":
                         in_progress_turns.add(tid_k)
+                    elif st_v.lower() in ("interrupted", "failed", "aborted", "cancelled"):
+                        interrupted_turns.add(tid_k)
                     if fa_v:
                         final_agent_ids[tid_k] = fa_v
 
@@ -744,11 +747,15 @@ class CodexAdapter:
 
             def flush_tools() -> None:
                 nonlocal tool_buf, files_buf
-                if not tool_buf and not files_buf:
+                if not tool_buf and not files_buf and last_tool_turn not in interrupted_turns:
                     return
-                summary_lines = tool_buf[:30]
+                summary_lines = list(tool_buf[:30])
                 if len(tool_buf) > 30:
                     summary_lines.append(f"... (+{len(tool_buf) - 30} more steps)")
+                if last_tool_turn in interrupted_turns:
+                    summary_lines.append("[Turn interrupted in Codex before final completion]")
+                if not summary_lines and not files_buf:
+                    return
                 events.append(
                     {
                         "dedup_key": f"codex:{thread_id}:tools:{last_tool_turn}:{last_tool_ord}",
@@ -1019,7 +1026,8 @@ class CodexAdapter:
     def _run_rpc_session(
         self,
         calls: List[Tuple[str, Dict[str, Any]]],
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 18.0,
+        _retry: int = 1,
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Execute a short sequence of JSON-RPC requests against codex app-server --stdio."""
         if not self.config.codex_bin:
@@ -1069,7 +1077,8 @@ class CodexAdapter:
             return None
 
         results: List[Dict[str, Any]] = []
-        deadline = time.time() + timeout_sec
+        init_deadline = time.time() + max(18.0, timeout_sec)
+        timed_out_method: Optional[str] = None
         try:
             send(
                 {
@@ -1085,7 +1094,7 @@ class CodexAdapter:
                     },
                 }
             )
-            init_resp = recv_id(1, deadline)
+            init_resp = recv_id(1, init_deadline)
             if not init_resp or "error" in init_resp:
                 stderr_tail = ""
                 try:
@@ -1099,17 +1108,20 @@ class CodexAdapter:
 
             req_id = 2
             for method, params in calls:
+                call_deadline = time.time() + timeout_sec
                 send({"id": req_id, "method": method, "params": params})
-                resp = recv_id(req_id, deadline)
+                resp = recv_id(req_id, call_deadline)
                 if resp is None:
-                    return results, f"timeout waiting for {method}"
+                    timed_out_method = method
+                    break
                 results.append(resp)
                 if "error" in resp:
                     return results, f"{method} error: {resp['error']}"
                 req_id += 1
-            if calls:
-                time.sleep(0.2)
-            return results, None
+            if timed_out_method is None:
+                if calls:
+                    time.sleep(0.2)
+                return results, None
         except Exception as exc:
             return results, str(exc)
         finally:
@@ -1128,6 +1140,13 @@ class CodexAdapter:
                         stream.close()
                     except Exception:
                         pass
+
+        # Safe automatic retry for idempotent read/projection RPCs if codex app-server hit transient cold-start I/O contention
+        idempotent_methods = {"thread/read", "thread/list", "thread/resume", "project/list"}
+        if timed_out_method and _retry > 0 and all(m in idempotent_methods for m, _ in calls):
+            time.sleep(0.25)
+            return self._run_rpc_session(calls, timeout_sec=timeout_sec, _retry=_retry - 1)
+        return results, f"timeout waiting for {timed_out_method}"
 
     def resolve_rollout_file(self, thread_id: str) -> Optional[Tuple[Path, bool]]:
         """Locate a Codex thread's rollout file on disk, supporting both `.jsonl` and Codex-compressed `.jsonl.zst`."""
