@@ -346,8 +346,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if compact_res:
                 saved_kb = (int(compact_res.get("saved_bytes") or 0)) / 1024.0
                 after_kb = (int(compact_res.get("bytes_after") or 0)) / 1024.0
+                evicted = int(compact_res.get("evicted_duplicate_event_bodies") or 0)
                 print(
-                    f"  Compaction  : db={after_kb:.1f} KB (saved {saved_kb:.1f} KB) | "
+                    f"  Compaction  : db={after_kb:.1f} KB (saved {saved_kb:.1f} KB, evicted_dup_bodies={evicted}) | "
                     f"seq={compact_res.get('sqlite_seq_before')}->{compact_res.get('sqlite_seq_after')} | "
                     f"stale_locks_removed={compact_res.get('stale_locks_removed', 0)}"
                 )

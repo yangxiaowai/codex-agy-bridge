@@ -59,7 +59,7 @@
 - **原生会话窗口直接同步与严格时间序穿插（`v0.2.0`）**：
   - **同步到 Codex 原生会话（按真实发生时间穿插 · 零 Token）**：当 Antigravity（或另一台 Mac 上的 Codex）完成回复且本机配对的 Codex 线程空闲时，Bridge 将标准轮次记录精准**按发生时间顺序插入对应轮次边界**（而非简单堆在最底部），同步对齐历史时间戳（`created_at`/`updated_at`/`recency_at`）并调用 `codex app-server` 的 `thread/resume` 自动重建投影。若当前 Codex 标签页正持有写锁则安全延后，空闲后自动重排自愈。
   - **同步到 Antigravity 原生会话（原生多轮对话气泡 + 零蓝点静默更新模式）**：通过零 Token `CreateConversation` + `PreInvocation` 短路一次性渲染真实交替的「用户提问 ⇄ 折叠工具/阶段进度 `<details>` ⇄ 助手最终回答」原生多轮对话，并提供三档后台策略（默认 `initial_only` 首次填充后静默同步、彻底告别频繁蓝点打扰，也可切换 `always` 实时推送或 `off`）。
-- **低内存增量引擎与零运行时依赖**：100% 基于 Python 3.9+ 标准库（`/usr/bin/python3`）+ 单文件预编译前端 `ui/app.html`。采用 O(1) 序号探针、SQLite JSON 瘦身投影、写入前判重与 Sidecar 代码热重载（及 `doctor --compact` 一键紧缩），即使面对 20 万条工具记录的超长会话也能保持极低内存与毫秒级轮询。
+- **零重复指针索引存储 + 低内存增量引擎 + 零运行时依赖**：100% 基于 Python 3.9+ 标准库（`/usr/bin/python3`）+ 单文件预编译前端 `ui/app.html`。本地对话正文**不再在 `bridge.sqlite` 中重复存储第二份**（默认 `pointer_only_events = True`）：`bridge.sqlite` 仅保存轻量级 `raw_ref` 指针与防回环哈希（磁盘占用直降 80%+），同步、时间线查看或跨机导出时直接从源端数据库（Codex `thread_history_1.sqlite` / Antigravity `transcript.jsonl`）按需加载到对端；配合 O(1) 序号探针、SQLite JSON 瘦身投影与 Sidecar 自动热重载（`doctor --compact`），磁盘、内存与 CPU 占用均保持极低水平。
 - **双端硬拦截排他锁（仿 Codex SSH 锁并修复僵尸锁痛点）**：
   - **Antigravity 侧**：`PreInvocation` Hook 在冲突时返回 `terminationBehavior: "terminate"` 直接阻断调用。
   - **Codex 侧**：`UserPromptSubmit` Hook 在冲突时返回 `decision: "block"` 硬阻断，放行时自动补全任何尚未镜像的增量上下文。

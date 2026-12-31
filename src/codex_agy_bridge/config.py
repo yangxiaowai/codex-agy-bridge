@@ -187,6 +187,7 @@ class RemoteSyncConfig:
     auto_sync_max_per_project: int = 15
     auto_sync_recent_hours: float = 24.0
     auto_sync_only_shared_projects: bool = True
+    pointer_only_events: bool = True
     codex_sections_enabled: bool = False
     agy_group_ids: Dict[str, str] = field(default_factory=dict)
 
@@ -210,6 +211,7 @@ class RemoteSyncConfig:
             "auto_sync_max_per_project": self.auto_sync_max_per_project,
             "auto_sync_recent_hours": self.auto_sync_recent_hours,
             "auto_sync_only_shared_projects": self.auto_sync_only_shared_projects,
+            "pointer_only_events": self.pointer_only_events,
             "codex_sections_enabled": self.codex_sections_enabled,
             "agy_group_ids": dict(self.agy_group_ids or {}),
         }
@@ -241,6 +243,7 @@ class RemoteSyncConfig:
             auto_sync_max_per_project=max(1, int(data.get("auto_sync_max_per_project") or 15)),
             auto_sync_recent_hours=max(0.0, float(data.get("auto_sync_recent_hours", 24.0))),
             auto_sync_only_shared_projects=bool(data.get("auto_sync_only_shared_projects", True)),
+            pointer_only_events=bool(data.get("pointer_only_events", True)),
             codex_sections_enabled=bool(data.get("codex_sections_enabled", False)),
             agy_group_ids=groups,
         )
@@ -302,6 +305,19 @@ class BridgeConfig:
     mirror_codex_native_override: Optional[bool] = None
     agy_live_push_override: Optional[bool] = None
     auto_sync_override: Optional[bool] = None
+    pointer_only_events_override: Optional[bool] = None
+
+    @property
+    def pointer_only_events(self) -> bool:
+        """When True (default), local events store only lightweight raw_ref pointers in bridge.sqlite."""
+        if self.pointer_only_events_override is not None:
+            return self.pointer_only_events_override
+        env_val = os.environ.get("CODEX_AGY_BRIDGE_POINTER_ONLY", "").strip().lower()
+        if env_val in ("0", "false", "no", "off"):
+            return False
+        if env_val in ("1", "true", "yes", "on"):
+            return True
+        return self.load_remote_config().pointer_only_events
 
     @property
     def auto_sync_enabled(self) -> bool:

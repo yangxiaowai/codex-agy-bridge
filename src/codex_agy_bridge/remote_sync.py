@@ -168,6 +168,7 @@ class FolderSyncTransport:
             local_events = [self.store._row_to_event(r) for r in rows]
         finally:
             conn.close()
+        local_events = self.store.hydrate_events(local_events)
 
         my_events_file = devices_dir / f"{my_id}.events.jsonl"
         if local_events:

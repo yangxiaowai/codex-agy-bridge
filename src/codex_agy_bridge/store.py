@@ -8,12 +8,13 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import APP_ANTIGRAVITY, APP_CODEX, VALID_APPS
 from .config import BridgeConfig, detect_git_context, normalize_workspace_path
 from .security import (
     format_badged_session_title,
+    hash_user_text,
     origin_icon_for_apps,
     redact_secrets,
     strip_nul_and_surrogates,
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS shared_events (
     turn_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     content_md TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
     changed_files_json TEXT NOT NULL DEFAULT '[]',
     raw_ref TEXT NOT NULL DEFAULT '',
     git_branch TEXT NOT NULL DEFAULT '',
@@ -185,6 +187,7 @@ _MIGRATIONS = (
     ("shared_events", "git_branch", "TEXT NOT NULL DEFAULT ''"),
     ("shared_events", "git_sha", "TEXT NOT NULL DEFAULT ''"),
     ("shared_events", "lamport_ts", "INTEGER NOT NULL DEFAULT 0"),
+    ("shared_events", "content_hash", "TEXT NOT NULL DEFAULT ''"),
     ("session_leases", "holder_device_id", "TEXT NOT NULL DEFAULT ''"),
     ("session_leases", "holder_device_name", "TEXT NOT NULL DEFAULT ''"),
     ("message_queue", "target_device_id", "TEXT NOT NULL DEFAULT ''"),
@@ -200,6 +203,9 @@ class BridgeStore:
         self.config.ensure_dirs()
         self.db_path: Path = config.db_path
         self.device = self.config.get_device_identity()
+        self._event_hydrator: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None
+        self._fallback_codex: Any = None
+        self._fallback_agy: Any = None
         self._init_schema()
         self.upsert_peer_device(
             device_id=self.device["device_id"],
@@ -207,6 +213,73 @@ class BridgeStore:
             role=self.config.load_remote_config().mode,
             platform_name=self.device.get("platform", ""),
         )
+
+    def set_event_hydrator(
+        self,
+        hydrator: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
+    ) -> None:
+        """Register SyncEngine's shared adapter hydrator for zero-duplicate pointer events."""
+        self._event_hydrator = hydrator
+
+    def has_local_native_source(
+        self,
+        origin_app: str,
+        origin_native_id: str,
+        raw_ref: str,
+    ) -> bool:
+        """Return True iff `raw_ref` points to an existing local Codex or Antigravity log/DB on this Mac."""
+        if not raw_ref or not origin_native_id:
+            return False
+        if origin_app == APP_CODEX:
+            if raw_ref.startswith("thread_items:"):
+                return self.config.codex_history_db.is_file()
+            if raw_ref.startswith("rollout:"):
+                return self.config.codex_state_db.is_file() or (self.config.codex_home / "sessions").is_dir()
+            return False
+        if origin_app == APP_ANTIGRAVITY and raw_ref.startswith("transcript:"):
+            logs_dir = self.config.agy_brain_dir / origin_native_id / ".system_generated" / "logs"
+            return (logs_dir / "transcript.jsonl").is_file() or (logs_dir / "transcript_full.jsonl").is_file()
+        return False
+
+    def hydrate_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Lazily load `content_md` and `changed_files` directly from the origin app's native DB/transcript."""
+        if not events:
+            return events
+        my_did = self.device["device_id"]
+        needs = any(
+            not ev.get("content_md")
+            and bool(ev.get("raw_ref"))
+            and (not ev.get("origin_device_id") or ev.get("origin_device_id") == my_did)
+            for ev in events
+        )
+        if not needs:
+            return events
+        if self._event_hydrator is not None:
+            return self._event_hydrator(events)
+
+        # Standalone BridgeStore fallback (when used outside SyncEngine, e.g. FolderSyncTransport)
+        if self._fallback_codex is None or self._fallback_agy is None:
+            from .agy_adapter import AgyAdapter
+            from .codex_adapter import CodexAdapter
+
+            self._fallback_codex = CodexAdapter(self.config)
+            self._fallback_agy = AgyAdapter(self.config)
+
+        by_source: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for ev in events:
+            if (
+                not ev.get("content_md")
+                and ev.get("raw_ref")
+                and (not ev.get("origin_device_id") or ev.get("origin_device_id") == my_did)
+            ):
+                by_source.setdefault((str(ev["origin_app"]), str(ev["origin_native_id"])), []).append(ev)
+
+        for (app_kind, native_id), group in by_source.items():
+            if app_kind == APP_CODEX:
+                self._fallback_codex.hydrate_pointer_events(native_id, group)
+            elif app_kind == APP_ANTIGRAVITY:
+                self._fallback_agy.hydrate_pointer_events(native_id, group)
+        return events
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -970,11 +1043,31 @@ class BridgeStore:
                 if dedup_key in live_existing:
                     continue
                 event_id = str(ev.get("event_id") or uuid.uuid4())
-                content = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or "")))
-                changed_files = ev.get("changed_files") or []
-                changed_json = json.dumps(changed_files, ensure_ascii=False)
+                role = str(ev.get("role") or "assistant")
+                raw_ref = str(ev.get("raw_ref") or "")
+                origin_app = str(ev["origin_app"])
+                origin_nid = str(ev["origin_native_id"])
                 orig_did = str(ev.get("origin_device_id") or self.device["device_id"])
                 orig_dname = str(ev.get("origin_device_name") or self.device["device_name"])
+                clean_content = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or "")))
+                chash = str(
+                    ev.get("content_hash")
+                    or (hash_user_text(clean_content) if (role == "user" and clean_content) else "")
+                )
+                # Zero-duplicate storage: when the event already lives in this Mac's local Codex/AGY
+                # database, store only the lightweight raw_ref pointer + anti-echo hash!
+                if (
+                    self.config.pointer_only_events
+                    and orig_did == self.device["device_id"]
+                    and self.has_local_native_source(origin_app, origin_nid, raw_ref)
+                ):
+                    stored_content = ""
+                    changed_json = "[]"
+                else:
+                    stored_content = clean_content
+                    changed_files = ev.get("changed_files") or []
+                    changed_json = json.dumps(changed_files, ensure_ascii=False)
+
                 incoming_lamport = int(ev.get("lamport_ts") or 0)
                 lts = incoming_lamport if incoming_lamport > 0 else self._next_lamport(conn)
                 if incoming_lamport > 0:
@@ -985,24 +1078,25 @@ class BridgeStore:
                     INSERT OR IGNORE INTO shared_events(
                         event_id, shared_id, dedup_key, origin_app, origin_native_id, origin_client,
                         origin_device_id, origin_device_name, model, turn_id, role, content_md,
-                        changed_files_json, raw_ref, git_branch, git_sha, lamport_ts, created_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        content_hash, changed_files_json, raw_ref, git_branch, git_sha, lamport_ts, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         event_id,
                         shared_id,
                         dedup_key,
-                        str(ev["origin_app"]),
-                        str(ev["origin_native_id"]),
+                        origin_app,
+                        origin_nid,
                         str(ev.get("origin_client") or ""),
                         orig_did,
                         orig_dname,
                         str(ev.get("model") or ""),
                         str(ev.get("turn_id") or ""),
-                        str(ev.get("role") or "assistant"),
-                        content,
+                        role,
+                        stored_content,
+                        chash,
                         changed_json,
-                        str(ev.get("raw_ref") or ""),
+                        raw_ref,
                         str(ev.get("git_branch") or ""),
                         str(ev.get("git_sha") or ""),
                         lts,
@@ -1081,6 +1175,31 @@ class BridgeStore:
                 )
         return inserted, latest_seq
 
+    def get_peer_user_hashes(self, shared_id: str, exclude_app: str) -> set[str]:
+        """Return SHA-256 hashes of peer-authored user prompts in O(1) without hydrating pointer rows."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT content_hash, content_md
+                  FROM shared_events
+                 WHERE shared_id = ? AND role = 'user' AND origin_app != ?
+                """,
+                (shared_id, exclude_app),
+            ).fetchall()
+            out: set[str] = set()
+            for r in rows:
+                ch = str(r["content_hash"] or "")
+                if ch:
+                    out.add(ch)
+                elif r["content_md"]:
+                    h = hash_user_text(str(r["content_md"]))
+                    if h:
+                        out.add(h)
+            return out
+        finally:
+            conn.close()
+
     def list_events(
         self,
         shared_id: str,
@@ -1089,6 +1208,7 @@ class BridgeStore:
         exclude_origin: Optional[Tuple[str, str]] = None,
         limit: int = 200,
         causal_order: bool = False,
+        hydrate: bool = True,
     ) -> List[Dict[str, Any]]:
         conn = self._connect()
         try:
@@ -1106,9 +1226,27 @@ class BridgeStore:
                 f"SELECT * FROM shared_events WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?",
                 params,
             ).fetchall()
-            return [self._row_to_event(r) for r in rows]
+            items = [self._row_to_event(r) for r in rows]
         finally:
             conn.close()
+        if not hydrate:
+            return items
+        hydrated = self.hydrate_events(items)
+        my_did = self.device["device_id"]
+        # Filter out historical wrapper/superseded mid-turn pointer rows whose live local source
+        # exists on disk and deliberately excluded them (e.g. AGENTS.md system wrappers or partial tool snapshots).
+        return [
+            ev
+            for ev in hydrated
+            if ev.get("content_md")
+            or not ev.get("raw_ref")
+            or (ev.get("origin_device_id") and ev.get("origin_device_id") != my_did)
+            or not self.has_local_native_source(
+                str(ev.get("origin_app") or ""),
+                str(ev.get("origin_native_id") or ""),
+                str(ev.get("raw_ref") or ""),
+            )
+        ]
 
     def count_unsynced_peer_events(self, shared_id: str, app_kind: str, native_id: str) -> int:
         conn = self._connect()
@@ -1288,7 +1426,7 @@ class BridgeStore:
                     "SELECT * FROM shared_events WHERE lamport_ts > ? ORDER BY lamport_ts ASC, seq ASC",
                     (int(since_lamport),),
                 ).fetchall()
-            events = [self._row_to_event(r) for r in ev_rows]
+            events = self.hydrate_events([self._row_to_event(r) for r in ev_rows])
 
             sids = {s["shared_id"] for s in sessions} | {e["shared_id"] for e in events}
             if sids:
@@ -1535,13 +1673,19 @@ class BridgeStore:
                     ev_l = self._next_lamport(conn)
                 else:
                     self._next_lamport(conn, observed=ev_l)
+                clean_ev_md = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or "")))
+                ev_role = str(ev.get("role") or "assistant")
+                ev_chash = str(
+                    ev.get("content_hash")
+                    or (hash_user_text(clean_ev_md) if (ev_role == "user" and clean_ev_md) else "")
+                )
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO shared_events(
                         event_id, shared_id, dedup_key, origin_app, origin_native_id, origin_client,
                         origin_device_id, origin_device_name, model, turn_id, role, content_md,
-                        changed_files_json, raw_ref, git_branch, git_sha, lamport_ts, created_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        content_hash, changed_files_json, raw_ref, git_branch, git_sha, lamport_ts, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(ev.get("event_id") or uuid.uuid4()),
@@ -1554,8 +1698,9 @@ class BridgeStore:
                         str(ev.get("origin_device_name") or ""),
                         str(ev.get("model") or ""),
                         str(ev.get("turn_id") or ""),
-                        str(ev.get("role") or "assistant"),
-                        strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or ""))),
+                        ev_role,
+                        clean_ev_md,
+                        ev_chash,
                         changed_json,
                         str(ev.get("raw_ref") or ""),
                         str(ev.get("git_branch") or ""),
@@ -1751,7 +1896,46 @@ class BridgeStore:
         """Trim stale journal/ephemeral keys, realign inflated sqlite_sequence, checkpoint WAL, and VACUUM."""
         bytes_before = self.db_path.stat().st_size if self.db_path.exists() else 0
         cutoff_ms = now_ms() - 3600_000
+        my_did = self.device["device_id"]
+        evicted_bodies = 0
         with self._tx(immediate=True) as conn:
+            # Evict duplicate local conversation text that already exists in local Codex/AGY native DBs!
+            if self.config.pointer_only_events:
+                dup_rows = conn.execute(
+                    """
+                    SELECT seq, origin_app, origin_native_id, origin_device_id,
+                           role, raw_ref, content_md, content_hash
+                      FROM shared_events
+                     WHERE (content_md != '' OR changed_files_json != '[]')
+                       AND raw_ref != ''
+                    """
+                ).fetchall()
+                source_ok_cache: Dict[Tuple[str, str, str], bool] = {}
+                updates: List[Tuple[str, int]] = []
+                for dr in dup_rows:
+                    odid = str(dr["origin_device_id"] or "")
+                    if odid and odid != my_did:
+                        continue
+                    oapp = str(dr["origin_app"] or "")
+                    onid = str(dr["origin_native_id"] or "")
+                    rref = str(dr["raw_ref"] or "")
+                    prefix = rref.split(":", 1)[0]
+                    ckey = (oapp, onid, prefix)
+                    if ckey not in source_ok_cache:
+                        source_ok_cache[ckey] = self.has_local_native_source(oapp, onid, rref)
+                    if not source_ok_cache[ckey]:
+                        continue
+                    ch = str(dr["content_hash"] or "")
+                    if not ch and str(dr["role"] or "") == "user" and dr["content_md"]:
+                        ch = hash_user_text(str(dr["content_md"]))
+                    updates.append((ch, int(dr["seq"])))
+                if updates:
+                    conn.executemany(
+                        "UPDATE shared_events SET content_md = '', changed_files_json = '[]', content_hash = ? WHERE seq = ?",
+                        updates,
+                    )
+                    evicted_bodies = len(updates)
+
             row_max_j = conn.execute("SELECT COALESCE(MAX(id), 0) FROM sync_journal").fetchone()
             max_j = int(row_max_j[0]) if row_max_j else 0
             trimmed_journal = 0
@@ -1806,6 +1990,7 @@ class BridgeStore:
             "bytes_before": bytes_before,
             "bytes_after": bytes_after,
             "saved_bytes": max(0, bytes_before - bytes_after),
+            "evicted_duplicate_event_bodies": evicted_bodies,
             "sqlite_seq_before": seq_before,
             "sqlite_seq_after": max_seq,
             "trimmed_journal": trimmed_journal,

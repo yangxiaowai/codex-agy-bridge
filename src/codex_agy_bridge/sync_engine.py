@@ -52,6 +52,27 @@ class SyncEngine:
             remote=self.remote,
         )
         self._auto_sync_lock = threading.Lock()
+        self.store.set_event_hydrator(self.hydrate_events)
+
+    def hydrate_events(self, events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Hydrate pointer-only events directly from local Codex / Antigravity native databases on demand."""
+        if not events:
+            return events
+        my_did = self.store.device["device_id"]
+        by_source: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for ev in events:
+            if (
+                not ev.get("content_md")
+                and ev.get("raw_ref")
+                and (not ev.get("origin_device_id") or ev.get("origin_device_id") == my_did)
+            ):
+                by_source.setdefault((str(ev["origin_app"]), str(ev["origin_native_id"])), []).append(ev)
+        for (app_kind, native_id), group in by_source.items():
+            if app_kind == APP_CODEX:
+                self.codex.hydrate_pointer_events(native_id, group)
+            elif app_kind == APP_ANTIGRAVITY:
+                self.agy.hydrate_pointer_events(native_id, group)
+        return events
 
     def _probe_native_active(self, app_kind: str, native_id: str) -> Optional[bool]:
         if app_kind == APP_CODEX:
@@ -276,12 +297,8 @@ class SyncEngine:
             events = self.codex.read_thread_events(native_id)
         elif app_kind == APP_ANTIGRAVITY:
             skip_hashes = self.store.get_agy_mirrored_user_hashes(native_id)
-            # Also exclude any user text already authored by a peer app in this shared session (anti-echo)
-            for ev in self.store.list_events(shared_id=shared_id, limit=500):
-                if ev.get("role") == "user" and ev.get("origin_app") != APP_ANTIGRAVITY:
-                    h = hash_user_text(str(ev.get("content_md") or ""))
-                    if h:
-                        skip_hashes.add(h)
+            # Exclude user prompts authored by peer apps in O(1) using stored content_hash (zero hydration!)
+            skip_hashes.update(self.store.get_peer_user_hashes(shared_id, exclude_app=APP_ANTIGRAVITY))
             events = self.agy.read_conversation_events(
                 native_id,
                 explicit_transcript_path=explicit_transcript_path,
@@ -317,11 +334,7 @@ class SyncEngine:
                 all_events.extend(self.codex.read_thread_events(b["native_id"]))
             elif b["app_kind"] == APP_ANTIGRAVITY:
                 skip_hashes = self.store.get_agy_mirrored_user_hashes(b["native_id"])
-                for ev in self.store.list_events(shared_id=shared_id, limit=500):
-                    if ev.get("role") == "user" and ev.get("origin_app") != APP_ANTIGRAVITY:
-                        h = hash_user_text(str(ev.get("content_md") or ""))
-                        if h:
-                            skip_hashes.add(h)
+                skip_hashes.update(self.store.get_peer_user_hashes(shared_id, exclude_app=APP_ANTIGRAVITY))
                 all_events.extend(self.agy.read_conversation_events(b["native_id"], skip_user_hashes=skip_hashes))
         self._stamp_local_event_metadata(shared_id, all_events)
         all_events.sort(key=lambda e: (int(e.get("created_at_ms") or 0), str(e.get("dedup_key") or "")))
@@ -336,8 +349,8 @@ class SyncEngine:
         """Return canonical (created_at_ms, updated_at_ms) across events and authentic source metadata."""
         ev_c, ev_u = self.store.get_session_time_bounds(shared_id)
         if ev_c > 0 and ev_u > 0:
-            # Verify whether events already exist (prefer event timestamps over synthetic bridge-creation time)
-            has_events = bool(self.store.list_events(shared_id=shared_id, limit=1))
+            # Verify whether events already exist (hydrate=False keeps this a pure index check)
+            has_events = bool(self.store.list_events(shared_id=shared_id, limit=1, hydrate=False))
             if has_events:
                 return self.store.sync_session_timestamps(shared_id, ev_c, ev_u)
 

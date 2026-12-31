@@ -38,11 +38,23 @@ def _timestamp() -> str:
     return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
-def _backup_file(path: Path) -> Optional[Path]:
+def _backup_file(path: Path, max_backups: int = 1) -> Optional[Path]:
     if not path.exists():
         return None
     backup = path.with_name(f"{path.name}.bak-{APP_NAME}-{_timestamp()}")
     shutil.copy2(path, backup)
+    # Prune redundant older bridge backups for the same file so ~/.codex stays clutter-free
+    if max_backups > 0 and path.parent.is_dir():
+        existing_baks = sorted(
+            path.parent.glob(f"{path.name}.bak-{APP_NAME}-*"),
+            key=lambda p: p.stat().st_mtime_ns if p.exists() else 0,
+            reverse=True,
+        )
+        for old_bak in existing_baks[max_backups:]:
+            try:
+                old_bak.unlink()
+            except OSError:
+                pass
     return backup
 
 
@@ -309,11 +321,17 @@ def install_codex_integration(
         }
 
     config.codex_home.mkdir(parents=True, exist_ok=True)
-    hooks_bak = _backup_file(hooks_path)
-    hooks_path.write_text(json.dumps(existing_hooks_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    new_hooks_txt = json.dumps(existing_hooks_doc, indent=2, ensure_ascii=False) + "\n"
+    old_hooks_txt = hooks_path.read_text(encoding="utf-8") if hooks_path.is_file() else None
+    hooks_bak: Optional[Path] = None
+    if old_hooks_txt != new_hooks_txt:
+        hooks_bak = _backup_file(hooks_path)
+        hooks_path.write_text(new_hooks_txt, encoding="utf-8")
 
-    toml_bak = _backup_file(toml_path)
-    toml_path.write_text(new_toml, encoding="utf-8")
+    toml_bak: Optional[Path] = None
+    if current_toml != new_toml:
+        toml_bak = _backup_file(toml_path)
+        toml_path.write_text(new_toml, encoding="utf-8")
 
     return {
         "ok": True,

@@ -407,6 +407,166 @@ class CodexAdapter:
                 return self._read_from_rollout_file(thread_id, match, origin_client, model, limit)
         return []
 
+    def hydrate_pointer_events(
+        self,
+        thread_id: str,
+        target_events: List[Dict[str, Any]],
+    ) -> None:
+        """Populate `content_md` & `changed_files` on pointer-only events directly from Codex's local DB/rollout."""
+        if not target_events:
+            return
+
+        # 1. Fast warm-cache hit for recent turns
+        recent = self.read_thread_events(thread_id, limit=300)
+        by_key = {str(e["dedup_key"]): e for e in recent}
+        by_ref = {str(e["raw_ref"]): e for e in recent if e.get("raw_ref")}
+        missing: List[Dict[str, Any]] = []
+        for ev in target_events:
+            src = by_key.get(str(ev.get("dedup_key") or "")) or by_ref.get(str(ev.get("raw_ref") or ""))
+            if src is not None:
+                ev["content_md"] = strip_nul_and_surrogates(redact_secrets(str(src.get("content_md") or "")))
+                ev["changed_files"] = list(src.get("changed_files") or [])
+            else:
+                missing.append(ev)
+
+        if not missing:
+            return
+
+        # 2. Rollout-backed older events
+        rollout_missing = [e for e in missing if str(e.get("raw_ref") or "").startswith("rollout:")]
+        if rollout_missing:
+            found_rf = self.resolve_rollout_file(thread_id)
+            if found_rf is not None and not found_rf[1]:
+                full_ro = self._read_from_rollout_file(thread_id, found_rf[0], "Codex", "", 100_000)
+                ro_by_key = {str(e["dedup_key"]): e for e in full_ro}
+                ro_by_ref = {str(e["raw_ref"]): e for e in full_ro if e.get("raw_ref")}
+                for ev in rollout_missing:
+                    src = ro_by_key.get(str(ev.get("dedup_key") or "")) or ro_by_ref.get(str(ev.get("raw_ref") or ""))
+                    if src is not None:
+                        ev["content_md"] = strip_nul_and_surrogates(redact_secrets(str(src.get("content_md") or "")))
+                        ev["changed_files"] = list(src.get("changed_files") or [])
+
+        # 3. Direct indexed B-tree lookup in thread_history_1.sqlite for older thread_items turns
+        db_missing = [e for e in missing if not e.get("content_md") and str(e.get("raw_ref") or "").startswith("thread_items:")]
+        if not db_missing:
+            return
+        conn = _open_ro_sqlite(self.config.codex_history_db)
+        if conn is None:
+            return
+        try:
+            msg_ords: Dict[int, List[Dict[str, Any]]] = {}
+            tool_turns: Dict[str, List[Dict[str, Any]]] = {}
+            for ev in db_missing:
+                rref = str(ev.get("raw_ref") or "")
+                role = str(ev.get("role") or "")
+                if role == "tool_summary" and ev.get("turn_id"):
+                    tool_turns.setdefault(str(ev["turn_id"]), []).append(ev)
+                elif "ord=" in rref:
+                    try:
+                        ord_num = int(rref.rsplit("ord=", 1)[-1])
+                        msg_ords.setdefault(ord_num, []).append(ev)
+                    except ValueError:
+                        pass
+
+            if msg_ords:
+                ords = sorted(msg_ords.keys())
+                ph = ",".join("?" for _ in ords)
+                for r in conn.execute(
+                    f"SELECT rollout_ordinal, item_type, item_json FROM thread_items WHERE thread_id = ? AND rollout_ordinal IN ({ph})",
+                    (thread_id, *ords),
+                ):
+                    ord_v = int(r["rollout_ordinal"] or 0)
+                    itype = str(r["item_type"] or "")
+                    try:
+                        pl = json.loads(r["item_json"])
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(pl, dict):
+                        continue
+                    txt = (
+                        self._extract_codex_user_text(pl)
+                        if itype == "userMessage"
+                        else str(pl.get("text") or "").strip()
+                    )
+                    clean = strip_nul_and_surrogates(redact_secrets(txt))
+                    for ev in msg_ords.get(ord_v, []):
+                        ev["content_md"] = clean
+
+            if tool_turns:
+                tids = sorted(tool_turns.keys())
+                ph_t = ",".join("?" for _ in tids)
+                if _has_sqlite_json(conn):
+                    j_expr = """
+                        CASE
+                          WHEN LENGTH(item_json) <= 2048 OR item_type = 'fileChange' THEN item_json
+                          WHEN item_type = 'commandExecution' THEN json_object(
+                            'command', SUBSTR(COALESCE(json_extract(item_json, '$.command'), ''), 1, 320),
+                            'exitCode', json_extract(item_json, '$.exitCode'),
+                            'durationMs', json_extract(item_json, '$.durationMs'),
+                            'status', json_extract(item_json, '$.status'),
+                            'commandActions', json_extract(item_json, '$.commandActions')
+                          )
+                          WHEN item_type = 'mcpToolCall' THEN json_object(
+                            'server', json_extract(item_json, '$.server'),
+                            'tool', json_extract(item_json, '$.tool'),
+                            'durationMs', json_extract(item_json, '$.durationMs')
+                          )
+                          ELSE item_json
+                        END AS item_json
+                    """
+                else:
+                    j_expr = "item_json"
+                per_turn_lines: Dict[str, List[str]] = {}
+                per_turn_files: Dict[str, List[str]] = {}
+                for r in conn.execute(
+                    f"""
+                    SELECT turn_id, item_type, {j_expr}
+                      FROM thread_items
+                     WHERE thread_id = ? AND turn_id IN ({ph_t})
+                     ORDER BY rollout_ordinal ASC
+                    """,
+                    (thread_id, *tids),
+                ):
+                    t_id = str(r["turn_id"] or "")
+                    itype = str(r["item_type"] or "")
+                    try:
+                        pl = json.loads(r["item_json"])
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(pl, dict):
+                        continue
+                    lines_b = per_turn_lines.setdefault(t_id, [])
+                    files_b = per_turn_files.setdefault(t_id, [])
+                    if itype == "commandExecution":
+                        cmd = _clean_shell_command(str(pl.get("command") or ""))
+                        lines_b.append(f"run_command: {cmd}")
+                    elif itype == "fileChange":
+                        for ch in pl.get("changes") or []:
+                            if isinstance(ch, dict):
+                                p = ch.get("path") or ch.get("filePath") or ch.get("newPath")
+                                if p:
+                                    files_b.append(str(p))
+                                    lines_b.append(f"edit_file: {p}")
+                    elif itype == "mcpToolCall":
+                        srv = str(pl.get("server") or "")
+                        tl = str(pl.get("tool") or "")
+                        if srv != "codex_agy_bridge":
+                            lines_b.append(f"call_mcp_tool: {srv}/{tl}")
+                    elif itype == "webSearch":
+                        lines_b.append(f"search_web: {str(pl.get('query') or 'web query')[:140]}")
+                for t_id, ev_list in tool_turns.items():
+                    lns = per_turn_lines.get(t_id) or []
+                    fls = sorted(set(per_turn_files.get(t_id) or []))
+                    summary = lns[:30] + ([f"... (+{len(lns) - 30} more steps)"] if len(lns) > 30 else [])
+                    clean_s = strip_nul_and_surrogates(redact_secrets("\n".join(summary)))
+                    for ev in ev_list:
+                        ev["content_md"] = clean_s
+                        ev["changed_files"] = list(fls)
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
     def get_in_progress_turn_ids(self, thread_id: str) -> set[str]:
         """Return turn_ids currently marked `inProgress` in Codex thread_history_1.sqlite (RO)."""
         conn = _open_ro_sqlite(self.config.codex_history_db)

@@ -767,6 +767,7 @@ class AgyAdapter:
 
         meta = self.get_conversation_meta(conversation_id)
         origin_client = (meta or {}).get("originator") or "Antigravity App"
+        is_running_mid_turn = bool((meta or {}).get("native_active")) and not explicit_transcript_path
         fallback_ts_ms = int((meta or {}).get("created_at_ms") or (meta or {}).get("updated_at_ms") or 0)
 
         events: List[Dict[str, Any]] = []
@@ -912,9 +913,12 @@ class AgyAdapter:
         except OSError:
             return []
 
-        flush_tools()
+        # Do not flush trailing in-flight tool_buf while an Antigravity turn is still actively RUNNING
+        # (prevents Auto-Sync from recording redundant tools:5, tools:8, tools:12 snapshots mid-turn).
+        if not is_running_mid_turn:
+            flush_tools()
         trimmed = events[-limit:]
-        if st_size > 0:
+        if st_size > 0 and not is_running_mid_turn:
             if len(self._transcript_events_cache) > 256:
                 self._transcript_events_cache.clear()
             self._transcript_events_cache[cache_key] = (
@@ -924,6 +928,25 @@ class AgyAdapter:
                 [dict(ev) for ev in trimmed],
             )
         return trimmed
+
+    def hydrate_pointer_events(
+        self,
+        conversation_id: str,
+        target_events: List[Dict[str, Any]],
+    ) -> None:
+        """Populate `content_md` & `changed_files` on pointer-only events directly from Antigravity transcript.jsonl."""
+        if not target_events:
+            return
+        full_events = self.read_conversation_events(conversation_id, limit=100_000)
+        if not full_events:
+            return
+        by_key = {str(e["dedup_key"]): e for e in full_events}
+        by_ref = {str(e["raw_ref"]): e for e in full_events if e.get("raw_ref")}
+        for ev in target_events:
+            src = by_key.get(str(ev.get("dedup_key") or "")) or by_ref.get(str(ev.get("raw_ref") or ""))
+            if src is not None:
+                ev["content_md"] = strip_nul_and_surrogates(redact_secrets(str(src.get("content_md") or "")))
+                ev["changed_files"] = list(src.get("changed_files") or [])
 
     @staticmethod
     def _parse_workspace_uris(raw: Any) -> List[str]:

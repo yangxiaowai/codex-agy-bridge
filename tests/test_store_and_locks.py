@@ -222,6 +222,96 @@ class TestStoreAndLocks(unittest.TestCase):
         self.assertTrue((self.config.locks_dir / f"{sid}.lock").exists())
         self.assertFalse((self.config.locks_dir / "deleted-session-1.lock").exists())
 
+    def test_pointer_only_zero_duplicate_storage_and_direct_hydration(self) -> None:
+        """Verify local Codex & Antigravity turns store 0 duplicate content_md bytes in bridge.sqlite and hydrate live."""
+        import json
+        import sqlite3
+        from codex_agy_bridge.sync_engine import SyncEngine
+
+        # 1. Seed a real local Codex history DB + real local Antigravity transcript.jsonl
+        self.config.codex_home.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.config.codex_history_db))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE thread_turns (
+                    thread_id TEXT, turn_id TEXT, status TEXT, final_agent_item_id TEXT
+                );
+                CREATE TABLE thread_items (
+                    thread_id TEXT, turn_id TEXT, item_id TEXT,
+                    rollout_ordinal INTEGER, created_at_ms INTEGER,
+                    item_type TEXT, item_json TEXT
+                );
+                """
+            )
+            conn.execute("INSERT INTO thread_turns VALUES ('cx-ptr-1', 't1', 'completed', 'm1')")
+            conn.execute(
+                "INSERT INTO thread_items VALUES ('cx-ptr-1', 't1', 'u1', 1, 1700000010000, 'userMessage', ?)",
+                (json.dumps({"content": [{"type": "text", "text": "Zero duplicate prompt in Codex"}]}),),
+            )
+            conn.execute(
+                "INSERT INTO thread_items VALUES ('cx-ptr-1', 't1', 'f1', 2, 1700000011000, 'fileChange', ?)",
+                (json.dumps({"changes": [{"path": "src/zero_copy.py"}]}),),
+            )
+            conn.execute(
+                "INSERT INTO thread_items VALUES ('cx-ptr-1', 't1', 'm1', 3, 1700000012000, 'agentMessage', ?)",
+                (json.dumps({"text": "Loaded directly from thread_history_1.sqlite without duplicating text!"}),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ag_logs = self.config.agy_brain_dir / "ag-ptr-1" / ".system_generated" / "logs"
+        ag_logs.mkdir(parents=True, exist_ok=True)
+        (ag_logs / "transcript.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "content": "Follow up in Antigravity",
+                    "created_at": "2026-12-31T01:00:00Z",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "content": "Loaded directly from transcript.jsonl on demand!",
+                    "model": "gemini-pro",
+                    "created_at": "2026-12-31T01:00:05Z",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        eng = SyncEngine(self.config)
+        bound = eng.bind_sessions(codex_thread_id="cx-ptr-1", agy_conversation_id="ag-ptr-1", title="Pointer Session")
+        sid = bound["shared_id"]
+
+        # Verify raw SQLite table stores ZERO duplicate content_md bytes and empty changed_files_json!
+        raw_rows = eng.store.list_events(sid, hydrate=False)
+        self.assertEqual(len(raw_rows), 5)
+        for r in raw_rows:
+            self.assertEqual(r["content_md"], "", f"Expected pointer-only empty content_md on {r['dedup_key']}")
+            self.assertEqual(r["changed_files"], [])
+            if r["role"] == "user":
+                self.assertTrue(bool(r.get("content_hash")), "User row must retain compact anti-echo content_hash")
+
+        # Verify hydrated list_events & export_sync_snapshot load full Markdown + changed_files directly from native DBs!
+        hydrated = eng.store.list_events(sid, hydrate=True)
+        texts = [e["content_md"] for e in hydrated]
+        self.assertIn("Zero duplicate prompt in Codex", texts)
+        self.assertIn("Loaded directly from thread_history_1.sqlite without duplicating text!", texts)
+        self.assertIn("Loaded directly from transcript.jsonl on demand!", texts)
+        tool_ev = next(e for e in hydrated if e["role"] == "tool_summary")
+        self.assertEqual(tool_ev["changed_files"], ["src/zero_copy.py"])
+
+        snap = eng.store.export_sync_snapshot(since_lamport=0)
+        snap_texts = [e["content_md"] for e in snap["events"] if e["shared_id"] == sid]
+        self.assertIn("Loaded directly from thread_history_1.sqlite without duplicating text!", snap_texts)
+
 
 if __name__ == "__main__":
     unittest.main()
