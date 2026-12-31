@@ -54,12 +54,12 @@ Switching between **OpenAI Codex** and **Google Antigravity** — or moving betw
 - **Federated Shared Projects & Sleek Codex/Antigravity Mini Icons**:
   - Automatically discovers and merges projects across Codex (`projects` / `project_roots` + `project/create`) and Antigravity (`project_id` + workspaces) using three rules: **same folder path**, **same Git `repo_fingerprint`**, or **same project name**.
   - **Smart Name Display**: When both apps share the same project name, displays that single name; when the same folder has different names in Codex vs Antigravity, displays **both app-specific names** side-by-side with each app's mini icon.
-  - **Crisp Mini Icons (No Clunky Emoji Balls)**: The Session Bridge Console UI renders custom razor-sharp inline vector **Codex** & **Antigravity** mini SVG icons (showing **both icons** as a paired badge whenever both apps have edited a project or conversation), while native sidebar titles use clean typographic micro-tags (`[Codex]`, `[AGY]`, automatically upgrading to `[Codex·AGY]` once both apps edit).
-  - One click (**Projects** tab or **⇄ Project** modal), MCP tool (`bridge_sync_project`), or CLI (`sync-project`) shares & synchronizes conversations across all merged roots in a project (creating Codex projects via `project/create` and zero-token Antigravity conversations in the matching `projectId`).
-- **Direct Native In-Chat Mirroring (`v0.2.0`)**:
-  - **Into Codex (Automatic, Zero Tokens)**: When Antigravity (or a remote Mac's Codex) finishes a turn and the paired local Codex thread is idle, the bridge appends Codex's standard rollout turn records (`task_started`, `response_item`, `item_completed`, `task_complete`) with deterministic `bridge-sync-*` IDs and triggers `codex app-server` `thread/resume`. Codex's own official projector populates `thread_history_1.sqlite` automatically — rendering clean `[Antigravity · @MacBook Pro · #id]` user & assistant bubbles directly inside Codex Desktop/CLI **and** loading them into Codex's model history (zero direct SQLite writes, zero echo loops, zero double-injection). If Codex currently holds the writer lock, mirroring defers safely and `UserPromptSubmit` injects the delta on your next prompt.
-  - **Into Antigravity (Native Inline Cards + Optional Zero-Token Live Push)**: `SessionStart` and `PreInvocation` render full, origin-badged `` `Codex` `` conversation cards (prompts, replies, touched files, device & git metadata) directly inside Antigravity's native chat stream via `systemMessage.metadata.user_markdown` while persisting full `<peer_session_sync>` memory for Gemini. Optional opt-in live push (`codex-agy-bridge mirror --agy-live-push on`) immediately pushes idle updates via Sidecar `agentapi send-message --as-user` + a zero-token `PreInvocation` short-circuit (`terminationBehavior: "terminate"`).
-- **Zero Runtime Dependencies**: Pure Python 3.9+ standard library core (`/usr/bin/python3`) + pre-built single-file UI (`ui/app.html`). Zero `pip install` or Node.js required at runtime — works reliably even under restricted GUI/Sidecar `PATH`.
+  - **Real Local App Icons & Clean Foreign-Only Badges**: The Session Bridge Console UI renders your locally installed macOS **Codex** & **Antigravity** app icons (48×48 runtime `sips` cache with MIT vector SVG fallback, showing **both icons** whenever both apps have edited a project or conversation), while native sidebar titles stay completely clean for same-app chats and use minimal single-glyph indicators only for foreign/shared chats (`❖` Codex-origin in Antigravity, `✦` Antigravity-origin in Codex, `⇄` edited in both).
+  - One click (**Projects** tab or **Sync Project** modal), MCP tool (`bridge_sync_project`), or CLI (`sync-project`) shares & synchronizes conversations across all merged roots in a project (creating Codex projects via `project/create` and zero-token Antigravity conversations in the matching `projectId`).
+- **Direct Native In-Chat Mirroring & Chronological Turn Splicing**:
+  - **Into Codex (Chronological Interleaving, Zero Tokens)**: When Antigravity (or a remote Mac's Codex) finishes a turn and the paired local Codex thread is idle, the bridge inserts Codex's standard rollout turn records (`task_started`, `response_item`, `item_completed`, `task_complete`) at their **exact chronological turn boundary**, aligns authentic historical timestamps (`created_at`/`updated_at`/`recency_at`), and triggers `codex app-server` `thread/resume`. Codex's own official projector populates `thread_history_1.sqlite` automatically — rendering clean `[Antigravity · @MacBook Pro · #id]` user & assistant bubbles in true chronological order **and** loading them into Codex's model history. If Codex currently holds the writer lock, mirroring defers safely and auto-repairs chronology once idle.
+  - **Into Antigravity (Native Multi-Turn Hydration + Zero-Blue-Dot Silent Mode)**: Hydrates Codex conversations as true alternating User ⇄ Assistant bubbles (folding mid-turn progress & tool calls into collapsed Antigravity-style `<details>` blocks) in a single zero-token `CreateConversation` / `PreInvocation` intercept. Supports 3 update policies (`initial_only` default for zero unread blue-dot spam on ongoing updates, `always` for instant live push, or `off`).
+- **High-Efficiency Incremental Engine & Zero Runtime Dependencies**: Pure Python 3.9+ standard library core (`/usr/bin/python3`) + pre-built single-file UI (`ui/app.html`). Uses O(1) ordinal probes, slim SQLite JSON projection, pre-deduplicated WAL writes, and automatic Sidecar hot-reload (`doctor --compact`) to keep memory and CPU near zero even on 200k-item threads.
 - **Dual-End Hard Write Locking**:
   - **Antigravity**: `PreInvocation` hook returns `terminationBehavior: "terminate"` + inline lock banner when locked.
   - **Codex**: `UserPromptSubmit` hook returns `decision: "block"` when locked, and injects any unmirrored deltas via `additionalContext`.
@@ -195,8 +195,8 @@ flowchart TB
 <summary><b>CLI Commands Reference</b></summary>
 
 ```bash
-# Diagnostics & unified session browser
-./bin/codex-agy-bridge doctor
+# Diagnostics, SQLite compaction & unified session browser
+./bin/codex-agy-bridge doctor [--compact]
 ./bin/codex-agy-bridge list [--workspace /path/to/repo] [-q keyword]
 
 # Pair an existing Codex thread and Antigravity conversation
@@ -247,8 +247,9 @@ flowchart TB
 | `bridge_bind_sessions` / `bridge_unbind_session` | Pairs or unpairs native sessions into a federated `SharedSession` |
 | `bridge_handoff` | Switches and syncs context to Codex (with native chat bubbles) or Antigravity (respects locks or queues safely) |
 | `bridge_auto_sync` | Inspects or toggles hands-free background Auto-Sync for all shared projects & sessions |
-| `bridge_list_projects` / `bridge_sync_project` | Lists merged shared projects (same folder or same name) and syncs all project conversations with `[Codex]` / `[AGY]` / `[Codex·AGY]` tags |
-| `bridge_mirror_now` | Immediately mirrors unsynced peer messages into local native Codex threads (and optionally live-pushes to Antigravity) |
+| `bridge_list_projects` / `bridge_sync_project` | Lists merged shared projects (same folder, Git repo, or same name) and syncs project conversations with `❖` / `✦` / `⇄` badges |
+| `bridge_mirror_now` | Immediately mirrors & chronologically splices unsynced peer turns into local native Codex/Antigravity chats |
+| `bridge_archive_session` / `bridge_delete_session` / `bridge_cleanup_sessions` | Reversibly archives sessions, permanently deletes a conversation, or batch-tidies outdated & duplicate chats (preserving pinned/starred/active chats) |
 | `bridge_lock_control` | Inspects, acquires, releases, or force-steals exclusive write leases |
 | `bridge_queue_message` | Queues a follow-up prompt while a peer runtime or device holds the lock |
 | `bridge_sync_now` / `bridge_devices` | Triggers cross-device sync and lists connected devices (`MacBook Pro`, `Mac mini`, etc.) |

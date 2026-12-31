@@ -29,6 +29,13 @@
           <rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.8" stroke="currentColor" stroke-width="1.35"/>
           <path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
         </symbol>
+        <symbol id="icon-copy" viewBox="0 0 16 16" fill="none">
+          <rect x="5.4" y="5.4" width="7.8" height="7.8" rx="1.5" stroke="currentColor" stroke-width="1.3"/>
+          <path d="M3.4 10.6H3a1.4 1.4 0 0 1-1.4-1.4V3A1.4 1.4 0 0 1 3 1.6h6.2A1.4 1.4 0 0 1 10.6 3v.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+        </symbol>
+        <symbol id="icon-check" viewBox="0 0 16 16" fill="none">
+          <path d="m3.4 8.3 3.1 3.1 6.1-6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </symbol>
       </defs>
     </svg>
 
@@ -120,7 +127,7 @@
               id="search-input"
               class="search-input"
               type="search"
-              placeholder="Search projects, sessions, or #id…"
+              placeholder="Search projects, sessions, or #id… (/)"
               aria-label="Filter sessions and projects"
             />
             <select id="workspace-filter" class="workspace-select" aria-label="Filter by shared project">
@@ -261,8 +268,9 @@
     <dialog id="project-sync-dialog" closedby="any" aria-labelledby="project-sync-title">
       <h1 id="project-sync-title" class="dialog-title">Share &amp; Sync Project</h1>
       <p class="dialog-desc">
-        Merge and sync conversations across Codex and Antigravity for a shared project. Same folder
-        or same project name merges automatically; native titles show [Codex], [AGY], or [Codex·AGY].
+        Merge and sync conversations across Codex and Antigravity for a shared project. Same folder,
+        Git repo, or project name merges automatically with chronological turn splicing and sleek
+        foreign-only badges (<code>❖</code>, <code>✦</code>, <code>⇄</code>).
       </p>
       <form id="project-sync-form" method="dialog" class="dialog-form">
         <label class="field">

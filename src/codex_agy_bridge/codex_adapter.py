@@ -73,6 +73,32 @@ def _iso_to_ms(value: Optional[str]) -> int:
         return 0
 
 
+_HARVESTABLE_CODEX_ITEM_TYPES = (
+    "userMessage",
+    "agentMessage",
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "webSearch",
+    "imageView",
+    "subAgentActivity",
+    "collabAgentToolCall",
+)
+_SQLITE_JSON_PROBED: Optional[bool] = None
+
+
+def _has_sqlite_json(conn: sqlite3.Connection) -> bool:
+    global _SQLITE_JSON_PROBED
+    if _SQLITE_JSON_PROBED is not None:
+        return _SQLITE_JSON_PROBED
+    try:
+        val = conn.execute("SELECT json_extract('{\"ok\":1}', '$.ok')").fetchone()
+        _SQLITE_JSON_PROBED = bool(val and val[0] == 1)
+    except sqlite3.Error:
+        _SQLITE_JSON_PROBED = False
+    return _SQLITE_JSON_PROBED
+
+
 def _open_ro_sqlite(db_path: Path) -> Optional[sqlite3.Connection]:
     if not db_path.exists():
         return None
@@ -95,6 +121,17 @@ class CodexAdapter:
 
     def __init__(self, config: BridgeConfig) -> None:
         self.config = config
+        self._events_cache: Dict[
+            Tuple[str, int, bool],
+            Tuple[Tuple[int, int, Tuple[Tuple[str, str, str], ...]], List[Dict[str, Any]]],
+        ] = {}
+
+    def _invalidate_thread_cache(self, thread_id: str) -> None:
+        if not self._events_cache:
+            return
+        stale_keys = [k for k in self._events_cache if k[0] == thread_id]
+        for k in stale_keys:
+            self._events_cache.pop(k, None)
 
     # ------------------------------------------------------------------
     # Native Writer Lock Detection (~/.codex/thread-writer-locks/<id>.lock)
@@ -353,14 +390,14 @@ class CodexAdapter:
         limit: int = 300,
     ) -> List[Dict[str, Any]]:
         """Read normalized chronological events for a Codex thread."""
+        # Fast path: check history DB with O(1) ordinal probe before querying state_5.sqlite metadata
+        events = self._read_from_history_db(thread_id, "", "", limit)
+        if events:
+            return events
         meta = self.get_thread_meta(thread_id)
         origin_client = (meta or {}).get("originator") or "Codex"
         model = (meta or {}).get("model") or ""
         rollout_path = (meta or {}).get("rollout_path") or ""
-
-        events = self._read_from_history_db(thread_id, origin_client, model, limit)
-        if events:
-            return events
         if rollout_path and os.path.isfile(rollout_path):
             return self._read_from_rollout_file(thread_id, Path(rollout_path), origin_client, model, limit)
         # Try scanning sessions dir by thread_id suffix
@@ -411,6 +448,7 @@ class CodexAdapter:
             #    the turn's collapsed tool/progress summary rather than cluttering the chat stream.
             in_progress_turns: set[str] = set()
             final_agent_ids: Dict[str, str] = {}
+            turn_sig_list: List[Tuple[str, str, str]] = []
             tables = {
                 r[0]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -424,22 +462,97 @@ class CodexAdapter:
                     tid_k = str(tr["turn_id"] or "")
                     if not tid_k:
                         continue
-                    if not include_in_progress and str(tr["status"] or "") == "inProgress":
+                    st_v = str(tr["status"] or "")
+                    fa_v = str(tr["final_agent_item_id"] or "")
+                    turn_sig_list.append((tid_k, st_v, fa_v))
+                    if not include_in_progress and st_v == "inProgress":
                         in_progress_turns.add(tid_k)
-                    if tr["final_agent_item_id"]:
-                        final_agent_ids[tid_k] = str(tr["final_agent_item_id"])
+                    if fa_v:
+                        final_agent_ids[tid_k] = fa_v
 
-            rows = conn.execute(
+            # Fast O(1) rightmost B-tree leaf probe on idx_thread_items_page (thread_id, rollout_ordinal)
+            max_row = conn.execute(
+                "SELECT rollout_ordinal FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+            if max_row is None or max_row[0] is None:
+                return []
+            max_ord = int(max_row[0])
+
+            turn_sig_list.sort()
+            cache_key = (thread_id, int(limit), bool(include_in_progress))
+            cache_sig = (max_ord, len(turn_sig_list), tuple(turn_sig_list))
+            cached = self._events_cache.get(cache_key)
+            if cached is not None and cached[0] == cache_sig:
+                return [dict(ev) for ev in cached[1]]
+
+            if not origin_client and not model:
+                meta = self.get_thread_meta(thread_id)
+                origin_client = (meta or {}).get("originator") or "Codex"
+                model = (meta or {}).get("model") or ""
+            elif not origin_client:
+                origin_client = "Codex"
+
+            # Bound huge threads (e.g. 200k+ tool items) cleanly at a recent userMessage turn boundary,
+            # and restrict heavy tool-item scanning to the recent tail while keeping ALL user/agent messages!
+            min_ord = 0
+            tool_min_ord = 0
+            if max_ord > max(int(limit) * 10, 2000):
+                turn_window = max(60, min(int(limit), 120))
+                bnd = conn.execute(
+                    """
+                    SELECT rollout_ordinal
+                      FROM thread_items
+                     WHERE thread_id = ? AND item_type = 'userMessage'
+                     ORDER BY rollout_ordinal DESC
+                     LIMIT 1 OFFSET ?
+                    """,
+                    (thread_id, turn_window),
+                ).fetchone()
+                if bnd is not None and bnd[0] is not None:
+                    min_ord = int(bnd[0])
+                tool_min_ord = max(min_ord, max_ord - max(int(limit) * 12, 3000))
+
+            # Project slim JSON for oversized commandExecution / mcpToolCall items so multi-hundred-MB
+            # terminal outputs & MCP results are never copied from SQLite into Python memory!
+            if _has_sqlite_json(conn):
+                json_expr = """
+                    CASE
+                      WHEN LENGTH(item_json) <= 2048 OR item_type IN ('userMessage', 'agentMessage', 'fileChange')
+                        THEN item_json
+                      WHEN item_type = 'commandExecution'
+                        THEN json_object(
+                          'command', SUBSTR(COALESCE(json_extract(item_json, '$.command'), ''), 1, 320),
+                          'exitCode', json_extract(item_json, '$.exitCode'),
+                          'durationMs', json_extract(item_json, '$.durationMs'),
+                          'status', json_extract(item_json, '$.status'),
+                          'commandActions', json_extract(item_json, '$.commandActions')
+                        )
+                      WHEN item_type = 'mcpToolCall'
+                        THEN json_object(
+                          'server', json_extract(item_json, '$.server'),
+                          'tool', json_extract(item_json, '$.tool'),
+                          'durationMs', json_extract(item_json, '$.durationMs')
+                        )
+                      ELSE item_json
+                    END AS item_json
                 """
-                SELECT turn_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json
+            else:
+                json_expr = "item_json"
+
+            type_placeholders = ",".join("?" for _ in _HARVESTABLE_CODEX_ITEM_TYPES)
+            cur = conn.execute(
+                f"""
+                SELECT turn_id, item_id, rollout_ordinal, created_at_ms, item_type, {json_expr}
                   FROM thread_items
                  WHERE thread_id = ?
+                   AND rollout_ordinal >= ?
+                   AND item_type IN ({type_placeholders})
+                   AND (rollout_ordinal >= ? OR item_type IN ('userMessage', 'agentMessage'))
                  ORDER BY rollout_ordinal ASC
                 """,
-                (thread_id,),
-            ).fetchall()
-            if not rows:
-                return []
+                (thread_id, min_ord, *_HARVESTABLE_CODEX_ITEM_TYPES, tool_min_ord),
+            )
 
             events: List[Dict[str, Any]] = []
             tool_buf: List[str] = []
@@ -473,7 +586,7 @@ class CodexAdapter:
                 tool_buf = []
                 files_buf = []
 
-            for r in rows:
+            for r in cur:
                 itype = str(r["item_type"] or "")
                 turn_id = str(r["turn_id"] or "")
                 item_id = str(r["item_id"] or "")
@@ -614,7 +727,11 @@ class CodexAdapter:
                     last_tool_ord = ordinal
 
             flush_tools()
-            return events[-limit:]
+            trimmed = events[-limit:]
+            if len(self._events_cache) > 256:
+                self._events_cache.clear()
+            self._events_cache[cache_key] = (cache_sig, [dict(ev) for ev in trimmed])
+            return trimmed
         except sqlite3.Error:
             return []
         finally:
@@ -1744,6 +1861,7 @@ class CodexAdapter:
                     updated_at_ms=eff_u,
                 )
 
+        self._invalidate_thread_cache(thread_id)
         out: Dict[str, Any] = {
             "ok": True,
             "thread_id": thread_id,
@@ -2018,6 +2136,7 @@ class CodexAdapter:
             eff_u = eff_u or auth_u
         ts_res = self.sync_thread_timestamps(thread_id, created_at_ms=eff_c, updated_at_ms=eff_u) if (eff_c > 0 or eff_u > 0) else {"ok": True}
 
+        self._invalidate_thread_cache(thread_id)
         out: Dict[str, Any] = {
             "ok": not reproj_err and bool(ts_res.get("ok", True)),
             "thread_id": thread_id,

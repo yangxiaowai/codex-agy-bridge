@@ -313,6 +313,10 @@ let selection: Selection | null = null;
 let targetApp: AppKind = 'codex';
 let lastTimelineEvents: BridgeEvent[] = [];
 let lastTimelineTitle = '';
+let lastSelectedKey = '';
+let lastTimelineFingerprint = '';
+let lastCopyAnnouncement = '';
+const copyFeedbackTimers = new WeakMap<HTMLElement, number>();
 let pendingLockAction: { sharedId: string; mode: 'release' | 'steal' } | null = null;
 let pendingDeleteAction: { label: string; args: Record<string, unknown> } | null = null;
 let timeFilterDays: 7 | 30 | 0 = (() => {
@@ -402,16 +406,34 @@ function buildProjectSessionButton(entry: ProjectSessionItem): HTMLButtonElement
     }
     const top = el('div', 'card-top');
     const titleWrap = el('div', 'card-title-wrap');
+    const apps: AppKind[] =
+      s.contributing_apps && s.contributing_apps.length > 0
+        ? s.contributing_apps
+        : Array.from(new Set(s.bindings.map((b) => b.app_kind)));
+    titleWrap.appendChild(createOriginIcons(apps.length > 0 ? apps : ['codex', 'antigravity'], true));
     titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(s.title)));
     top.appendChild(titleWrap);
+    const codexWriterActive = s.bindings.some((b) => b.app_kind === 'codex' && b.native_active);
     if (s.lock?.locked && s.lock.lease) {
       const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
       top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}`));
+    } else if (codexWriterActive) {
+      top.appendChild(el('span', 'pill pill-locked', 'Codex Active'));
     }
     btn.appendChild(top);
 
+    const behindCount = s.bindings.reduce((acc, b) => acc + Number(b.unsynced_peer_events || 0), 0);
     const meta = el('div', 'card-meta');
     meta.appendChild(el('span', 'pill pill-muted', `Synced · ${s.bindings.length}`));
+    if (behindCount > 0) {
+      meta.appendChild(
+        el(
+          'span',
+          'pill pill-behind',
+          codexWriterActive ? `↻ ${behindCount} deferred` : `↻ ${behindCount} pending`,
+        ),
+      );
+    }
     meta.appendChild(el('span', '', relTime(s.updated_at_ms)));
     btn.appendChild(meta);
     btn.addEventListener('click', () => selectSession({ mode: 'shared', sharedId: s.shared_id }));
@@ -428,6 +450,7 @@ function buildProjectSessionButton(entry: ProjectSessionItem): HTMLButtonElement
   }
   const top = el('div', 'card-top');
   const titleWrap = el('div', 'card-title-wrap');
+  titleWrap.appendChild(createOriginIcons([item.app_kind], true));
   titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(item.title)));
   top.appendChild(titleWrap);
   if (item.native_active) {
@@ -518,6 +541,257 @@ function el<K extends keyof HTMLElementTagNameMap>(
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function legacyClipboardCopy(text: string): boolean {
+  const prevFocus = document.activeElement as HTMLElement | null;
+  const field = Object.assign(document.createElement('textarea'), { value: text });
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0;pointer-events:none';
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    prevFocus?.focus({ preventScroll: true });
+  }
+}
+
+async function writeTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Sandboxed iframe clipboard policy fallback
+  }
+  return legacyClipboardCopy(text);
+}
+
+function reportCopyButtonState(button: HTMLButtonElement, ok: boolean): void {
+  const tip = button.nextElementSibling as HTMLElement | null;
+  const prevTimer = copyFeedbackTimers.get(button);
+  if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+  button.removeAttribute('data-copied');
+  button.removeAttribute('data-failed');
+  let msg = ok ? 'Copied' : 'Copy failed';
+  if (msg === lastCopyAnnouncement) msg += '\u00A0';
+  lastCopyAnnouncement = msg;
+  if (tip) tip.textContent = '';
+  void button.offsetWidth;
+  button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+  window.requestAnimationFrame(() => {
+    if (tip) tip.textContent = msg;
+  });
+  const tid = window.setTimeout(() => {
+    button.removeAttribute('data-copied');
+    button.removeAttribute('data-failed');
+    if (tip) tip.textContent = '';
+  }, 1800);
+  copyFeedbackTimers.set(button, tid);
+}
+
+function createCopyButton(getText: () => string, ariaLabel: string): HTMLSpanElement {
+  const wrap = el('span', 'copy-wrap');
+  const btn = el('button', 'copy-button');
+  btn.type = 'button';
+  btn.setAttribute('aria-label', ariaLabel);
+  const icoCopy = document.createElementNS(SVG_NS, 'svg');
+  icoCopy.setAttribute('aria-hidden', 'true');
+  icoCopy.setAttribute('class', 'ico-copy');
+  const useCopy = document.createElementNS(SVG_NS, 'use');
+  useCopy.setAttribute('href', '#icon-copy');
+  icoCopy.appendChild(useCopy);
+
+  const icoCheck = document.createElementNS(SVG_NS, 'svg');
+  icoCheck.setAttribute('aria-hidden', 'true');
+  icoCheck.setAttribute('class', 'ico-check');
+  const useCheck = document.createElementNS(SVG_NS, 'use');
+  useCheck.setAttribute('href', '#icon-check');
+  icoCheck.appendChild(useCheck);
+
+  btn.append(icoCopy, icoCheck);
+  const tip = el('span', 'copy-tip');
+  tip.setAttribute('role', 'status');
+  btn.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const ok = await writeTextToClipboard(getText());
+    reportCopyButtonState(btn, ok);
+  });
+  wrap.append(btn, tip);
+  return wrap;
+}
+
+function appendInlineMarkdown(parent: HTMLElement, text: string): void {
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith('`') && tok.endsWith('`')) {
+      parent.appendChild(el('code', 'md-inline-code', tok.slice(1, -1)));
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      parent.appendChild(el('strong', '', tok.slice(2, -2)));
+    } else {
+      parent.appendChild(document.createTextNode(tok));
+    }
+    lastIdx = m.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function renderMarkdownSegment(
+  container: HTMLElement,
+  md: string,
+  keyPrefix: string,
+  openKeys: Set<string>,
+): void {
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  let i = 0;
+  let blockIdx = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block: ```lang ... ```
+    const fenceMatch = line.match(/^\s*```([\w.+-]*)\s*$/);
+    if (fenceMatch) {
+      const lang = fenceMatch[1] || '';
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const codeText = codeLines.join('\n');
+      const box = el('div', 'md-code-block copyable');
+      if (lang) {
+        box.appendChild(el('span', 'md-code-lang', lang));
+      }
+      box.appendChild(createCopyButton(() => codeText, `Copy ${lang || 'code'} snippet`));
+      const pre = el('pre', 'md-pre');
+      pre.tabIndex = 0;
+      pre.appendChild(el('code', '', codeText));
+      box.appendChild(pre);
+      container.appendChild(box);
+      blockIdx++;
+      continue;
+    }
+
+    // Heading: # .. ####
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = Math.min(4, hMatch[1].length);
+      const tag = (`h${lvl + 1}` as 'h2' | 'h3' | 'h4' | 'h5');
+      const hNode = el(tag, 'md-heading');
+      appendInlineMarkdown(hNode, hMatch[2].trim());
+      container.appendChild(hNode);
+      i++;
+      continue;
+    }
+
+    // Blockquote: > ...
+    if (/^\s*>\s?/.test(line)) {
+      const qLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      const bq = el('blockquote', 'md-quote');
+      appendInlineMarkdown(bq, qLines.join('\n'));
+      container.appendChild(bq);
+      continue;
+    }
+
+    // Unordered or ordered list
+    const isUl = /^\s*[-*]\s+/.test(line);
+    const isOl = /^\s*\d+\.\s+/.test(line);
+    if (isUl || isOl) {
+      const listEl = el(isUl ? 'ul' : 'ol', 'md-list');
+      const itemRe = isUl ? /^\s*[-*]\s+(.*)$/ : /^\s*\d+\.\s+(.*)$/;
+      while (i < lines.length) {
+        const lm = lines[i].match(itemRe);
+        if (!lm) break;
+        const li = el('li', '');
+        appendInlineMarkdown(li, lm[1]);
+        listEl.appendChild(li);
+        i++;
+      }
+      container.appendChild(listEl);
+      continue;
+    }
+
+    // Standard paragraph (coalesce consecutive plain lines)
+    const pLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\s*```/.test(lines[i]) &&
+      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
+      !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i])
+    ) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    const p = el('p', 'event-body');
+    pLines.forEach((pln, idx) => {
+      if (idx > 0) p.appendChild(document.createElement('br'));
+      appendInlineMarkdown(p, pln);
+    });
+    container.appendChild(p);
+    void keyPrefix;
+    void openKeys;
+    void blockIdx;
+  }
+}
+
+function renderSafeEventBody(contentMd: string, eventSeq: number, openKeys: Set<string>): HTMLElement {
+  const wrap = el('div', 'event-rich-body');
+  // Extract safe <details><summary>...</summary>...</details> execution disclosures (emitted by Codex adapter)
+  const detailsRe = /<details>\s*<summary>([\s\S]*?)<\/summary>\s*([\s\S]*?)<\/details>/gi;
+  let lastIdx = 0;
+  let detIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = detailsRe.exec(contentMd)) !== null) {
+    const before = contentMd.slice(lastIdx, m.index).trim();
+    if (before) {
+      renderMarkdownSegment(wrap, before, `ev-${eventSeq}-pre-${detIdx}`, openKeys);
+    }
+    const sumText = m[1].replace(/<\/?[^>]+>/g, '').trim() || 'Execution details';
+    const bodyText = m[2].trim();
+    const dKey = `ev-${eventSeq}-det-${detIdx}`;
+    const det = el('details', 'tool-details');
+    det.dataset.disclosureKey = dKey;
+    if (openKeys.has(dKey)) det.open = true;
+    det.appendChild(el('summary', '', sumText));
+    const inner = el('div', 'tool-details-body');
+    renderMarkdownSegment(inner, bodyText, dKey, openKeys);
+    det.appendChild(inner);
+    wrap.appendChild(det);
+    detIdx++;
+    lastIdx = m.index + m[0].length;
+  }
+  const tail = contentMd.slice(lastIdx).trim();
+  if (tail) {
+    renderMarkdownSegment(wrap, tail, `ev-${eventSeq}-tail`, openKeys);
+  }
+  return wrap;
 }
 
 // ------------------------------------------------------------------
@@ -703,7 +977,11 @@ function renderWorkspaceFilter(): void {
 
 function renderList(): void {
   renderCounts();
+  const prevScrollTop = sessionListEl.scrollTop;
   sessionListEl.replaceChildren();
+  const restoreRailScroll = () => {
+    if (prevScrollTop > 0) sessionListEl.scrollTop = prevScrollTop;
+  };
   const q = searchTerm.trim().toLowerCase();
   const filterRoots = activeProjectRoots();
 
@@ -777,6 +1055,9 @@ function renderList(): void {
 
       const summary = document.createElement('summary');
       summary.className = 'project-folder-summary';
+      const projApps: AppKind[] =
+        p.contributing_apps && p.contributing_apps.length > 0 ? p.contributing_apps : ['codex', 'antigravity'];
+      summary.appendChild(createOriginIcons(projApps, true));
       const labelText =
         p.names_differ && p.codex_name && p.agy_name
           ? `${p.codex_name} / ${p.agy_name}`
@@ -860,6 +1141,7 @@ function renderList(): void {
       }
       syncProjToggleLabel();
     });
+    restoreRailScroll();
     return;
   }
 
@@ -908,6 +1190,7 @@ function renderList(): void {
       btn.addEventListener('click', () => selectSession({ mode: 'shared', sharedId: s.shared_id }));
       sessionListEl.appendChild(btn);
     }
+    restoreRailScroll();
     return;
   }
 
@@ -980,14 +1263,26 @@ function renderList(): void {
     });
     sessionListEl.appendChild(btn);
   }
+  restoreRailScroll();
 }
 
 // ------------------------------------------------------------------
 // Rendering: Timeline & Lock Bar
 // ------------------------------------------------------------------
 
+function selectionKey(sel: Selection | null): string {
+  if (!sel) return '';
+  return sel.mode === 'shared' ? `shared:${sel.sharedId}` : `standalone:${sel.appKind}:${sel.nativeId}`;
+}
+
 async function selectSession(sel: Selection): Promise<void> {
+  const nextKey = selectionKey(sel);
+  const isUserSwitch = nextKey !== lastSelectedKey;
   selection = sel;
+  lastSelectedKey = nextKey;
+  if (isUserSwitch) {
+    lastTimelineFingerprint = '';
+  }
   workspaceEl.classList.add('has-selection');
   emptyStageEl.classList.add('hidden');
   detailStageEl.classList.remove('hidden');
@@ -998,8 +1293,10 @@ async function selectSession(sel: Selection): Promise<void> {
     setTargetApp(sel.appKind === 'codex' ? 'antigravity' : 'codex');
   }
 
-  timelineEl.replaceChildren(el('p', 'card-meta', 'Loading timeline…'));
-  dockFeedback.textContent = '';
+  if (isUserSwitch) {
+    timelineEl.replaceChildren(el('p', 'card-meta', 'Loading timeline…'));
+    dockFeedback.textContent = '';
+  }
 
   const args =
     sel.mode === 'shared'
@@ -1011,13 +1308,13 @@ async function selectSession(sel: Selection): Promise<void> {
     return;
   }
 
-  renderDetail(data);
+  renderDetail(data, isUserSwitch);
 }
 
-function renderDetail(data: any): void {
+function renderDetail(data: any, forceScrollBottom = false): void {
   const sess = data.session || {};
   const isShared = data.mode === 'shared';
-  lastTimelineTitle = sess.title || 'Session';
+  lastTimelineTitle = cleanDisplayTitle(sess.title || 'Session');
   lastTimelineEvents = data.events || [];
   detailTitleEl.replaceChildren();
   const detailApps: AppKind[] = isShared
@@ -1028,26 +1325,67 @@ function renderDetail(data: any): void {
   detailTitleEl.appendChild(createOriginIcons(detailApps));
   detailTitleEl.appendChild(el('span', '', lastTimelineTitle));
 
-  // Peer pills
+  // Peer pills (click any binding pill to copy `codex resume <id>` or conversation ID!)
   detailPeersEl.replaceChildren();
   if (isShared) {
     const bindings: Binding[] = sess.bindings || [];
     for (const b of bindings) {
-      const cls = b.app_kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy';
+      const cls = b.app_kind === 'codex' ? 'pill pill-codex pill-clickable' : 'pill pill-agy pill-clickable';
       const label = b.app_kind === 'codex' ? 'Codex' : 'Antigravity';
       const dtag = b.device_name ? `@${b.device_name}` : '';
-      detailPeersEl.appendChild(el('span', cls, `${label}${dtag} · #${shortId(b.native_id)}`));
+      const behindTag = (b.unsynced_peer_events || 0) > 0 ? ` · ↻${b.unsynced_peer_events}` : '';
+      const pillBtn = el('button', cls, `${label}${dtag} · #${shortId(b.native_id)}${behindTag}`);
+      pillBtn.type = 'button';
+      const copyPayload = b.app_kind === 'codex' ? `codex resume ${b.native_id}` : b.native_id;
+      pillBtn.title =
+        b.app_kind === 'codex'
+          ? `Click to copy: codex resume ${b.native_id}`
+          : `Click to copy Antigravity ID: ${b.native_id}`;
+      pillBtn.addEventListener('click', async () => {
+        const ok = await writeTextToClipboard(copyPayload);
+        showToast(ok ? `Copied "${copyPayload}"` : 'Clipboard copy failed');
+      });
+      detailPeersEl.appendChild(pillBtn);
     }
-    if (sess.repo_fingerprint) {
-      detailPeersEl.appendChild(el('span', 'pill pill-muted mono', sess.repo_fingerprint));
-    }
-    detailPeersEl.appendChild(el('span', 'pill pill-muted mono', `shared:${shortId(sess.shared_id)}`));
+
+    const mirrorNowBtn = el('button', 'btn btn-ghost btn-xs', '⇄ Mirror');
+    mirrorNowBtn.type = 'button';
+    mirrorNowBtn.title = 'Mirror pending turns & chronologically align timestamps now';
+    mirrorNowBtn.addEventListener('click', async () => {
+      mirrorNowBtn.disabled = true;
+      try {
+        const res = await callBackend('bridge_mirror_now', { shared_id: sess.shared_id });
+        const mirroredList = (res?.mirrored || []) as Array<Record<string, any>>;
+        const lockedPeer = mirroredList.find((m) => m.locked);
+        if (lockedPeer) {
+          showToast('Codex tab currently holds writer lock — chronological splice will auto-apply once idle');
+        } else if (res?.ok) {
+          showToast('Mirrored turns & aligned native timestamps');
+        } else {
+          showToast(res?.error || 'Mirror check complete');
+        }
+        await refreshAll();
+      } finally {
+        mirrorNowBtn.disabled = false;
+      }
+    });
+    detailPeersEl.appendChild(mirrorNowBtn);
   } else {
     const kind: AppKind = sess.app_kind || (selection?.mode === 'standalone' ? selection.appKind : 'codex');
     const nid: string = sess.native_id || (selection?.mode === 'standalone' ? selection.nativeId : '');
-    detailPeersEl.appendChild(
-      el('span', kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy', `${kind} · #${shortId(nid)} (unbound)`),
+    const pillBtn = el(
+      'button',
+      `${kind === 'codex' ? 'pill pill-codex' : 'pill pill-agy'} pill-clickable`,
+      `${kind} · #${shortId(nid)} (unbound)`,
     );
+    pillBtn.type = 'button';
+    const copyPayload = kind === 'codex' ? `codex resume ${nid}` : nid;
+    pillBtn.title = `Click to copy: ${copyPayload}`;
+    pillBtn.addEventListener('click', async () => {
+      const ok = await writeTextToClipboard(copyPayload);
+      showToast(ok ? `Copied "${copyPayload}"` : 'Clipboard copy failed');
+    });
+    detailPeersEl.appendChild(pillBtn);
     const promoteBtn = el('button', 'btn btn-sm', 'Promote to Shared');
     promoteBtn.type = 'button';
     promoteBtn.addEventListener('click', async () => {
@@ -1121,12 +1459,23 @@ function renderDetail(data: any): void {
     });
     lockActionsEl.appendChild(releaseBtn);
   } else if (isShared) {
-    lockBarEl.className = 'lock-bar lock-idle';
+    const bindings: Binding[] = sess.bindings || [];
+    const codexLockedBinding = bindings.find((b) => b.app_kind === 'codex' && b.native_active);
     const qCount = (data.queue || []).length;
-    lockTextEl.textContent =
-      qCount > 0
-        ? `Write lock: Idle · ${qCount} queued message(s) waiting`
-        : 'Write lock: Idle — safe to send from Codex or Antigravity';
+    if (codexLockedBinding) {
+      lockBarEl.className = 'lock-bar lock-active';
+      const pendingEvs = Number(codexLockedBinding.unsynced_peer_events || 0);
+      lockTextEl.textContent =
+        pendingEvs > 0
+          ? `⏳ Codex Desktop holds native writer lock (#${shortId(codexLockedBinding.native_id)}) · ${pendingEvs} event(s) queued for chronological splice once idle`
+          : `Codex Desktop tab open (#${shortId(codexLockedBinding.native_id)}) — hook delta injection active`;
+    } else {
+      lockBarEl.className = 'lock-bar lock-idle';
+      lockTextEl.textContent =
+        qCount > 0
+          ? `Write lock: Idle · ${qCount} queued message(s) waiting`
+          : 'Write lock: Idle — safe to send from Codex or Antigravity';
+    }
   } else {
     lockBarEl.className = 'lock-bar lock-idle';
     lockTextEl.textContent = sess.native_active
@@ -1134,7 +1483,28 @@ function renderDetail(data: any): void {
       : 'Standalone session — switch & sync below to bind automatically';
   }
 
-  // Timeline events
+  // Timeline events (fingerprinted so background 6s polls never reset scrollTop or collapse <details>)
+  const firstEv = lastTimelineEvents[0];
+  const lastEv = lastTimelineEvents[lastTimelineEvents.length - 1];
+  const nextFp = `${selectionKey(selection)}::${lastTimelineEvents.length}::${firstEv?.seq ?? 0}::${lastEv?.seq ?? 0}::${lastEv?.content_md?.length ?? 0}`;
+  if (!forceScrollBottom && nextFp === lastTimelineFingerprint) {
+    renderDockExtras();
+    return;
+  }
+
+  const prevScrollTop = timelineEl.scrollTop;
+  const wasNearBottom =
+    forceScrollBottom ||
+    timelineEl.scrollHeight <= timelineEl.clientHeight ||
+    timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight < 72;
+  const openDisclosureKeys = new Set<string>();
+  for (const det of timelineEl.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-key]')) {
+    if (det.open && det.dataset.disclosureKey) {
+      openDisclosureKeys.add(det.dataset.disclosureKey);
+    }
+  }
+  lastTimelineFingerprint = nextFp;
+
   timelineEl.replaceChildren();
   if (lastTimelineEvents.length === 0) {
     timelineEl.appendChild(el('p', 'card-meta', 'No recorded turns yet in this session.'));
@@ -1168,35 +1538,56 @@ function renderDetail(data: any): void {
       originWrap.appendChild(el('span', 'mono', provenance));
       head.appendChild(originWrap);
 
-      const rightMeta = el(
-        'span',
-        'mono',
-        `seq #${ev.seq}${ev.created_at_ms ? ' · ' + new Date(ev.created_at_ms).toLocaleTimeString() : ''}`,
-      );
-      head.appendChild(rightMeta);
+      const rightWrap = el('div', 'event-head-right');
+      const tsStr = ev.created_at_ms
+        ? new Date(ev.created_at_ms).toLocaleString([], {
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        : '';
+      rightWrap.appendChild(el('span', 'mono', `seq #${ev.seq}${tsStr ? ' · ' + tsStr : ''}`));
+      if (ev.role !== 'tool_summary' && ev.content_md) {
+        rightWrap.appendChild(
+          createCopyButton(() => ev.content_md, `Copy ${ev.role} message seq #${ev.seq}`),
+        );
+      }
+      head.appendChild(rightWrap);
       card.appendChild(head);
 
       if (ev.role === 'tool_summary') {
         const det = el('details', 'tool-details');
+        const tKey = `tool-${ev.seq}`;
+        det.dataset.disclosureKey = tKey;
+        if (openDisclosureKeys.has(tKey)) det.open = true;
+        const lineCount = ev.content_md ? ev.content_md.split('\n').filter(Boolean).length : 0;
+        const fileCount = (ev.changed_files || []).length;
         det.appendChild(
-          el('summary', '', `Tool activity (${(ev.changed_files || []).length} file(s) touched)`),
+          el(
+            'summary',
+            '',
+            `Tool activity (${lineCount} step${lineCount === 1 ? '' : 's'}${fileCount > 0 ? ` · ${fileCount} file(s) touched` : ''})`,
+          ),
         );
         det.appendChild(el('pre', '', ev.content_md));
         card.appendChild(det);
       } else {
-        card.appendChild(el('p', 'event-body', ev.content_md));
+        card.appendChild(renderSafeEventBody(ev.content_md || '', ev.seq, openDisclosureKeys));
       }
 
       if (ev.changed_files && ev.changed_files.length > 0) {
         const chips = el('div', 'file-chips');
         for (const f of ev.changed_files.slice(0, 10)) {
-          chips.appendChild(el('span', 'file-chip', baseName(f)));
+          const chip = el('span', 'file-chip', baseName(f));
+          chip.title = f;
+          chips.appendChild(chip);
         }
         card.appendChild(chips);
       }
       timelineEl.appendChild(card);
     }
-    timelineEl.scrollTop = timelineEl.scrollHeight;
+    timelineEl.scrollTop = wasNearBottom ? timelineEl.scrollHeight : prevScrollTop;
   }
 
   renderDockExtras();
@@ -1556,6 +1947,22 @@ function setupEventListeners(): void {
   $('search-input').addEventListener('input', (e) => {
     searchTerm = (e.target as HTMLInputElement).value;
     renderList();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const active = document.activeElement as HTMLElement | null;
+    const inEditable =
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      active instanceof HTMLSelectElement ||
+      Boolean(active?.isContentEditable);
+    if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') || (!inEditable && e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+      if (document.querySelector('dialog[open]')) return;
+      e.preventDefault();
+      const sInput = $<HTMLInputElement>('search-input');
+      sInput.focus();
+      sInput.select();
+    }
   });
 
   workspaceFilterEl.addEventListener('change', () => {

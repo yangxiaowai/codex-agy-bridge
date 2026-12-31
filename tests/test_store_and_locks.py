@@ -153,6 +153,75 @@ class TestStoreAndLocks(unittest.TestCase):
         self.store.update_queue_status(q1["id"], "dispatched")
         self.assertEqual(len(self.store.list_queue(sid, status="pending")), 0)
 
+    def test_zero_waste_dedup_compaction_and_stale_lock_cleanup(self) -> None:
+        s = self.store.create_shared_session(title="Perf Guard", workspace_path="/tmp/perf")
+        sid = s["shared_id"]
+        ev = {
+            "dedup_key": "codex:cx-perf:1",
+            "origin_app": APP_CODEX,
+            "origin_native_id": "cx-perf",
+            "role": "user",
+            "content_md": "Hello perf",
+            "created_at_ms": now_ms(),
+        }
+        ins, seq1 = self.store.append_events(sid, [ev])
+        self.assertEqual(ins, 1)
+
+        proj_payload = {
+            "project_key": "name:perf",
+            "display_name": "Perf",
+            "codex_name": "Perf",
+            "agy_name": "Perf",
+            "workspace_paths": ["/tmp/perf"],
+            "contributing_apps": [APP_CODEX],
+        }
+        self.store.upsert_shared_project(proj_payload)
+
+        lamport_before = self.store.current_lamport()
+        with self.store._tx() as conn:
+            seq_before = int(
+                conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'shared_events'").fetchone()[0]
+            )
+
+        # Repeated duplicate re-harvests & unchanged project upserts must do ZERO writes!
+        for _ in range(10):
+            dup_ins, dup_seq = self.store.append_events(sid, [ev])
+            self.assertEqual(dup_ins, 0)
+            self.assertEqual(dup_seq, seq1)
+            self.store.upsert_shared_project(proj_payload)
+
+        self.assertEqual(self.store.current_lamport(), lamport_before)
+        with self.store._tx() as conn:
+            seq_after_dups = int(
+                conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'shared_events'").fetchone()[0]
+            )
+            self.assertEqual(seq_after_dups, seq_before)
+            # Simulate legacy inflated sequence + extra journal rows + expired push token
+            conn.execute("UPDATE sqlite_sequence SET seq = 999999 WHERE name = 'shared_events'")
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
+                ("pending_agy_push:expired", '{"created_at_ms": 1000}'),
+            )
+            for i in range(80):
+                self.store._append_journal(conn, sid, "test_noise", details={"i": i})
+
+        # Create one active lock file and two stale orphan lock files
+        (self.config.locks_dir / f"{sid}.lock").touch()
+        (self.config.locks_dir / "deleted-session-1.lock").touch()
+        (self.config.locks_dir / "codex-rollout-orphan.lock").touch()
+
+        comp = self.store.compact_database(max_journal_rows=30)
+        self.assertTrue(comp["ok"])
+        self.assertEqual(comp["sqlite_seq_before"], 999999)
+        self.assertEqual(comp["sqlite_seq_after"], seq1)
+        self.assertEqual(comp["journal_rows"], 30)
+        self.assertGreaterEqual(comp["expired_push_tokens_removed"], 1)
+
+        removed_locks = self.locks.cleanup_stale_lock_files()
+        self.assertEqual(removed_locks, 2)
+        self.assertTrue((self.config.locks_dir / f"{sid}.lock").exists())
+        self.assertFalse((self.config.locks_dir / "deleted-session-1.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

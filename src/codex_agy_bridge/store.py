@@ -914,16 +914,61 @@ class BridgeStore:
         events: List[Dict[str, Any]],
         advance_origin_binding: bool = True,
     ) -> Tuple[int, int]:
-        """Idempotently append normalized events using (shared_id, dedup_key)."""
+        """Idempotently append normalized events using (shared_id, dedup_key).
+
+        Pre-filters already-stored `dedup_key`s before opening a write transaction so
+        periodic Auto-Sync sweeps incur zero Lamport increments, zero `sqlite_sequence`
+        churn, and zero WAL page writes when no new events arrived.
+        """
         if not events:
             session = self.get_shared_session(shared_id)
             return 0, int(session["latest_seq"]) if session else 0
 
+        # Fast read-only pre-deduplication before acquiring an IMMEDIATE write lock
+        ro_conn = self._connect()
+        try:
+            existing_keys = {
+                str(r[0])
+                for r in ro_conn.execute(
+                    "SELECT dedup_key FROM shared_events WHERE shared_id = ?",
+                    (shared_id,),
+                ).fetchall()
+            }
+            seq_row = ro_conn.execute(
+                "SELECT latest_seq FROM shared_sessions WHERE shared_id = ?",
+                (shared_id,),
+            ).fetchone()
+            current_latest_seq = int(seq_row[0]) if seq_row else 0
+        finally:
+            ro_conn.close()
+
+        seen_in_batch: set[str] = set()
+        pending_events: List[Dict[str, Any]] = []
+        for ev in events:
+            dk = str(ev["dedup_key"])
+            if dk in existing_keys or dk in seen_in_batch:
+                continue
+            seen_in_batch.add(dk)
+            pending_events.append(ev)
+
+        if not pending_events:
+            return 0, current_latest_seq
+
         inserted = 0
         ts = now_ms()
         with self._tx(immediate=True) as conn:
-            for ev in events:
+            # Re-check any keys inserted concurrently since our read pre-filter
+            live_existing = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT dedup_key FROM shared_events WHERE shared_id = ?",
+                    (shared_id,),
+                ).fetchall()
+            }
+            for ev in pending_events:
                 dedup_key = str(ev["dedup_key"])
+                if dedup_key in live_existing:
+                    continue
                 event_id = str(ev.get("event_id") or uuid.uuid4())
                 content = strip_nul_and_surrogates(redact_secrets(str(ev.get("content_md") or "")))
                 changed_files = ev.get("changed_files") or []
@@ -966,6 +1011,7 @@ class BridgeStore:
                 )
                 if cur.rowcount > 0:
                     inserted += 1
+                    live_existing.add(dedup_key)
 
             row = conn.execute(
                 """
@@ -982,26 +1028,27 @@ class BridgeStore:
             max_l = int(row["ml"]) if row else 0
             min_ev_ts = int(row["min_ev_ts"] or 0) if row else 0
             max_ev_ts = int(row["max_ev_ts"] or 0) if row else 0
-            if max_ev_ts > 0:
-                eff_c = min_ev_ts if min_ev_ts > 0 else max_ev_ts
-                conn.execute(
-                    """
-                    UPDATE shared_sessions
-                       SET latest_seq = ?,
-                           lamport_clock = MAX(lamport_clock, ?),
-                           created_at_ms = CASE WHEN created_at_ms > 0 THEN MIN(created_at_ms, ?) ELSE ? END,
-                           updated_at_ms = ?
-                     WHERE shared_id = ?
-                    """,
-                    (latest_seq, max_l, eff_c, eff_c, max_ev_ts, shared_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE shared_sessions SET latest_seq = ?, lamport_clock = MAX(lamport_clock, ?), updated_at_ms = ? WHERE shared_id = ?",
-                    (latest_seq, max_l, ts, shared_id),
-                )
+            if inserted > 0:
+                if max_ev_ts > 0:
+                    eff_c = min_ev_ts if min_ev_ts > 0 else max_ev_ts
+                    conn.execute(
+                        """
+                        UPDATE shared_sessions
+                           SET latest_seq = ?,
+                               lamport_clock = MAX(lamport_clock, ?),
+                               created_at_ms = CASE WHEN created_at_ms > 0 THEN MIN(created_at_ms, ?) ELSE ? END,
+                               updated_at_ms = ?
+                         WHERE shared_id = ?
+                        """,
+                        (latest_seq, max_l, eff_c, eff_c, max_ev_ts, shared_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE shared_sessions SET latest_seq = ?, lamport_clock = MAX(lamport_clock, ?), updated_at_ms = ? WHERE shared_id = ?",
+                        (latest_seq, max_l, ts, shared_id),
+                    )
             if advance_origin_binding and inserted > 0:
-                origins = {(str(ev["origin_app"]), str(ev["origin_native_id"])) for ev in events}
+                origins = {(str(ev["origin_app"]), str(ev["origin_native_id"])) for ev in pending_events}
                 for o_app, o_nid in origins:
                     unsynced_peer = conn.execute(
                         """
@@ -1089,11 +1136,52 @@ class BridgeStore:
 
     def upsert_shared_project(self, project: Dict[str, Any]) -> Dict[str, Any]:
         pkey = str(project["project_key"])
-        ts = int(project.get("updated_at_ms") or now_ms())
+        incoming_lclk = int(project.get("lamport_clock") or 0)
         ws_paths = sorted({str(p) for p in (project.get("workspace_paths") or []) if p})
         apps = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in set(project.get("contributing_apps") or [])]
+
+        # Fast read-only dirty check so Auto-Sync sweeps don't burn Lamport clocks on unchanged projects
+        ro_conn = self._connect()
+        try:
+            ro_existing = ro_conn.execute(
+                "SELECT * FROM shared_projects WHERE project_key = ?", (pkey,)
+            ).fetchone()
+        finally:
+            ro_conn.close()
+
+        if ro_existing is not None:
+            try:
+                old_ws = set(json.loads(ro_existing["workspace_paths_json"] or "[]"))
+            except json.JSONDecodeError:
+                old_ws = set()
+            try:
+                old_apps = set(json.loads(ro_existing["contributing_apps_json"] or "[]"))
+            except json.JSONDecodeError:
+                old_apps = set()
+            merged_ws = sorted(old_ws | set(ws_paths))
+            merged_apps = [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in (old_apps | set(apps))]
+            eff_display = str(project.get("display_name") or "") or str(ro_existing["display_name"] or "")
+            eff_cx_name = str(project.get("codex_name") or "") or str(ro_existing["codex_name"] or "")
+            eff_ag_name = str(project.get("agy_name") or "") or str(ro_existing["agy_name"] or "")
+            eff_cx_pid = str(project.get("codex_project_id") or "") or str(ro_existing["codex_project_id"] or "")
+            eff_ag_pid = str(project.get("agy_project_id") or "") or str(ro_existing["agy_project_id"] or "")
+            eff_fp = str(project.get("repo_fingerprint") or "") or str(ro_existing["repo_fingerprint"] or "")
+            if (
+                eff_display == str(ro_existing["display_name"] or "")
+                and eff_cx_name == str(ro_existing["codex_name"] or "")
+                and eff_ag_name == str(ro_existing["agy_name"] or "")
+                and eff_cx_pid == str(ro_existing["codex_project_id"] or "")
+                and eff_ag_pid == str(ro_existing["agy_project_id"] or "")
+                and eff_fp == str(ro_existing["repo_fingerprint"] or "")
+                and merged_ws == sorted(old_ws)
+                and merged_apps == [a for a in (APP_CODEX, APP_ANTIGRAVITY) if a in old_apps]
+                and incoming_lclk <= int(ro_existing["lamport_clock"] or 0)
+            ):
+                return self._row_to_project(ro_existing)
+
+        ts = int(project.get("updated_at_ms") or now_ms())
         with self._tx(immediate=True) as conn:
-            lclk = self._next_lamport(conn, observed=int(project.get("lamport_clock") or 0))
+            lclk = self._next_lamport(conn, observed=incoming_lclk)
             existing = conn.execute(
                 "SELECT * FROM shared_projects WHERE project_key = ?", (pkey,)
             ).fetchone()
@@ -1418,10 +1506,24 @@ class BridgeStore:
                 bindings_merged += 1
 
             touched_sids = set()
-            for ev in snapshot.get("events") or []:
+            incoming_events = snapshot.get("events") or []
+            existing_event_keys: Dict[str, set[str]] = {}
+            for ev in incoming_events:
                 sid = str(ev.get("shared_id") or "")
                 dedup_key = str(ev.get("dedup_key") or "")
                 if not (sid and dedup_key):
+                    continue
+                known = existing_event_keys.get(sid)
+                if known is None:
+                    known = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT dedup_key FROM shared_events WHERE shared_id = ?",
+                            (sid,),
+                        ).fetchall()
+                    }
+                    existing_event_keys[sid] = known
+                if dedup_key in known:
                     continue
                 changed = ev.get("changed_files")
                 if isinstance(changed, list):
@@ -1465,6 +1567,7 @@ class BridgeStore:
                 if cur.rowcount > 0:
                     events_inserted += 1
                     touched_sids.add(sid)
+                    known.add(dedup_key)
 
             for sid in touched_sids:
                 row = conn.execute(
@@ -1625,7 +1728,7 @@ class BridgeStore:
         actor_native_id: str = "",
         details: Optional[Dict[str, Any]] = None,
     ) -> None:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO sync_journal(shared_id, action, actor_app, actor_native_id, details_json, created_at_ms)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -1639,6 +1742,76 @@ class BridgeStore:
                 now_ms(),
             ),
         )
+        # Amortized auto-pruning keeps sync_journal bounded (~2,000 rows) with near-zero overhead
+        jid = int(cur.lastrowid or 0)
+        if jid > 2200 and (jid % 100) == 0:
+            conn.execute("DELETE FROM sync_journal WHERE id <= ?", (jid - 2000,))
+
+    def compact_database(self, max_journal_rows: int = 1500) -> Dict[str, Any]:
+        """Trim stale journal/ephemeral keys, realign inflated sqlite_sequence, checkpoint WAL, and VACUUM."""
+        bytes_before = self.db_path.stat().st_size if self.db_path.exists() else 0
+        cutoff_ms = now_ms() - 3600_000
+        with self._tx(immediate=True) as conn:
+            row_max_j = conn.execute("SELECT COALESCE(MAX(id), 0) FROM sync_journal").fetchone()
+            max_j = int(row_max_j[0]) if row_max_j else 0
+            trimmed_journal = 0
+            if max_j > max_journal_rows > 0:
+                cur_j = conn.execute("DELETE FROM sync_journal WHERE id <= ?", (max_j - int(max_journal_rows),))
+                trimmed_journal = max(0, int(cur_j.rowcount or 0))
+
+            # Clean expired ephemeral pending_agy_push* entries from schema_meta
+            expired_keys: List[str] = []
+            for r in conn.execute(
+                "SELECT key, value FROM schema_meta WHERE key LIKE 'pending_agy_push%'"
+            ).fetchall():
+                try:
+                    payload = json.loads(str(r["value"] or "{}"))
+                    if int(payload.get("created_at_ms") or 0) < cutoff_ms:
+                        expired_keys.append(str(r["key"]))
+                except json.JSONDecodeError:
+                    expired_keys.append(str(r["key"]))
+            for k in expired_keys:
+                conn.execute("DELETE FROM schema_meta WHERE key = ?", (k,))
+
+            # Realign sqlite_sequence for shared_events if earlier INSERT OR IGNORE churn inflated it
+            max_seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM shared_events").fetchone()
+            max_seq = int(max_seq_row[0]) if max_seq_row else 0
+            seq_before = max_seq
+            has_seq_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+            ).fetchone()
+            if has_seq_tbl:
+                cur_seq_row = conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'shared_events'"
+                ).fetchone()
+                if cur_seq_row is not None:
+                    seq_before = int(cur_seq_row[0] or 0)
+                    if seq_before > max_seq:
+                        conn.execute(
+                            "UPDATE sqlite_sequence SET seq = ? WHERE name = 'shared_events'",
+                            (max_seq,),
+                        )
+            j_cnt = int(conn.execute("SELECT COUNT(*) FROM sync_journal").fetchone()[0])
+
+        conn = self._connect()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.execute("VACUUM;")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        finally:
+            conn.close()
+        bytes_after = self.db_path.stat().st_size if self.db_path.exists() else 0
+        return {
+            "ok": True,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "saved_bytes": max(0, bytes_before - bytes_after),
+            "sqlite_seq_before": seq_before,
+            "sqlite_seq_after": max_seq,
+            "trimmed_journal": trimmed_journal,
+            "journal_rows": j_cnt,
+            "expired_push_tokens_removed": len(expired_keys),
+        }
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:

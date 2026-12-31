@@ -9,11 +9,22 @@ import platform
 import shutil
 import socket
 import subprocess
+import threading
+import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+_GIT_CONTEXT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_GIT_CONTEXT_LOCK = threading.Lock()
+
+
+def clear_git_context_cache() -> None:
+    """Clear the in-process Git metadata TTL cache."""
+    with _GIT_CONTEXT_LOCK:
+        _GIT_CONTEXT_CACHE.clear()
 
 
 def _expand(path_str: str) -> Path:
@@ -57,12 +68,23 @@ def normalize_git_remote(url: str) -> str:
     return u.lower()
 
 
-def detect_git_context(workspace_path: str) -> Dict[str, Any]:
+def detect_git_context(
+    workspace_path: str,
+    use_cache: bool = True,
+    ttl_sec: float = 45.0,
+) -> Dict[str, Any]:
     """Best-effort fast Git metadata probe (branch, head SHA, dirty count, repo fingerprint)."""
     norm = normalize_workspace_path(workspace_path)
     empty = {"repo_fingerprint": "", "git_branch": "", "git_sha": "", "git_dirty": 0}
     if not norm or not os.path.isdir(norm):
-        return empty
+        return dict(empty)
+
+    now_mono = time.monotonic()
+    if use_cache and ttl_sec > 0:
+        with _GIT_CONTEXT_LOCK:
+            cached = _GIT_CONTEXT_CACHE.get(norm)
+            if cached is not None and (now_mono - cached[0]) < ttl_sec:
+                return dict(cached[1])
 
     def _git(*args: str) -> str:
         try:
@@ -78,7 +100,10 @@ def detect_git_context(workspace_path: str) -> Dict[str, Any]:
 
     top = _git("rev-parse", "--show-toplevel")
     if not top:
-        return empty
+        if use_cache and ttl_sec > 0:
+            with _GIT_CONTEXT_LOCK:
+                _GIT_CONTEXT_CACHE[norm] = (now_mono, dict(empty))
+        return dict(empty)
 
     remote = _git("config", "--get", "remote.origin.url")
     fingerprint = normalize_git_remote(remote)
@@ -93,12 +118,16 @@ def detect_git_context(workspace_path: str) -> Dict[str, Any]:
     sha = _git("rev-parse", "--short=8", "HEAD")
     porcelain = _git("status", "--porcelain")
     dirty = len([ln for ln in porcelain.splitlines() if ln.strip()]) if porcelain else 0
-    return {
+    result = {
         "repo_fingerprint": fingerprint,
         "git_branch": branch,
         "git_sha": sha,
         "git_dirty": dirty,
     }
+    if use_cache and ttl_sec > 0:
+        with _GIT_CONTEXT_LOCK:
+            _GIT_CONTEXT_CACHE[norm] = (now_mono, dict(result))
+    return result
 
 
 def find_executable(

@@ -55,11 +55,11 @@
   - **智能项目合并**：自动读取 Codex（`projects`/`project_roots` + 官方 `project/create`）与 Antigravity（`project_id` + 工作区目录），按**相同文件夹**、**相同 Git 仓库**或**相同项目名称**自动合并为共享项目（并支持跨 MBP ⇄ Mac mini 同步）：
     - **同目录不同名称**：合并为一个共享项目，并用各自小图标**分别展示两款软件中的不同名字**；
     - **同名称（即使路径不同）**：自动合并为同一个共享项目，**直接展示那一个相同的名称**并关联全部目录。
-  - **清爽缩略图标（告别粗糙圆球）**：Session Bridge 控制台内全部采用精致的定制 **Codex** 与 **Antigravity** 矢量小图标（SVG），双端均有编辑或合并时自动并排展示**双图标**；原生软件侧边栏标题采用极简清爽的 `[Codex]`、`[AGY]` 微标，一旦双端都有编辑记录即自动联动升级为 **`[Codex·AGY]`**！
-- **原生会话窗口直接同步（`v0.2.0`）**：
-  - **同步到 Codex 原生会话（默认开启 · 零 Token）**：当 Antigravity（或另一台 Mac 上的 Codex）完成一轮回复且本机配对的 Codex 线程空闲时，Bridge 按 Codex 官方 rollout 格式追加标准轮次记录并调用 `codex app-server` 的 `thread/resume`，由 **Codex 自己的投影器** 自动生成 `thread_history_1.sqlite` 索引。你在 Codex Desktop/CLI 中打开该会话即可**直接看到带 `[Antigravity · @MacBook Pro · #短ID]` 徽章的原生聊天气泡**，并且模型已自带完整记忆，可直接接着往下聊（不改写 Codex SQLite、无回环重复、无重复注入；若 Codex 正在运行持有写锁，则安全延后并在下一次发消息时通过 `UserPromptSubmit` 自动注入上下文）。
-  - **同步到 Antigravity 原生会话（内联完整卡片 + 可选零 Token 实时推送）**：严格不篡改 Antigravity 私有 Protobuf `.db`；`SessionStart` 与 `PreInvocation` 会通过 `systemMessage.metadata.user_markdown` 在 Antigravity 聊天画布内联渲染完整的 `` `Codex` `` 同步对话卡片（包含完整用户提问、Codex 回复、修改文件与设备/Git 标识），同时将 `<peer_session_sync>` 持久化到模型上下文中。支持可选开启即时推送（`codex-agy-bridge mirror --agy-live-push on`）：通过 Sidecar `agentapi send-message --as-user` 触发 `PreInvocation` 零 Token 短路（`terminationBehavior: "terminate"`），空闲时实时把 Codex 新消息推入 Antigravity 聊天流。
-- **零运行时依赖**：核心引擎 100% 基于 Python 3.9+ 标准库（`/usr/bin/python3`），前端控制台已预编译为单文件 `ui/app.html`，用户安装使用无需 `pip install` 或 Node.js，在受限 GUI/Sidecar `PATH` 环境下依然稳健运行。
+  - **本机真实软件图标 + 极简外源微标**：Session Bridge 控制台运行时自动提取本机已安装的 **Codex** 与 **Antigravity** 真实软件图标（带 MIT 矢量 SVG 兜底，双端均有编辑时并排展示**双图标**）；原生软件侧边栏对本端原生会话保持零前缀干净标题，仅对跨软件同步会话标示极简符号（Antigravity 中来自 Codex 标 `❖`，Codex 中来自 Antigravity 标 `✦`，双端共同编辑自动升级为 **`⇄`**）。
+- **原生会话窗口直接同步与严格时间序穿插（`v0.2.0`）**：
+  - **同步到 Codex 原生会话（按真实发生时间穿插 · 零 Token）**：当 Antigravity（或另一台 Mac 上的 Codex）完成回复且本机配对的 Codex 线程空闲时，Bridge 将标准轮次记录精准**按发生时间顺序插入对应轮次边界**（而非简单堆在最底部），同步对齐历史时间戳（`created_at`/`updated_at`/`recency_at`）并调用 `codex app-server` 的 `thread/resume` 自动重建投影。若当前 Codex 标签页正持有写锁则安全延后，空闲后自动重排自愈。
+  - **同步到 Antigravity 原生会话（原生多轮对话气泡 + 零蓝点静默更新模式）**：通过零 Token `CreateConversation` + `PreInvocation` 短路一次性渲染真实交替的「用户提问 ⇄ 折叠工具/阶段进度 `<details>` ⇄ 助手最终回答」原生多轮对话，并提供三档后台策略（默认 `initial_only` 首次填充后静默同步、彻底告别频繁蓝点打扰，也可切换 `always` 实时推送或 `off`）。
+- **低内存增量引擎与零运行时依赖**：100% 基于 Python 3.9+ 标准库（`/usr/bin/python3`）+ 单文件预编译前端 `ui/app.html`。采用 O(1) 序号探针、SQLite JSON 瘦身投影、写入前判重与 Sidecar 代码热重载（及 `doctor --compact` 一键紧缩），即使面对 20 万条工具记录的超长会话也能保持极低内存与毫秒级轮询。
 - **双端硬拦截排他锁（仿 Codex SSH 锁并修复僵尸锁痛点）**：
   - **Antigravity 侧**：`PreInvocation` Hook 在冲突时返回 `terminationBehavior: "terminate"` 直接阻断调用。
   - **Codex 侧**：`UserPromptSubmit` Hook 在冲突时返回 `decision: "block"` 硬阻断，放行时自动补全任何尚未镜像的增量上下文。
@@ -144,7 +144,7 @@ cd codex-agy-bridge
 ## 常用命令速查
 
 ```bash
-./bin/codex-agy-bridge doctor                                           # 环境与服务体检
+./bin/codex-agy-bridge doctor [--compact]                               # 环境与服务体检（--compact 一键紧缩数据库并清理旧锁）
 ./bin/codex-agy-bridge list [--workspace /path/to/repo] [-q 关键词]      # 查看共享与单端会话
 ./bin/codex-agy-bridge bind --codex <thread_id> --agy <conv_id>         # 绑定双端会话
 ./bin/codex-agy-bridge timeline --shared-id <shared_id>                 # 查看带来源徽章的合流记录

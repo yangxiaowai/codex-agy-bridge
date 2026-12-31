@@ -67,10 +67,16 @@ class TestDaemonMcpAndInstaller(unittest.TestCase):
             self._http("GET", "/api/health", auth=False)
         self.assertEqual(ctx.exception.code, 401)
 
-        # 3. Authorized health & bind & lock workflow
+        # 3. Authorized health & compact & bind & lock workflow
         status, raw = self._http("GET", "/api/health")
         self.assertEqual(status, 200)
-        self.assertTrue(json.loads(raw)["ok"])
+        health_obj = json.loads(raw)
+        self.assertTrue(health_obj["ok"])
+        self.assertTrue(bool(health_obj.get("code_fingerprint")))
+
+        c_status, c_raw = self._http("POST", "/api/compact", body={"max_journal_rows": 500})
+        self.assertEqual(c_status, 200)
+        self.assertTrue(json.loads(c_raw)["ok"])
 
         _, bind_raw = self._http(
             "POST",
@@ -249,7 +255,16 @@ class TestDaemonMcpAndInstaller(unittest.TestCase):
         plugin_dir = self.config.agy_config_home / "plugins" / "codex-agy-bridge"
         self.assertTrue((plugin_dir / "plugin.json").is_file())
         self.assertTrue((plugin_dir / "ui" / "app.html").is_file())
-        self.assertTrue((plugin_dir / "sidecars" / "bridge-daemon" / "sidecar.json").is_file())
+        sidecar_dir = plugin_dir / "sidecars" / "bridge-daemon"
+        self.assertTrue((sidecar_dir / "sidecar.json").is_file())
+        ino_plugin_before = plugin_dir.stat().st_ino
+        ino_sidecar_before = sidecar_dir.stat().st_ino
+
+        # Re-installing must preserve directory inodes so running Sidecar cwd stays valid
+        ag_res2 = install_antigravity_plugin(self.config, source_root=repo_root(), dev_symlink=False)
+        self.assertTrue(ag_res2["ok"])
+        self.assertEqual(plugin_dir.stat().st_ino, ino_plugin_before)
+        self.assertEqual(sidecar_dir.stat().st_ino, ino_sidecar_before)
 
         # Install Codex integration twice (idempotency check!)
         cx_res1 = install_codex_integration(self.config, install_root=plugin_dir)
@@ -281,6 +296,86 @@ class TestDaemonMcpAndInstaller(unittest.TestCase):
         after_toml = (self.config.codex_home / "config.toml").read_text(encoding="utf-8")
         self.assertNotIn(TOML_BEGIN, after_toml)
         self.assertIn("hooks = true", after_toml)
+
+    def test_slim_codex_harvest_and_agy_stat_cache(self) -> None:
+        import sqlite3
+
+        self.config.codex_home.mkdir(parents=True, exist_ok=True)
+        hdb = self.config.codex_history_db
+        conn = sqlite3.connect(str(hdb))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE thread_turns (
+                    thread_id TEXT, turn_id TEXT, status TEXT, final_agent_item_id TEXT
+                );
+                CREATE TABLE thread_items (
+                    thread_id TEXT, turn_id TEXT, item_id TEXT,
+                    rollout_ordinal INTEGER, created_at_ms INTEGER,
+                    item_type TEXT, item_json TEXT
+                );
+                """
+            )
+            tid = "cx-huge-1"
+            conn.execute(
+                "INSERT INTO thread_turns VALUES (?, 't1', 'completed', 'm-final')",
+                (tid,),
+            )
+            conn.execute(
+                "INSERT INTO thread_items VALUES (?, 't1', 'u1', 1, 1700000001000, 'userMessage', ?)",
+                (tid, json.dumps({"content": [{"type": "text", "text": "Profile daemon memory"}]})),
+            )
+            conn.execute(
+                "INSERT INTO thread_items VALUES (?, 't1', 'r1', 2, 1700000001500, 'reasoning', ?)",
+                (tid, json.dumps({"summary": "internal chain"})),
+            )
+            huge_stdout = "X" * 120_000
+            conn.execute(
+                "INSERT INTO thread_items VALUES (?, 't1', 'c1', 3, 1700000002000, 'commandExecution', ?)",
+                (
+                    tid,
+                    json.dumps(
+                        {
+                            "command": "/bin/zsh -lc 'pytest -q'",
+                            "exitCode": 0,
+                            "durationMs": 420,
+                            "aggregatedOutput": huge_stdout,
+                        }
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO thread_items VALUES (?, 't1', 'm-final', 4, 1700000003000, 'agentMessage', ?)",
+                (tid, json.dumps({"text": "All tests green."})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        evs1 = self.engine.codex.read_thread_events(tid)
+        self.assertEqual([e["role"] for e in evs1], ["user", "tool_summary", "assistant"])
+        self.assertIn("pytest -q", evs1[1]["content_md"])
+        self.assertNotIn("XXXX", evs1[1]["content_md"])
+        # Second read hits O(1) ordinal cache and returns independent copy
+        evs2 = self.engine.codex.read_thread_events(tid)
+        self.assertEqual(evs1, evs2)
+
+        # Antigravity transcript stat cache
+        cid = "ag-cache-1"
+        tdir = self.config.agy_brain_dir / cid / ".system_generated" / "logs"
+        tdir.mkdir(parents=True, exist_ok=True)
+        tp = tdir / "transcript.jsonl"
+        tp.write_text(
+            json.dumps({"type": "USER_INPUT", "step_index": 0, "content": "Hi AGY", "created_at": "2026-12-30T10:00:00Z"})
+            + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "step_index": 1, "content": "Hello!", "model": "gemini", "created_at": "2026-12-30T10:00:02Z"})
+            + "\n",
+            encoding="utf-8",
+        )
+        ag_ev1 = self.engine.agy.read_conversation_events(cid)
+        self.assertEqual(len(ag_ev1), 2)
+        ag_ev2 = self.engine.agy.read_conversation_events(cid)
+        self.assertEqual(ag_ev1, ag_ev2)
 
 
 if __name__ == "__main__":

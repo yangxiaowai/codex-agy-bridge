@@ -14,13 +14,16 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import APP_NAME, __version__
 from .config import BridgeConfig
-from .daemon import DaemonClient, _find_ui_html
+from .daemon import DaemonClient, _find_ui_html, compute_code_fingerprint
+from .locks import is_pid_alive
 
 TOML_BEGIN = "# >>> codex-agy-bridge managed block >>>"
 TOML_END = "# <<< codex-agy-bridge managed block <<<"
@@ -43,26 +46,91 @@ def _backup_file(path: Path) -> Optional[Path]:
     return backup
 
 
+def _sync_dir_in_place(src_dir: Path, dst_dir: Path) -> None:
+    """Sync directory contents while preserving existing directory inodes (keeps Sidecar cwd valid)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    skip_names = {"__pycache__", ".DS_Store"}
+    src_entries = {p.name: p for p in src_dir.iterdir() if p.name not in skip_names and not p.name.endswith(".pyc")}
+
+    for existing in list(dst_dir.iterdir()):
+        if existing.name not in src_entries:
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink()
+
+    for name, sp in src_entries.items():
+        dp = dst_dir / name
+        if sp.is_dir() and not sp.is_symlink():
+            if dp.exists() and (dp.is_symlink() or not dp.is_dir()):
+                dp.unlink()
+            _sync_dir_in_place(sp, dp)
+        else:
+            if dp.is_dir() and not dp.is_symlink():
+                shutil.rmtree(dp)
+            shutil.copy2(sp, dp)
+
+
 def _copy_plugin_tree(src: Path, dst: Path) -> None:
-    """Copy only runtime plugin assets (skip .git, ui-src/node_modules, tests, __pycache__)."""
-    if dst.is_symlink():
+    """Copy only runtime plugin assets while preserving Sidecar working-directory inodes."""
+    if dst.is_symlink() or dst.is_file():
         dst.unlink()
-    elif dst.exists():
-        shutil.rmtree(dst)
     dst.mkdir(parents=True, exist_ok=True)
 
     keep_files = ("plugin.json", "mcp_config.json", "hooks.json", "README.md", "LICENSE")
+    keep_dirs = ("src", "bin", "ui", "rules", "skills", "sidecars", "assets")
+    allowed_top = set(keep_files) | set(keep_dirs)
+
+    for existing in list(dst.iterdir()):
+        if existing.name not in allowed_top:
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink()
+
     for fname in keep_files:
         s = src / fname
         if s.is_file():
             shutil.copy2(s, dst / fname)
 
-    keep_dirs = ("src", "bin", "ui", "rules", "skills", "sidecars", "assets")
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
     for dname in keep_dirs:
         s = src / dname
         if s.is_dir():
-            shutil.copytree(s, dst / dname, ignore=ignore)
+            _sync_dir_in_place(s, dst / dname)
+
+
+def reload_running_daemon(
+    config: BridgeConfig,
+    expected_pkg_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Gracefully reload any running BridgeDaemon so newly installed plugin code takes effect immediately."""
+    client = DaemonClient(config)
+    info = client._load_runtime()
+    if not info:
+        return {"reloaded": False, "reason": "daemon_not_running"}
+
+    old_pid = int(info.get("pid") or 0)
+    target_fp = compute_code_fingerprint(expected_pkg_dir)
+    if info.get("code_fingerprint") and info.get("code_fingerprint") == target_fp:
+        return {"reloaded": False, "reason": "already_up_to_date", "pid": old_pid, "code_fingerprint": target_fp}
+
+    res = client.request("POST", "/api/reload", body={}, timeout=2.0)
+    if res and res.get("reloading"):
+        return {"reloaded": True, "via": "api_reload", "old_pid": old_pid, "target_fingerprint": target_fp}
+
+    # Older pre-0.2.1 daemons lack /api/reload: send SIGTERM so BridgeDaemon stops cleanly
+    # and Antigravity Sidecar (restart_policy="always") immediately respawns the fresh binary.
+    if old_pid > 0 and is_pid_alive(old_pid):
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+            for _ in range(15):
+                time.sleep(0.1)
+                if not is_pid_alive(old_pid):
+                    break
+            return {"reloaded": True, "via": "sigterm_sidecar_respawn", "old_pid": old_pid, "target_fingerprint": target_fp}
+        except OSError as exc:
+            return {"reloaded": False, "reason": str(exc), "old_pid": old_pid}
+    return {"reloaded": False, "reason": "no_live_pid"}
 
 
 def install_antigravity_plugin(
@@ -94,10 +162,14 @@ def install_antigravity_plugin(
     else:
         _copy_plugin_tree(src, target)
 
+    installed_pkg = (src if dev_symlink else target) / "src" / "codex_agy_bridge"
+    daemon_reload = reload_running_daemon(config, expected_pkg_dir=installed_pkg)
+
     return {
         "ok": True,
         "mode": "symlink" if dev_symlink else "copy",
         "target": str(target),
+        "daemon_reload": daemon_reload,
         "note": (
             "Antigravity discovers ~/.gemini/config/plugins/codex-agy-bridge automatically. "
             "Open Plugins > Installed in Antigravity App to verify the plugin & Sidecar are enabled."

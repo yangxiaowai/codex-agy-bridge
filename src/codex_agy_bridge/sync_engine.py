@@ -1785,6 +1785,8 @@ class SyncEngine:
                 self.store.archive_shared_session(s["shared_id"], archived=True)
                 shared_archived += 1
 
+        stale_locks_removed = self.locks.cleanup_stale_lock_files()
+
         return {
             "ok": len(errors) == 0,
             "dry_run": False,
@@ -1795,6 +1797,7 @@ class SyncEngine:
                 "codex_duplicates_deleted": len(deleted_cx_ids),
                 "agy_duplicates_deleted": len(deleted_ag_ids),
                 "shared_archived": shared_archived,
+                "stale_locks_removed": stale_locks_removed,
                 "errors": len(errors),
             },
             "errors": errors[:20],

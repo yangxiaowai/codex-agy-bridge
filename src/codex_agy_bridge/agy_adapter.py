@@ -72,6 +72,11 @@ class AgyAdapter:
         self.config = config
         self._live_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._live_cache_ts: float = 0.0
+        self._first_ts_cache: Dict[str, int] = {}
+        self._transcript_events_cache: Dict[
+            tuple[str, int],
+            tuple[int, int, frozenset[str], List[Dict[str, Any]]],
+        ] = {}
 
     def _invalidate_live_cache(self) -> None:
         self._live_cache = None
@@ -698,7 +703,10 @@ class AgyAdapter:
         return None
 
     def _first_transcript_timestamp_ms(self, conversation_id: str) -> int:
-        """Read the earliest valid step timestamp from the head of transcript.jsonl (fast bounded scan)."""
+        """Read the earliest valid step timestamp from the head of transcript.jsonl (cached)."""
+        cached = self._first_ts_cache.get(conversation_id)
+        if cached is not None and cached > 0:
+            return cached
         tpath = self.transcript_path(conversation_id)
         if tpath is None:
             return 0
@@ -720,6 +728,7 @@ class AgyAdapter:
                         continue
                     ts = _iso_to_ms(obj.get("created_at"))
                     if ts > 0:
+                        self._first_ts_cache[conversation_id] = ts
                         return ts
         except OSError:
             pass
@@ -735,6 +744,25 @@ class AgyAdapter:
         """Parse Antigravity transcript.jsonl into normalized chronological bridge events."""
         tpath = Path(explicit_transcript_path) if explicit_transcript_path and os.path.isfile(explicit_transcript_path) else self.transcript_path(conversation_id)
         if tpath is None:
+            return []
+
+        frozen_skips = frozenset(skip_user_hashes) if skip_user_hashes else frozenset()
+        cache_key = (str(tpath), int(limit))
+        st_mtime_ns = 0
+        st_size = 0
+        try:
+            st = tpath.stat()
+            st_mtime_ns = int(st.st_mtime_ns)
+            st_size = int(st.st_size)
+            cached = self._transcript_events_cache.get(cache_key)
+            if (
+                cached is not None
+                and cached[0] == st_mtime_ns
+                and cached[1] == st_size
+                and cached[2] == frozen_skips
+            ):
+                return [dict(ev) for ev in cached[3]]
+        except OSError:
             return []
 
         meta = self.get_conversation_meta(conversation_id)
@@ -885,7 +913,17 @@ class AgyAdapter:
             return []
 
         flush_tools()
-        return events[-limit:]
+        trimmed = events[-limit:]
+        if st_size > 0:
+            if len(self._transcript_events_cache) > 256:
+                self._transcript_events_cache.clear()
+            self._transcript_events_cache[cache_key] = (
+                st_mtime_ns,
+                st_size,
+                frozen_skips,
+                [dict(ev) for ev in trimmed],
+            )
+        return trimmed
 
     @staticmethod
     def _parse_workspace_uris(raw: Any) -> List[str]:

@@ -444,3 +444,44 @@ class LeaseLockManager:
                     actor_native_id=holder_native_id or row["holder_native_id"],
                 )
                 return True
+
+    def cleanup_stale_lock_files(self) -> int:
+        """Remove unused 0-byte .lock files for deleted/non-existent sessions (never unlinks active locks)."""
+        if not self.config.locks_dir.is_dir():
+            return 0
+        conn = self.store._connect()
+        try:
+            active_names = {
+                "".join(c if c.isalnum() or c in "-_" else "_" for c in str(r[0]))
+                for r in conn.execute("SELECT shared_id FROM shared_sessions WHERE archived = 0").fetchall()
+            }
+        finally:
+            conn.close()
+
+        removed = 0
+        for lock_file in self.config.locks_dir.glob("*.lock"):
+            stem = lock_file.stem
+            if stem in active_names:
+                continue
+            fd = -1
+            try:
+                fd = os.open(str(lock_file), os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        lock_file.unlink()
+                        removed += 1
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    # Actively held by another process (e.g. codex-rollout-<id>.lock mid-write); keep!
+                    pass
+            except OSError:
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return removed

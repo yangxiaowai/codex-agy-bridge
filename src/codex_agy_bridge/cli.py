@@ -40,6 +40,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Diagnose local Codex, Antigravity, plugin, device, and daemon status")
+    p_doc.add_argument("--compact", action="store_true", help="Compact bridge.sqlite, realign sequences, and remove stale lock files")
     p_doc.add_argument("--json", action="store_true")
 
     # device
@@ -170,7 +171,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_mir.add_argument("--shared-id", default=None, help="Specific shared_id to mirror (defaults to all pending local sessions)")
     p_mir.add_argument("--push-agy", action="store_true", help="Also push zero-token mirror card into idle local Antigravity chat via Sidecar")
     p_mir.add_argument("--codex-native", choices=["on", "off"], default=None, help="Persistently enable/disable automatic Codex native rollout mirroring")
-    p_mir.add_argument("--agy-live-push", choices=["on", "off"], default=None, help="Persistently enable/disable automatic Sidecar live push into Antigravity")
+    p_mir.add_argument(
+        "--agy-live-push",
+        choices=["on", "off", "initial_only", "always"],
+        default=None,
+        help="Configure Antigravity hydration mode: initial_only (0 blue dots on updates), always (live push), or off",
+    )
 
     # serve
     p_srv = sub.add_parser("serve", help="Run the HTTP/SSE Bridge Daemon & Companion Web UI")
@@ -307,7 +313,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
     if args.cmd == "doctor":
+        compact_res = None
+        if getattr(args, "compact", False):
+            compact_res = DaemonClient(config).request("POST", "/api/compact", body={}, timeout=15.0)
+            if not compact_res:
+                eng_c = SyncEngine(config)
+                db_c = eng_c.store.compact_database()
+                locks_c = eng_c.locks.cleanup_stale_lock_files()
+                compact_res = {"ok": True, **db_c, "stale_locks_removed": locks_c}
         res = run_doctor(config)
+        if compact_res is not None:
+            res["compaction"] = compact_res
         res["device"] = config.get_device_identity()
         res["remote"] = {
             "mode": config.load_remote_config().mode,
@@ -323,9 +339,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  UI Bundle   : {res['ui_bundle'] or 'MISSING'}")
             print(f"  Codex       : bin={res['codex']['binary']} | state_db={res['codex']['state_db_readable']} | hooks={res['codex']['hooks_registered']} | mcp={res['codex']['mcp_registered']}")
             print(f"  Antigravity : agentapi={res['antigravity']['agentapi']} | summaries_db={res['antigravity']['summaries_db_readable']} | plugin={res['antigravity']['plugin_installed']}")
-            print(f"  Native Sync : codex_rollout={'ON' if config.mirror_codex_native else 'OFF'} | agy_in_chat=ON (live_push={'ON' if config.agy_live_push else 'on-next-turn'}) | auto_sync={'ON' if config.auto_sync_enabled else 'OFF'}")
+            print(f"  Native Sync : codex_rollout={'ON' if config.mirror_codex_native else 'OFF'} | agy_in_chat=ON (live_push={config.agy_live_push_mode}) | auto_sync={'ON' if config.auto_sync_enabled else 'OFF'}")
             d = res["daemon"]
-            print(f"  Daemon      : {'ONLINE ' + str((d['info'] or {}).get('port')) if d['online'] else 'offline (hooks use direct SQLite fallback)'}")
+            fp_s = f" (fp={(d['info'] or {}).get('code_fingerprint')})" if (d.get("info") or {}).get("code_fingerprint") else ""
+            print(f"  Daemon      : {'ONLINE ' + str((d['info'] or {}).get('port')) + fp_s if d['online'] else 'offline (hooks use direct SQLite fallback)'}")
+            if compact_res:
+                saved_kb = (int(compact_res.get("saved_bytes") or 0)) / 1024.0
+                after_kb = (int(compact_res.get("bytes_after") or 0)) / 1024.0
+                print(
+                    f"  Compaction  : db={after_kb:.1f} KB (saved {saved_kb:.1f} KB) | "
+                    f"seq={compact_res.get('sqlite_seq_before')}->{compact_res.get('sqlite_seq_after')} | "
+                    f"stale_locks_removed={compact_res.get('stale_locks_removed', 0)}"
+                )
         return 0
 
     if args.cmd == "install":
@@ -561,13 +586,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.codex_native is not None:
                 cur.mirror_codex_native = args.codex_native == "on"
             if args.agy_live_push is not None:
-                cur.agy_live_push = args.agy_live_push == "on"
+                if args.agy_live_push == "off":
+                    cur.agy_live_push_mode = "off"
+                    cur.agy_live_push = False
+                elif args.agy_live_push in ("always", "on"):
+                    cur.agy_live_push_mode = "always"
+                    cur.agy_live_push = True
+                else:
+                    cur.agy_live_push_mode = "initial_only"
+                    cur.agy_live_push = True
             config.save_remote_config(cur)
             _print_json(
                 {
                     "ok": True,
                     "mirror_codex_native": cur.mirror_codex_native,
                     "agy_live_push": cur.agy_live_push,
+                    "agy_live_push_mode": cur.agy_live_push_mode,
                 }
             )
             return 0

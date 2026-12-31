@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -37,6 +38,30 @@ def _find_ui_html() -> Optional[Path]:
         if p.is_file():
             return p
     return None
+
+
+def compute_code_fingerprint(package_dir: Optional[Path] = None) -> str:
+    """Compute a fast stat+content digest across installed Python modules and UI bundle."""
+    pkg = (package_dir or Path(__file__).resolve().parent).resolve()
+    h = hashlib.sha256()
+    try:
+        for py_file in sorted(pkg.glob("*.py")):
+            try:
+                st = py_file.stat()
+                h.update(f"{py_file.name}:{st.st_size}:{int(st.st_mtime_ns)}\n".encode("utf-8"))
+            except OSError:
+                continue
+        ui_candidate = pkg.parent.parent / "ui" / "app.html"
+        if not ui_candidate.is_file():
+            ui_found = _find_ui_html()
+            if ui_found is not None:
+                ui_candidate = ui_found
+        if ui_candidate.is_file():
+            st_u = ui_candidate.stat()
+            h.update(f"ui/app.html:{st_u.st_size}:{int(st_u.st_mtime_ns)}\n".encode("utf-8"))
+    except OSError:
+        return __version__
+    return h.hexdigest()[:16]
 
 
 class SSEBroadcaster:
@@ -98,6 +123,7 @@ class BridgeDaemon:
 
         self.token = secrets.token_hex(24)
         self.started_at_ms = now_ms()
+        self.code_fingerprint = compute_code_fingerprint()
         self.broadcaster = SSEBroadcaster()
         self.enable_bg_sync = enable_bg_sync
         self._httpd: Optional[ThreadingHTTPServer] = None
@@ -106,6 +132,14 @@ class BridgeDaemon:
         self._auto_sync_kick = threading.Event()
         self._auto_sync_running = False
         self._sync_thread: Optional[threading.Thread] = None
+        self._can_exec_reload = False
+        self._reload_requested = False
+        self._entry_script = str(Path(sys.argv[0]).resolve()) if sys.argv and sys.argv[0] else ""
+        self._entry_args = list(sys.argv[1:]) if len(sys.argv) > 1 else []
+        try:
+            self._entry_cwd = os.getcwd()
+        except OSError:
+            self._entry_cwd = ""
 
     def _sync_token(self) -> str:
         return self.config.load_remote_config().sync_token
@@ -252,6 +286,7 @@ class BridgeDaemon:
                             "ok": True,
                             "app": APP_NAME,
                             "version": __version__,
+                            "code_fingerprint": daemon.code_fingerprint,
                             "pid": os.getpid(),
                             "host": daemon.host,
                             "port": daemon.bound_port,
@@ -602,6 +637,29 @@ class BridgeDaemon:
                         self._send_json(HTTPStatus.OK, res)
                         return
 
+                    if path == "/api/compact":
+                        max_j = int(body.get("max_journal_rows") or 1500)
+                        db_res = daemon.engine.store.compact_database(max_journal_rows=max_j)
+                        locks_removed = daemon.engine.locks.cleanup_stale_lock_files()
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, **db_res, "stale_locks_removed": locks_removed},
+                        )
+                        return
+
+                    if path == "/api/reload":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "reloading": True,
+                                "pid": os.getpid(),
+                                "code_fingerprint": daemon.code_fingerprint,
+                            },
+                        )
+                        threading.Timer(0.12, daemon.request_reload).start()
+                        return
+
                     if path == "/api/lock/acquire":
                         res = daemon.engine.locks.acquire(
                             shared_id=str(body["shared_id"]),
@@ -719,9 +777,26 @@ class BridgeDaemon:
     def _bg_sync_loop(self) -> None:
         last_remote_ts = 0.0
         last_auto_ts = 0.0
+        last_code_check_ts = time.monotonic()
+        try:
+            self.engine.locks.cleanup_stale_lock_files()
+        except Exception:
+            pass
         while not self._sync_stop.is_set():
             cfg = self.config.load_remote_config()
             now_mono = time.monotonic()
+
+            # 0. Automatic hot-reload check when installed plugin files change on disk
+            if (
+                self._can_exec_reload
+                and not self._auto_sync_running
+                and (now_mono - last_code_check_ts >= 12.0)
+            ):
+                last_code_check_ts = now_mono
+                cur_fp = compute_code_fingerprint()
+                if cur_fp and self.code_fingerprint and cur_fp != self.code_fingerprint:
+                    self.request_reload()
+                    return
 
             # 1. Cross-device Hub/Folder background sync
             remote_interval = max(1.0, float(cfg.sync_interval_sec or 5.0))
@@ -800,6 +875,7 @@ class BridgeDaemon:
             "url": f"http://127.0.0.1:{self.bound_port}",
             "token": self.token,
             "version": __version__,
+            "code_fingerprint": self.code_fingerprint,
             "has_agy_ls": self.engine.agy.has_ls_credentials,
             "remote_mode": remote.mode,
             "device": self.engine.store.device,
@@ -839,7 +915,14 @@ class BridgeDaemon:
             self._httpd = None
         self._remove_runtime_file()
 
+    def request_reload(self) -> None:
+        """Stop the HTTP server cleanly and request an in-place exec reload (if running as main server)."""
+        if self._can_exec_reload:
+            self._reload_requested = True
+        threading.Thread(target=self.stop, daemon=True).start()
+
     def serve_forever(self) -> None:
+        self._can_exec_reload = True
         self._httpd = ThreadingHTTPServer((self.host, self.port), self._make_handler())
         self._httpd.daemon_threads = True
         self._write_runtime_file()
@@ -861,6 +944,17 @@ class BridgeDaemon:
         finally:
             self._sync_stop.set()
             self._remove_runtime_file()
+
+        if self._reload_requested and self._entry_script and os.path.isfile(self._entry_script):
+            try:
+                if self._entry_cwd and os.path.isdir(self._entry_cwd):
+                    os.chdir(self._entry_cwd)
+                sys.stderr.write(f"[{APP_NAME}] Hot-reloading updated bridge-daemon code in place...\n")
+                sys.stderr.flush()
+                os.execv(sys.executable, [sys.executable, self._entry_script, *self._entry_args])
+            except OSError:
+                # Fall back to clean exit 0 so Antigravity Sidecar (restart_policy=always) respawns it
+                pass
 
 
 class DaemonClient:

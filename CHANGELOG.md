@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **Incremental Slim-JSON Harvesting, Zero-Waste SQLite Ledger, Sidecar Hot-Reload & Rich Console UX**:
+  - Reduced `bridge-daemon` peak RSS memory by **35×** (from ~2.05 GB to ~58 MB) and warm 84-binding harvest latency by **54×** (~74 ms) via O(1) rightmost ordinal B-tree probes, recent-turn window bounding, SQLite `json_object`/`json_extract` slim tool projection, `AgyAdapter` `transcript.jsonl` `(mtime_ns, size)` caching, and a 45 s `detect_git_context()` TTL cache (~16 ms `list_projects`).
+  - Eliminated `sqlite_sequence` and Lamport clock write amplification on idle Auto-Sync / Hub-Spoke sweeps by pre-filtering known `dedup_key`s in `BridgeStore.append_events()` and `merge_sync_snapshot()` and adding a dirty-check fast path to `upsert_shared_project()`, plus bounded `sync_journal` auto-pruning, `BridgeStore.compact_database()`, `LeaseLockManager.cleanup_stale_lock_files()`, and `codex-agy-bridge doctor --compact`.
+  - Added `code_fingerprint` tracking, inode-preserving plugin directory sync, `POST /api/reload` in-place `os.execv` hot-reload, automatic disk code-change detection, and seamless `install` daemon reload handover.
+  - Upgraded the Session Bridge Console UI (`ui-src/` → `ui/app.html`): restored real Codex/Antigravity single & dual origin icons and pending/deferred badges inside **Projects** cards, eliminated scroll-position jumps and `<details>` collapses during background refreshes, added safe zero-dependency Markdown + collapsible execution rendering with accessible code/message copy buttons and live status feedback, one-click `codex resume <id>` copy on peer pills, one-click `⇄ Mirror` sync/repair, Codex writer-lock status banner, and `/` / `Cmd+K` search focus shortcuts.
 - **MCP 2025-03-26 `ToolAnnotations` & Full 18-Tool Protocol Coverage**:
   - Added explicit boolean `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and single-line descriptions to all 18 tools in `mcp_server.py` for full MCP spec & OpenAI/Codex/Antigravity directory compliance.
   - Added end-to-end JSON-RPC `tools/list` + `tools/call` test coverage across all 18 MCP tools in `tests/test_daemon_mcp_installer.py` and added the `M8ven Verified` badge to `README.md` and `docs/README_ZH.md`.
