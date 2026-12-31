@@ -589,6 +589,27 @@ class CodexAdapter:
         finally:
             conn.close()
 
+    def get_all_in_progress_thread_ids(self) -> set[str]:
+        """Return all Codex thread_ids with an actively executing `inProgress` turn in one O(1) query."""
+        conn = _open_ro_sqlite(self.config.codex_history_db)
+        if conn is None:
+            return set()
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "thread_turns" not in tables:
+                return set()
+            rows = conn.execute(
+                "SELECT DISTINCT thread_id FROM thread_turns WHERE status = 'inProgress'"
+            ).fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+        except sqlite3.Error:
+            return set()
+        finally:
+            conn.close()
+
     def _read_from_history_db(
         self,
         thread_id: str,

@@ -431,7 +431,22 @@ class AgyAdapter:
     # Active State Detection (Live API + Summaries DB + Presence Lock)
     # ------------------------------------------------------------------
 
-    def is_conversation_running(self, conversation_id: str) -> Optional[bool]:
+    def is_conversation_running(self, conversation_id: str, use_cache: bool = True) -> Optional[bool]:
+        # Fast path: reuse recent batch ListConversations cache (<5s TTL) to avoid N+1 GetConversation RPCs!
+        if (
+            use_cache
+            and self._live_cache is not None
+            and (time.monotonic() - self._live_cache_ts) < 5.0
+            and conversation_id in self._live_cache
+        ):
+            cached_st = self._live_cache[conversation_id].get("state")
+            if isinstance(cached_st, dict):
+                run_state = str(cached_st.get("runState") or "")
+                if run_state == "RUN_STATE_RUNNING":
+                    return True
+                if run_state in ("RUN_STATE_IDLE", "RUN_STATE_CANCELLING"):
+                    return False
+
         live = self.get_live_conversation(conversation_id)
         if live and isinstance(live.get("state"), dict):
             run_state = str(live["state"].get("runState") or "")

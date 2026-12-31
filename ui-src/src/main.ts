@@ -20,6 +20,19 @@ interface Binding {
   unsynced_peer_events?: number;
   sync_state?: 'in_sync' | 'behind';
   native_active?: boolean;
+  turn_running?: boolean;
+  writer_locked?: boolean;
+}
+
+interface QueueItem {
+  id: number;
+  shared_id: string;
+  target_app: AppKind;
+  sender_app?: string;
+  message_text: string;
+  status: string;
+  error_text?: string;
+  created_at_ms: number;
 }
 
 interface LockInfo {
@@ -224,6 +237,15 @@ async function callBackend(tool: string, args: Record<string, unknown> = {}): Pr
     return r.json();
   }
   if (tool === 'bridge_queue_message') {
+    const act = String(args.action || 'enqueue');
+    if (act === 'drain') {
+      const r = await fetch('/api/queue/drain', { method: 'POST', headers, body: JSON.stringify(args) });
+      return r.json();
+    }
+    if (act === 'cancel') {
+      const r = await fetch('/api/queue/cancel', { method: 'POST', headers, body: JSON.stringify(args) });
+      return r.json();
+    }
     const r = await fetch('/api/queue', { method: 'POST', headers, body: JSON.stringify(args) });
     return r.json();
   }
@@ -312,6 +334,12 @@ let autoSyncState: AutoSyncStatus = { enabled: false, running: false, interval_s
 let selection: Selection | null = null;
 let targetApp: AppKind = 'codex';
 let lastTimelineEvents: BridgeEvent[] = [];
+let prependedOlderEvents: BridgeEvent[] = [];
+let hasOlderTimelineEvents = false;
+let oldestLoadedSeq = 0;
+let timelineFilterTerm = '';
+let chatOnlyMode = false;
+let currentDetailSession: Record<string, any> = {};
 let lastTimelineTitle = '';
 let lastSelectedKey = '';
 let lastTimelineFingerprint = '';
@@ -413,16 +441,19 @@ function buildProjectSessionButton(entry: ProjectSessionItem): HTMLButtonElement
     titleWrap.appendChild(createOriginIcons(apps.length > 0 ? apps : ['codex', 'antigravity'], true));
     titleWrap.appendChild(el('span', 'card-title', cleanDisplayTitle(s.title)));
     top.appendChild(titleWrap);
-    const codexWriterActive = s.bindings.some((b) => b.app_kind === 'codex' && b.native_active);
+    const codexRunning = s.bindings.some((b) => b.app_kind === 'codex' && b.turn_running);
+    const codexTabOpen = s.bindings.some((b) => b.app_kind === 'codex' && b.writer_locked && !b.turn_running);
+    const behindCount = s.bindings.reduce((acc, b) => acc + Number(b.unsynced_peer_events || 0), 0);
     if (s.lock?.locked && s.lock.lease) {
       const who = s.lock.lease.holder_app === 'codex' ? 'Codex' : 'AGY';
       top.appendChild(el('span', 'pill pill-locked', `🔒 ${who}`));
-    } else if (codexWriterActive) {
-      top.appendChild(el('span', 'pill pill-locked', 'Codex Active'));
+    } else if (codexRunning) {
+      top.appendChild(el('span', 'pill pill-locked', '🔒 Codex'));
+    } else if (codexTabOpen && behindCount > 0) {
+      top.appendChild(el('span', 'pill pill-muted', 'Tab Open'));
     }
     btn.appendChild(top);
 
-    const behindCount = s.bindings.reduce((acc, b) => acc + Number(b.unsynced_peer_events || 0), 0);
     const meta = el('div', 'card-meta');
     meta.appendChild(el('span', 'pill pill-muted', `Synced · ${s.bindings.length}`));
     if (behindCount > 0) {
@@ -430,9 +461,12 @@ function buildProjectSessionButton(entry: ProjectSessionItem): HTMLButtonElement
         el(
           'span',
           'pill pill-behind',
-          codexWriterActive ? `↻ ${behindCount} deferred` : `↻ ${behindCount} pending`,
+          codexTabOpen ? `↻ ${behindCount} on tab switch` : `↻ ${behindCount} pending`,
         ),
       );
+    }
+    if ((s.pending_queue_count || 0) > 0) {
+      meta.appendChild(el('span', 'pill pill-locked', `⏳ ${s.pending_queue_count} queued`));
     }
     meta.appendChild(el('span', '', relTime(s.updated_at_ms)));
     btn.appendChild(meta);
@@ -479,6 +513,10 @@ const detailPeersEl = $<HTMLDivElement>('detail-peers');
 const lockBarEl = $<HTMLDivElement>('lock-bar');
 const lockTextEl = $<HTMLSpanElement>('lock-text');
 const lockActionsEl = $<HTMLDivElement>('lock-actions');
+const queueStripEl = $<HTMLDivElement>('queue-strip');
+const timelineFilterInputEl = $<HTMLInputElement>('timeline-filter-input');
+const chatOnlyBtn = $<HTMLButtonElement>('btn-chat-only');
+const exportMdBtn = $<HTMLButtonElement>('btn-export-md');
 const timelineEl = $<HTMLDivElement>('timeline');
 const promptInput = $<HTMLTextAreaElement>('prompt-input');
 const dockFeedback = $<HTMLParagraphElement>('dock-feedback');
@@ -504,8 +542,15 @@ const hideTinyBtn = $<HTMLButtonElement>('btn-hide-tiny');
 // Utilities
 // ------------------------------------------------------------------
 
+const UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function shortId(id: string): string {
-  return id ? id.slice(0, 8) : 'unknown';
+  if (!id) return 'unknown';
+  const s = id.trim();
+  if (s.length === 36 && UUID_V7_RE.test(s)) {
+    return `${s.slice(0, 4)}-${s.slice(-4)}`;
+  }
+  return s.slice(0, 8);
 }
 
 function baseName(p: string): string {
@@ -1282,6 +1327,9 @@ async function selectSession(sel: Selection): Promise<void> {
   lastSelectedKey = nextKey;
   if (isUserSwitch) {
     lastTimelineFingerprint = '';
+    prependedOlderEvents = [];
+    hasOlderTimelineEvents = false;
+    oldestLoadedSeq = 0;
   }
   workspaceEl.classList.add('has-selection');
   emptyStageEl.classList.add('hidden');
@@ -1311,11 +1359,111 @@ async function selectSession(sel: Selection): Promise<void> {
   renderDetail(data, isUserSwitch);
 }
 
+function mergeUniqueEvents(older: BridgeEvent[], latest: BridgeEvent[]): BridgeEvent[] {
+  if (older.length === 0) return latest;
+  const seen = new Set<number>(latest.map((e) => e.seq));
+  const prefix = older.filter((e) => !seen.has(e.seq));
+  return [...prefix, ...latest];
+}
+
+async function loadOlderTurns(): Promise<void> {
+  if (!selection || selection.mode !== 'shared' || oldestLoadedSeq <= 1) return;
+  const prevHeight = timelineEl.scrollHeight;
+  const prevScroll = timelineEl.scrollTop;
+  const res = await callBackend('bridge_read_timeline', {
+    shared_id: selection.sharedId,
+    before_seq: oldestLoadedSeq,
+    limit: 80,
+  });
+  if (!res?.ok) {
+    showToast(res?.error || 'Could not load earlier turns');
+    return;
+  }
+  const olderBatch = (res.events || []) as BridgeEvent[];
+  if (olderBatch.length === 0) {
+    hasOlderTimelineEvents = false;
+    lastTimelineFingerprint = '';
+    renderTimelineCards(false);
+    return;
+  }
+  prependedOlderEvents = mergeUniqueEvents(olderBatch, prependedOlderEvents);
+  const allCombined = mergeUniqueEvents(prependedOlderEvents, lastTimelineEvents);
+  oldestLoadedSeq = Math.min(...allCombined.map((e) => e.seq));
+  hasOlderTimelineEvents = Boolean(res.has_older) && oldestLoadedSeq > 1;
+  lastTimelineFingerprint = '';
+  renderTimelineCards(false);
+  // Preserve exact reading viewport offset after prepending older turns above!
+  const addedHeight = timelineEl.scrollHeight - prevHeight;
+  timelineEl.scrollTop = Math.max(0, prevScroll + addedHeight);
+}
+
+function renderQueueStrip(sharedId: string, queueItems: QueueItem[]): void {
+  queueStripEl.replaceChildren();
+  if (!sharedId || queueItems.length === 0) {
+    queueStripEl.classList.add('hidden');
+    return;
+  }
+  queueStripEl.classList.remove('hidden');
+
+  const head = el('div', 'queue-strip-head');
+  head.appendChild(el('span', 'queue-strip-title', `⏳ ${queueItems.length} Queued Follow-Up Message${queueItems.length === 1 ? '' : 's'}`));
+  const drainBtn = el('button', 'btn btn-subtle btn-xs', 'Send All Now');
+  drainBtn.type = 'button';
+  drainBtn.addEventListener('click', async () => {
+    drainBtn.disabled = true;
+    try {
+      const res = await callBackend('bridge_queue_message', { action: 'drain', shared_id: sharedId });
+      const cnt = Number(res?.dispatched_count || 0);
+      showToast(cnt > 0 ? `Dispatched ${cnt} queued message(s)` : 'Session still busy or waiting for target runtime');
+      await refreshAll();
+    } finally {
+      drainBtn.disabled = false;
+    }
+  });
+  head.appendChild(drainBtn);
+  queueStripEl.appendChild(head);
+
+  for (const q of queueItems) {
+    const row = el('div', 'queue-item-row');
+    row.appendChild(createAppSvgIcon(q.target_app, true));
+    const txt = el('span', 'queue-item-text', q.message_text);
+    txt.title = q.message_text;
+    row.appendChild(txt);
+    if (q.error_text) {
+      const errBadge = el('span', 'pill pill-behind', 'Deferred');
+      errBadge.title = q.error_text;
+      row.appendChild(errBadge);
+    }
+    const cancelBtn = el('button', 'btn btn-ghost btn-xs', '✕');
+    cancelBtn.type = 'button';
+    cancelBtn.setAttribute('aria-label', `Cancel queued message #${q.id}`);
+    cancelBtn.title = 'Remove from queue';
+    cancelBtn.addEventListener('click', async () => {
+      cancelBtn.disabled = true;
+      try {
+        await callBackend('bridge_queue_message', { action: 'cancel', queue_id: q.id });
+        showToast('Removed queued message');
+        await refreshAll();
+      } finally {
+        cancelBtn.disabled = false;
+      }
+    });
+    row.appendChild(cancelBtn);
+    queueStripEl.appendChild(row);
+  }
+}
+
 function renderDetail(data: any, forceScrollBottom = false): void {
   const sess = data.session || {};
+  currentDetailSession = sess;
   const isShared = data.mode === 'shared';
   lastTimelineTitle = cleanDisplayTitle(sess.title || 'Session');
   lastTimelineEvents = data.events || [];
+  const combined = mergeUniqueEvents(prependedOlderEvents, lastTimelineEvents);
+  oldestLoadedSeq = combined.length > 0 ? Math.min(...combined.map((e) => e.seq)) : 0;
+  if (prependedOlderEvents.length === 0) {
+    hasOlderTimelineEvents = Boolean(data.has_older);
+  }
   detailTitleEl.replaceChildren();
   const detailApps: AppKind[] = isShared
     ? (sess.contributing_apps && sess.contributing_apps.length > 0
@@ -1460,20 +1608,26 @@ function renderDetail(data: any, forceScrollBottom = false): void {
     lockActionsEl.appendChild(releaseBtn);
   } else if (isShared) {
     const bindings: Binding[] = sess.bindings || [];
-    const codexLockedBinding = bindings.find((b) => b.app_kind === 'codex' && b.native_active);
+    const codexRunningBinding = bindings.find((b) => b.app_kind === 'codex' && b.turn_running);
+    const codexTabOpenBinding = bindings.find((b) => b.app_kind === 'codex' && b.writer_locked && !b.turn_running);
     const qCount = (data.queue || []).length;
-    if (codexLockedBinding) {
+    if (codexRunningBinding) {
       lockBarEl.className = 'lock-bar lock-active';
-      const pendingEvs = Number(codexLockedBinding.unsynced_peer_events || 0);
-      lockTextEl.textContent =
-        pendingEvs > 0
-          ? `⏳ Codex Desktop holds native writer lock (#${shortId(codexLockedBinding.native_id)}) · ${pendingEvs} event(s) queued for chronological splice once idle`
-          : `Codex Desktop tab open (#${shortId(codexLockedBinding.native_id)}) — hook delta injection active`;
+      lockTextEl.textContent = `🔒 Codex turn running (#${shortId(codexRunningBinding.native_id)}) — wait for completion or queue below`;
+    } else if (codexTabOpenBinding) {
+      const pendingEvs = Number(codexTabOpenBinding.unsynced_peer_events || 0);
+      if (pendingEvs > 0) {
+        lockBarEl.className = 'lock-bar lock-active';
+        lockTextEl.textContent = `Codex tab open (#${shortId(codexTabOpenBinding.native_id)}) · switch tab in Codex to render ${pendingEvs} new event(s), or send directly (hook auto-syncs context)`;
+      } else {
+        lockBarEl.className = 'lock-bar lock-idle';
+        lockTextEl.textContent = `Write lock: Idle (Codex tab #${shortId(codexTabOpenBinding.native_id)} open & in sync) — safe to send from either app`;
+      }
     } else {
       lockBarEl.className = 'lock-bar lock-idle';
       lockTextEl.textContent =
         qCount > 0
-          ? `Write lock: Idle · ${qCount} queued message(s) waiting`
+          ? `Write lock: Idle · ${qCount} queued message(s) ready to dispatch`
           : 'Write lock: Idle — safe to send from Codex or Antigravity';
     }
   } else {
@@ -1483,12 +1637,30 @@ function renderDetail(data: any, forceScrollBottom = false): void {
       : 'Standalone session — switch & sync below to bind automatically';
   }
 
+  renderQueueStrip(isShared ? String(sess.shared_id || '') : '', (data.queue || []) as QueueItem[]);
+  renderTimelineCards(forceScrollBottom);
+  renderDockExtras();
+}
+
+function renderTimelineCards(forceScrollBottom = false): void {
+  const allEvents = mergeUniqueEvents(prependedOlderEvents, lastTimelineEvents);
+  const tf = timelineFilterTerm.trim().toLowerCase();
+  const visibleEvents = allEvents.filter((ev) => {
+    if (chatOnlyMode && ev.role === 'tool_summary') return false;
+    if (!tf) return true;
+    return (
+      (ev.content_md || '').toLowerCase().includes(tf) ||
+      (ev.model || '').toLowerCase().includes(tf) ||
+      ev.origin_app.toLowerCase().includes(tf) ||
+      `#${shortId(ev.origin_native_id)}`.toLowerCase().includes(tf)
+    );
+  });
+
   // Timeline events (fingerprinted so background 6s polls never reset scrollTop or collapse <details>)
-  const firstEv = lastTimelineEvents[0];
-  const lastEv = lastTimelineEvents[lastTimelineEvents.length - 1];
-  const nextFp = `${selectionKey(selection)}::${lastTimelineEvents.length}::${firstEv?.seq ?? 0}::${lastEv?.seq ?? 0}::${lastEv?.content_md?.length ?? 0}`;
+  const firstEv = visibleEvents[0];
+  const lastEv = visibleEvents[visibleEvents.length - 1];
+  const nextFp = `${selectionKey(selection)}::${visibleEvents.length}::${firstEv?.seq ?? 0}::${lastEv?.seq ?? 0}::${lastEv?.content_md?.length ?? 0}::${hasOlderTimelineEvents ? 1 : 0}::${chatOnlyMode ? 1 : 0}::${tf}`;
   if (!forceScrollBottom && nextFp === lastTimelineFingerprint) {
-    renderDockExtras();
     return;
   }
 
@@ -1506,10 +1678,34 @@ function renderDetail(data: any, forceScrollBottom = false): void {
   lastTimelineFingerprint = nextFp;
 
   timelineEl.replaceChildren();
-  if (lastTimelineEvents.length === 0) {
-    timelineEl.appendChild(el('p', 'card-meta', 'No recorded turns yet in this session.'));
+  if (hasOlderTimelineEvents && selection?.mode === 'shared' && oldestLoadedSeq > 1) {
+    const olderWrap = el('div', 'load-older-wrap');
+    const olderBtn = el('button', 'btn btn-subtle btn-sm', `↑ Load earlier turns (before seq #${oldestLoadedSeq})`);
+    olderBtn.type = 'button';
+    olderBtn.addEventListener('click', () => {
+      olderBtn.disabled = true;
+      olderBtn.textContent = 'Loading earlier turns…';
+      loadOlderTurns().catch(() => {
+        olderBtn.disabled = false;
+        olderBtn.textContent = `↑ Load earlier turns (before seq #${oldestLoadedSeq})`;
+      });
+    });
+    olderWrap.appendChild(olderBtn);
+    timelineEl.appendChild(olderWrap);
+  }
+
+  if (visibleEvents.length === 0) {
+    timelineEl.appendChild(
+      el(
+        'p',
+        'card-meta',
+        allEvents.length > 0
+          ? 'No messages in this conversation match the active filter.'
+          : 'No recorded turns yet in this session.',
+      ),
+    );
   } else {
-    for (const ev of lastTimelineEvents) {
+    for (const ev of visibleEvents) {
       const card = el(
         'article',
         `event-card origin-${ev.origin_app} role-${ev.role}`,
@@ -1573,10 +1769,13 @@ function renderDetail(data: any, forceScrollBottom = false): void {
         det.appendChild(el('pre', '', ev.content_md));
         card.appendChild(det);
       } else {
-        card.appendChild(renderSafeEventBody(ev.content_md || '', ev.seq, openDisclosureKeys));
+        const rawBody = chatOnlyMode
+          ? (ev.content_md || '').replace(/<details>[\s\S]*?<\/details>/gi, '').trim()
+          : ev.content_md || '';
+        card.appendChild(renderSafeEventBody(rawBody, ev.seq, openDisclosureKeys));
       }
 
-      if (ev.changed_files && ev.changed_files.length > 0) {
+      if (!chatOnlyMode && ev.changed_files && ev.changed_files.length > 0) {
         const chips = el('div', 'file-chips');
         for (const f of ev.changed_files.slice(0, 10)) {
           const chip = el('span', 'file-chip', baseName(f));
@@ -1589,12 +1788,30 @@ function renderDetail(data: any, forceScrollBottom = false): void {
     }
     timelineEl.scrollTop = wasNearBottom ? timelineEl.scrollHeight : prevScrollTop;
   }
-
-  renderDockExtras();
 }
 
 function renderDockExtras(): void {
   dockExtras.replaceChildren();
+
+  // Quick 1-click terminal resume helper whenever a Codex thread binding exists
+  const bindings = (currentDetailSession?.bindings || []) as Binding[];
+  const cxBinding = bindings.find((b) => b.app_kind === 'codex' && b.is_local_device !== false);
+  const cxTid =
+    cxBinding?.native_id ||
+    (selection?.mode === 'standalone' && selection.appKind === 'codex' ? selection.nativeId : '');
+  const wsPath = String(currentDetailSession?.workspace_path || '').trim();
+  if (cxTid) {
+    const cmdStr = wsPath ? `cd "${wsPath}" && codex resume ${cxTid}` : `codex resume ${cxTid}`;
+    const copyCmdBtn = el('button', 'btn btn-ghost btn-sm', 'Terminal Cmd');
+    copyCmdBtn.type = 'button';
+    copyCmdBtn.title = `Copy: ${cmdStr}`;
+    copyCmdBtn.addEventListener('click', async () => {
+      const ok = await writeTextToClipboard(cmdStr);
+      showToast(ok ? `Copied "${cmdStr}"` : 'Clipboard copy failed');
+    });
+    dockExtras.appendChild(copyCmdBtn);
+  }
+
   if (!mcpApp) return;
 
   if (hostCaps.updateModelContext) {
@@ -1944,6 +2161,37 @@ function setupEventListeners(): void {
     renderList();
   });
 
+  timelineFilterInputEl.addEventListener('input', () => {
+    timelineFilterTerm = timelineFilterInputEl.value;
+    renderTimelineCards(false);
+  });
+
+  chatOnlyBtn.addEventListener('click', () => {
+    chatOnlyMode = !chatOnlyMode;
+    chatOnlyBtn.classList.toggle('active', chatOnlyMode);
+    chatOnlyBtn.setAttribute('aria-pressed', String(chatOnlyMode));
+    renderTimelineCards(false);
+  });
+
+  exportMdBtn.addEventListener('click', async () => {
+    const allEvents = mergeUniqueEvents(prependedOlderEvents, lastTimelineEvents);
+    const filtered = chatOnlyMode ? allEvents.filter((e) => e.role !== 'tool_summary') : allEvents;
+    if (filtered.length === 0) {
+      showToast('No conversation turns to export');
+      return;
+    }
+    const mdLines: string[] = [`# ${lastTimelineTitle}`, ''];
+    for (const ev of filtered) {
+      const appLbl = ev.origin_app === 'codex' ? 'Codex' : 'Antigravity';
+      const ts = ev.created_at_ms ? new Date(ev.created_at_ms).toISOString().replace('T', ' ').slice(0, 16) : '';
+      mdLines.push(`### [${appLbl} · #${shortId(ev.origin_native_id)} · ${ev.role.toUpperCase()}${ts ? ' · ' + ts : ''}] (seq #${ev.seq})`);
+      mdLines.push(ev.content_md || '');
+      mdLines.push('');
+    }
+    const ok = await writeTextToClipboard(mdLines.join('\n'));
+    showToast(ok ? `Copied ${filtered.length} turn(s) as Markdown` : 'Clipboard copy failed');
+  });
+
   $('search-input').addEventListener('input', (e) => {
     searchTerm = (e.target as HTMLInputElement).value;
     renderList();
@@ -2159,8 +2407,15 @@ async function boot(): Promise<void> {
       connPill.className = 'status-chip live-agy';
       modeSubtitle.textContent = 'Antigravity Embedded MCP App Console';
       await Promise.all([loadRealAppIcons(), refreshAll()]);
-      // Poll gently in iframe mode (CSP blocks EventSource)
+      // Visibility-aware gentle poll in iframe mode (skips RPCs when side panel is hidden or modal is open!)
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          refreshAll().catch(() => {});
+        }
+      });
       window.setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
+        if (document.querySelector('dialog[open]')) return;
         refreshAll().catch(() => {});
       }, 6000);
       return;

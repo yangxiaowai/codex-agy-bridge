@@ -82,10 +82,25 @@ def strip_nul_and_surrogates(text: str) -> str:
     return cleaned.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
 
 
+_UUID_V7_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
 def short_id(native_id: str) -> str:
+    """Format a compact, collision-free short identifier.
+
+    Codex uses UUIDv7 whose leading 8 hex digits are a millisecond timestamp (causing
+    every thread created in the same minute to share `#01a2b6b6`). For UUIDv7 we show
+    `hhhh-tttt` (first 4 timestamp hex + last 4 random hex) so every thread is unique!
+    """
     if not native_id:
         return "unknown"
-    return native_id[:8]
+    s = str(native_id).strip()
+    if len(s) == 36 and _UUID_V7_RE.match(s):
+        return f"{s[:4]}-{s[-4:]}"
+    return s[:8]
 
 
 def app_badge(app_kind: str, client_name: Optional[str] = None) -> str:

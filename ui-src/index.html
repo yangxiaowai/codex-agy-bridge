@@ -201,6 +201,35 @@
                 </div>
                 <div class="lock-actions" id="lock-actions"></div>
               </div>
+              <div id="queue-strip" class="queue-strip hidden" aria-label="Queued messages"></div>
+              <div class="timeline-toolbar" aria-label="Timeline filters and actions">
+                <input
+                  id="timeline-filter-input"
+                  class="timeline-filter-input"
+                  type="search"
+                  placeholder="Filter messages in this conversation…"
+                  aria-label="Filter messages in this conversation"
+                />
+                <div class="timeline-toolbar-actions">
+                  <button
+                    id="btn-chat-only"
+                    type="button"
+                    class="hide-tiny-btn"
+                    aria-pressed="false"
+                    title="Hide tool-call summaries to read pure User ⇄ Assistant conversation"
+                  >
+                    Chat Only
+                  </button>
+                  <button
+                    id="btn-export-md"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    title="Copy full origin-badged conversation Markdown to clipboard"
+                  >
+                    Copy .md
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div id="timeline" class="timeline" aria-live="polite"></div>

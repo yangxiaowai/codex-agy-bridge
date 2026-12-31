@@ -99,12 +99,31 @@ class SyncEngine:
     # Unified Discovery (Local + Replicated Remote Sessions & Devices)
     # ------------------------------------------------------------------
 
+    def resolve_caller_session(self) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Auto-detect active caller (shared_id, app_kind, native_id) from Antigravity/Codex env vars."""
+        agy_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        if agy_cid:
+            b = self.store.find_binding(APP_ANTIGRAVITY, agy_cid)
+            return (str(b["shared_id"]) if b else None, APP_ANTIGRAVITY, agy_cid)
+        for env_k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            cx_tid = os.environ.get(env_k, "").strip()
+            if cx_tid:
+                b = self.store.find_binding(APP_CODEX, cx_tid)
+                return (str(b["shared_id"]) if b else None, APP_CODEX, cx_tid)
+        return (None, None, None)
+
     def list_unified_sessions(
         self,
         workspace_path: Optional[str] = None,
         query: str = "",
         limit: int = 50,
     ) -> Dict[str, Any]:
+        # Fetch native lists first so AgyAdapter's 5s batch ListConversations cache is warm
+        codex_threads = self.codex.list_threads(workspace_path=workspace_path, query=query, limit=limit)
+        agy_convs = self.agy.list_conversations(workspace_path=workspace_path, query=query, limit=limit)
+        in_progress_cx = self.codex.get_all_in_progress_thread_ids()
+        agy_running_map = {str(c["native_id"]): bool(c.get("native_active")) for c in agy_convs}
+
         shared_raw = self.store.list_shared_sessions(workspace_path=workspace_path, limit=limit)
         my_did = self.store.device["device_id"]
         shared_enriched: List[Dict[str, Any]] = []
@@ -116,21 +135,42 @@ class SyncEngine:
                 hay = f"{s['title']} {sid} {s['workspace_path']} {s.get('repo_fingerprint', '')}".lower()
                 if qlow not in hay:
                     continue
-            lock_info = self.locks.inspect_lock(sid, local_only=True)
+            # Only acquire file mutex & validate staleness when a lease row actually exists!
+            if s.get("lease") is not None or self.remote.is_spoke:
+                lock_info = self.locks.inspect_lock(sid, local_only=True)
+            else:
+                lock_info = {"locked": False, "shared_id": sid, "lease": None}
+
             bindings_enriched = []
             for b in s["bindings"]:
-                unsynced = self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"])
-                is_local_binding = (not b.get("device_id")) or (b["device_id"] == my_did)
-                native_active = (
-                    self._probe_native_active(b["app_kind"], b["native_id"]) if is_local_binding else None
+                unsynced = int(
+                    b.get("unsynced_peer_events")
+                    if b.get("unsynced_peer_events") is not None
+                    else self.store.count_unsynced_peer_events(sid, b["app_kind"], b["native_id"])
                 )
+                is_local_binding = (not b.get("device_id")) or (b["device_id"] == my_did)
+                turn_running = False
+                writer_locked = False
+                if is_local_binding:
+                    if b["app_kind"] == APP_CODEX:
+                        turn_running = b["native_id"] in in_progress_cx
+                        writer_locked = bool(self.codex.is_thread_writer_locked(b["native_id"]))
+                    elif b["app_kind"] == APP_ANTIGRAVITY:
+                        nid = str(b["native_id"])
+                        if nid in agy_running_map:
+                            turn_running = agy_running_map[nid]
+                        else:
+                            turn_running = bool(self.agy.is_conversation_running(nid, use_cache=True))
+                native_active = turn_running or writer_locked
                 bindings_enriched.append(
                     {
                         **b,
                         "is_local_device": is_local_binding,
                         "unsynced_peer_events": unsynced,
                         "sync_state": "in_sync" if unsynced == 0 else "behind",
-                        "native_active": bool(native_active) if native_active is not None else False,
+                        "native_active": native_active,
+                        "turn_running": turn_running,
+                        "writer_locked": writer_locked,
                     }
                 )
             shared_enriched.append(
@@ -140,9 +180,6 @@ class SyncEngine:
                     "lock": lock_info,
                 }
             )
-
-        codex_threads = self.codex.list_threads(workspace_path=workspace_path, query=query, limit=limit)
-        agy_convs = self.agy.list_conversations(workspace_path=workspace_path, query=query, limit=limit)
 
         bound_lookup: Dict[Tuple[str, str], str] = {}
         for s in shared_raw:
@@ -1501,6 +1538,12 @@ class SyncEngine:
                 except Exception:
                     total_errors += 1
 
+            try:
+                q_drain = self.drain_pending_queue()
+                drained_cnt = int(q_drain.get("dispatched_count") or 0)
+            except Exception:
+                drained_cnt = 0
+
             ts = now_ms()
             summary = {
                 "projects_checked": synced_project_budget,
@@ -1509,6 +1552,7 @@ class SyncEngine:
                 "to_antigravity": total_to_agy,
                 "refreshed": total_refreshed,
                 "mirrored_sessions": len(mirror_res.get("results") or []),
+                "queue_dispatched": drained_cnt,
                 "errors": total_errors,
             }
             self.store.set_meta(
@@ -2366,10 +2410,11 @@ class SyncEngine:
             explicit_transcript_path=explicit_transcript_path,
         )
         released = self.locks.release(shared_id, holder_app=app_kind, holder_native_id=native_id)
-        # Immediately push newly harvested turn to Hub / Folder, mirror into peer chats, and refresh origin icon titles!
+        # Immediately push newly harvested turn to Hub / Folder, mirror into peer chats, refresh titles, and drain queued messages!
         self._trigger_remote_sync(auto_mirror=False)
         mirror_res = self.mirror_to_local_peers(shared_id, exclude_origin=(app_kind, native_id))
         title_sync = self.sync_session_title_badges(shared_id)
+        queue_drain = self.drain_pending_queue(shared_id)
         pending_queue = self.store.list_queue(shared_id, status="pending")
         return {
             "bound": True,
@@ -2378,7 +2423,95 @@ class SyncEngine:
             "released": released,
             "mirror": mirror_res,
             "title_sync": title_sync,
+            "queue_drain": queue_drain,
             "pending_queue": pending_queue,
+        }
+
+    def drain_pending_queue(
+        self,
+        shared_id: Optional[str] = None,
+        max_items: int = 10,
+    ) -> Dict[str, Any]:
+        """Automatically dispatch FIFO queued messages once a shared session's write lock is idle."""
+        sids = [shared_id] if shared_id else self.store.list_pending_queue_session_ids(limit=30)
+        if not sids:
+            return {"ok": True, "dispatched_count": 0, "dispatched": [], "deferred": []}
+
+        my_did = self.store.device["device_id"]
+        dispatched: List[Dict[str, Any]] = []
+        deferred: List[Dict[str, Any]] = []
+
+        for sid in sids:
+            if len(dispatched) >= max_items:
+                break
+            pending = self.store.list_queue(sid, status="pending")
+            if not pending:
+                continue
+            lock_info = self.locks.inspect_lock(sid)
+            if lock_info.get("locked"):
+                deferred.append({"shared_id": sid, "reason": "session_locked", "count": len(pending)})
+                continue
+            sess = self.store.get_shared_session(sid)
+            if not sess:
+                continue
+            local_bindings = [
+                b for b in (sess.get("bindings") or [])
+                if not b.get("device_id") or b["device_id"] == my_did
+            ]
+            for item in pending:
+                if len(dispatched) >= max_items:
+                    break
+                tdid = str(item.get("target_device_id") or "")
+                if tdid and tdid != my_did:
+                    continue
+                qid = int(item["id"])
+                target_app = str(item.get("target_app") or "")
+                msg_txt = str(item.get("message_text") or "").strip()
+                if not msg_txt:
+                    self.store.update_queue_status(qid, "cancelled", "empty message")
+                    continue
+
+                if target_app == APP_CODEX:
+                    cx_b = next((b for b in local_bindings if b["app_kind"] == APP_CODEX), None)
+                    if not cx_b or not self.config.codex_bin:
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": "no_local_codex_binding_or_bin"})
+                        continue
+                    tid = str(cx_b["native_id"])
+                    # Mirror latest peer context before queueing prompt onto Codex
+                    self.mirror_to_local_peers(sid, force_agy_push=False)
+                    qres = self.codex.queue_message(tid, msg_txt)
+                    if qres.get("ok"):
+                        self.store.update_queue_status(qid, "dispatched")
+                        dispatched.append({"queue_id": qid, "shared_id": sid, "target_app": APP_CODEX, "native_id": tid})
+                    else:
+                        err_s = str(qres.get("error") or "codex queue failed")
+                        self.store.update_queue_status(qid, "pending", err_s[:240])
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": err_s[:160]})
+                elif target_app == APP_ANTIGRAVITY:
+                    ag_b = next((b for b in local_bindings if b["app_kind"] == APP_ANTIGRAVITY), None)
+                    if not ag_b or not self.config.agentapi_bin:
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": "no_local_agy_binding_or_agentapi"})
+                        continue
+                    cid = str(ag_b["native_id"])
+                    if self.agy.is_conversation_running(cid, use_cache=False) is True:
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": "agy_conversation_running"})
+                        continue
+                    sres = self.agy.send_message_as_user(cid, msg_txt)
+                    if sres.get("ok"):
+                        self.store.update_queue_status(qid, "dispatched")
+                        dispatched.append({"queue_id": qid, "shared_id": sid, "target_app": APP_ANTIGRAVITY, "native_id": cid})
+                        # Dispatch at most one message per idle Antigravity conversation per pass
+                        break
+                    else:
+                        err_s = str(sres.get("error") or "agentapi send-message failed")
+                        self.store.update_queue_status(qid, "pending", err_s[:240])
+                        deferred.append({"queue_id": qid, "shared_id": sid, "reason": err_s[:160]})
+
+        return {
+            "ok": True,
+            "dispatched_count": len(dispatched),
+            "dispatched": dispatched,
+            "deferred": deferred,
         }
 
     # ------------------------------------------------------------------
@@ -2395,6 +2528,11 @@ class SyncEngine:
         limit: int = 80,
         refresh: bool = True,
     ) -> Dict[str, Any]:
+        if not shared_id and not (app_kind and native_id):
+            c_sid, c_app, c_nid = self.resolve_caller_session()
+            shared_id = shared_id or c_sid
+            app_kind = app_kind or c_app
+            native_id = native_id or c_nid
         if not shared_id and app_kind and native_id:
             binding = self.store.find_binding(app_kind, native_id)
             if binding:
@@ -2404,7 +2542,7 @@ class SyncEngine:
             session = self.store.get_shared_session(shared_id)
             if not session:
                 return {"ok": False, "error": f"Shared session not found: {shared_id}"}
-            if refresh:
+            if refresh and before_seq is None:
                 self.harvest_all_bindings(shared_id)
                 self._trigger_remote_sync()
                 session = self.store.get_shared_session(shared_id) or session
@@ -2415,13 +2553,51 @@ class SyncEngine:
                 limit=limit,
                 causal_order=True,
             )
+            min_seq = min((int(e.get("seq") or 0) for e in events), default=0)
+            has_older = False
+            if min_seq > 1:
+                older_probe = self.store.list_events(
+                    shared_id=shared_id,
+                    before_seq=min_seq,
+                    limit=1,
+                    hydrate=False,
+                )
+                has_older = len(older_probe) > 0
             lock_info = self.locks.inspect_lock(shared_id)
             queue_items = self.store.list_queue(shared_id, status="pending")
+            # Enrich bindings with turn_running / writer_locked flags for accurate detail-header status
+            my_did = self.store.device["device_id"]
+            in_prog_cx = self.codex.get_all_in_progress_thread_ids()
+            enriched_bindings = []
+            for b in session.get("bindings") or []:
+                is_loc = (not b.get("device_id")) or (b["device_id"] == my_did)
+                tr = False
+                wl = False
+                if is_loc:
+                    if b["app_kind"] == APP_CODEX:
+                        tr = b["native_id"] in in_prog_cx
+                        wl = bool(self.codex.is_thread_writer_locked(b["native_id"]))
+                    elif b["app_kind"] == APP_ANTIGRAVITY:
+                        tr = bool(self.agy.is_conversation_running(b["native_id"], use_cache=True))
+                unsynced = self.store.count_unsynced_peer_events(shared_id, b["app_kind"], b["native_id"])
+                enriched_bindings.append(
+                    {
+                        **b,
+                        "is_local_device": is_loc,
+                        "unsynced_peer_events": unsynced,
+                        "sync_state": "in_sync" if unsynced == 0 else "behind",
+                        "native_active": tr or wl,
+                        "turn_running": tr,
+                        "writer_locked": wl,
+                    }
+                )
             return {
                 "ok": True,
                 "mode": "shared",
-                "session": {**session, "lock": lock_info},
+                "session": {**session, "bindings": enriched_bindings, "lock": lock_info},
                 "events": events,
+                "has_older": has_older,
+                "oldest_seq": min_seq,
                 "queue": queue_items,
             }
 
@@ -2471,6 +2647,12 @@ class SyncEngine:
     ) -> Dict[str, Any]:
         if target_app not in VALID_APPS:
             return {"ok": False, "error": f"Invalid target_app: {target_app}"}
+
+        if not shared_id and (not source_app or not source_native_id):
+            c_sid, c_app, c_nid = self.resolve_caller_session()
+            shared_id = shared_id or c_sid
+            source_app = source_app or c_app
+            source_native_id = source_native_id or c_nid
 
         if not shared_id:
             if not source_app or not source_native_id:

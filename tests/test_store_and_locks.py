@@ -312,6 +312,34 @@ class TestStoreAndLocks(unittest.TestCase):
         snap_texts = [e["content_md"] for e in snap["events"] if e["shared_id"] == sid]
         self.assertIn("Loaded directly from thread_history_1.sqlite without duplicating text!", snap_texts)
 
+    def test_uuidv7_short_id_orphan_meta_cleanup_and_queue_cancel(self) -> None:
+        from codex_agy_bridge.security import short_id
+
+        # Two UUIDv7 Codex thread IDs created in the same millisecond must produce distinct short IDs!
+        u7_a = "01a2b6b6-2d53-7c50-b521-256b409ea4cf"
+        u7_b = "01a2b6b6-5774-7e31-a8ce-90a28dd2116e"
+        self.assertEqual(short_id(u7_a), "01a2-a4cf")
+        self.assertEqual(short_id(u7_b), "01a2-116e")
+        self.assertNotEqual(short_id(u7_a), short_id(u7_b))
+        # UUIDv4 keeps classic 8-char prefix
+        self.assertEqual(short_id("bd25e8b5-52a9-4b0c-b4f5-c83b18be9f8c"), "bd25e8b5")
+
+        # Queue cancel + orphan schema_meta cleanup
+        sid = self.store.create_shared_session(title="Queue Cancel & Meta")["shared_id"]
+        self.store.bind_native_session(sid, APP_CODEX, "cx-keep")
+        self.store.set_meta("title_badge:codex:cx-keep", "✦ Keep")
+        self.store.set_meta("title_badge:antigravity:ag-deleted-old", "[Codex] Old Orphan")
+        q = self.store.enqueue_message(sid, APP_CODEX, "Cancel me")
+        cancelled = self.store.cancel_queued_message(q["id"])
+        self.assertIsNotNone(cancelled)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(len(self.store.list_queue(sid, status="pending")), 0)
+
+        comp = self.store.compact_database()
+        self.assertTrue(comp["ok"])
+        self.assertEqual(self.store.get_meta("title_badge:codex:cx-keep"), "✦ Keep")
+        self.assertEqual(self.store.get_meta("title_badge:antigravity:ag-deleted-old"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

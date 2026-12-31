@@ -377,6 +377,63 @@ class TestDaemonMcpAndInstaller(unittest.TestCase):
         ag_ev2 = self.engine.agy.read_conversation_events(cid)
         self.assertEqual(ag_ev1, ag_ev2)
 
+    def test_auto_queue_drain_caller_autodetect_and_timeline_pagination(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        mcp = BridgeMCPServer(config=self.config, engine=self.engine)
+        sess = self.engine.bind_sessions(
+            codex_thread_id="cx-drain-1",
+            agy_conversation_id="ag-drain-1",
+            title="Auto Drain & Pagination",
+        )
+        sid = sess["shared_id"]
+
+        # Seed 5 events and verify has_older + before_seq pagination
+        evs = [
+            {
+                "dedup_key": f"manual:{i}",
+                "origin_app": APP_CODEX,
+                "origin_native_id": "cx-drain-1",
+                "role": "user" if i % 2 == 1 else "assistant",
+                "content_md": f"Turn {i}",
+                "created_at_ms": 1700000000000 + i * 1000,
+            }
+            for i in range(1, 6)
+        ]
+        self.engine.store.append_events(sid, evs)
+        page_latest = self.engine.read_timeline(shared_id=sid, after_seq=3, limit=10, refresh=False)
+        self.assertTrue(page_latest["ok"])
+        self.assertTrue(page_latest["has_older"])
+        page_older = self.engine.read_timeline(
+            shared_id=sid,
+            before_seq=page_latest["oldest_seq"],
+            limit=10,
+            refresh=False,
+        )
+        self.assertEqual(len(page_older["events"]), 3)
+
+        # Auto-detect active caller session via ANTIGRAVITY_CONVERSATION_ID when shared_id is omitted!
+        with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "ag-drain-1"}):
+            auto_tl = mcp.call_tool("bridge_read_timeline", {"limit": 10})
+            self.assertFalse(auto_tl.get("isError", False))
+            self.assertEqual(auto_tl["structuredContent"]["session"]["shared_id"], sid)
+
+        # Lock by Antigravity -> enqueue message for Codex -> releasing lock auto-drains via codex.queue_message!
+        self.engine.locks.acquire(sid, APP_ANTIGRAVITY, "ag-drain-1")
+        q_item = self.engine.store.enqueue_message(sid, APP_CODEX, "Auto-dispatched after unlock!")
+        self.assertEqual(len(self.engine.store.list_queue(sid, status="pending")), 1)
+
+        with patch.object(self.engine.codex, "queue_message", return_value={"ok": True, "thread_id": "cx-drain-1"}) as mock_q:
+            # Ensure codex_bin is truthy even on CI images without codex installed
+            self.config.codex_bin = "/usr/bin/true"
+            exit_res = self.engine.complete_turn_exit(APP_ANTIGRAVITY, "ag-drain-1")
+            self.assertTrue(exit_res["released"])
+            self.assertEqual(exit_res["queue_drain"]["dispatched_count"], 1)
+            mock_q.assert_called_once_with("cx-drain-1", "Auto-dispatched after unlock!")
+        self.assertEqual(len(self.engine.store.list_queue(sid, status="pending")), 0)
+        self.assertEqual(self.engine.store.get_queued_message(q_item["id"])["status"], "dispatched")
+
 
 if __name__ == "__main__":
     unittest.main()

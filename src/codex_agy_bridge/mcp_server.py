@@ -198,8 +198,8 @@ def _tool_specs() -> List[Dict[str, Any]]:
         },
         {
             "name": "bridge_queue_message",
-            "title": "Queue Message While Locked",
-            "description": "Queue a follow-up message for a shared session while the peer app holds the write lock.",
+            "title": "Queue or Manage Deferred Messages",
+            "description": "Enqueue, list, drain (dispatch now if unlocked), or cancel queued follow-up messages for a shared session.",
             "annotations": {
                 "readOnlyHint": False,
                 "destructiveHint": False,
@@ -209,11 +209,16 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["enqueue", "drain", "cancel", "list"],
+                        "default": "enqueue",
+                    },
                     "shared_id": {"type": "string"},
                     "target_app": {"type": "string", "enum": ["codex", "antigravity"]},
                     "message_text": {"type": "string"},
+                    "queue_id": {"type": "integer"},
                 },
-                "required": ["shared_id", "target_app", "message_text"],
             },
         },
         {
@@ -610,10 +615,18 @@ class BridgeMCPServer:
             return self._ok_result("\n".join(text_lines), data)
 
         if name == "bridge_read_timeline":
+            r_sid = args.get("shared_id")
+            r_app = args.get("app_kind")
+            r_nid = args.get("native_id")
+            if not r_sid and not (r_app and r_nid):
+                c_sid, c_app, c_nid = self.engine.resolve_caller_session()
+                r_sid = r_sid or c_sid
+                r_app = r_app or c_app
+                r_nid = r_nid or c_nid
             params: Dict[str, Any] = {
-                "shared_id": args.get("shared_id"),
-                "app_kind": args.get("app_kind"),
-                "native_id": args.get("native_id"),
+                "shared_id": r_sid,
+                "app_kind": r_app,
+                "native_id": r_nid,
                 "after_seq": int(args.get("after_seq") or 0),
                 "before_seq": args.get("before_seq"),
                 "limit": int(args.get("limit") or 60),
@@ -714,16 +727,24 @@ class BridgeMCPServer:
             return self._ok_result(txt, data)
 
         if name == "bridge_handoff":
-            data = self.daemon.request("POST", "/api/handoff", body=args, timeout=25.0)
+            ho_args = dict(args)
+            if not ho_args.get("shared_id") and not (ho_args.get("source_app") and ho_args.get("source_native_id")):
+                c_sid, c_app, c_nid = self.engine.resolve_caller_session()
+                if c_sid:
+                    ho_args["shared_id"] = c_sid
+                elif c_app and c_nid:
+                    ho_args["source_app"] = c_app
+                    ho_args["source_native_id"] = c_nid
+            data = self.daemon.request("POST", "/api/handoff", body=ho_args, timeout=25.0)
             if not data:
                 data = self.engine.handoff(
-                    target_app=str(args["target_app"]),
-                    shared_id=args.get("shared_id"),
-                    source_app=args.get("source_app"),
-                    source_native_id=args.get("source_native_id"),
-                    prompt=str(args.get("prompt", "")),
-                    workspace_path=str(args.get("workspace_path", "")),
-                    force_steal=bool(args.get("force_steal", False)),
+                    target_app=str(ho_args["target_app"]),
+                    shared_id=ho_args.get("shared_id"),
+                    source_app=ho_args.get("source_app"),
+                    source_native_id=ho_args.get("source_native_id"),
+                    prompt=str(ho_args.get("prompt", "")),
+                    workspace_path=str(ho_args.get("workspace_path", "")),
+                    force_steal=bool(ho_args.get("force_steal", False)),
                 )
             if not data.get("ok"):
                 return self._err_result(str(data.get("error") or "Handoff failed"), data)
@@ -764,16 +785,53 @@ class BridgeMCPServer:
             return self._ok_result(json.dumps(data, ensure_ascii=False), data)
 
         if name == "bridge_queue_message":
-            data = self.daemon.request("POST", "/api/queue", body=args)
-            if not data:
-                item = self.engine.store.enqueue_message(
-                    shared_id=str(args["shared_id"]),
-                    target_app=str(args["target_app"]),
-                    message_text=str(args["message_text"]),
+            q_action = str(args.get("action") or "enqueue").strip().lower()
+            q_sid = str(args.get("shared_id") or "").strip()
+            if not q_sid and q_action in ("enqueue", "list", "drain"):
+                c_sid, _, _ = self.engine.resolve_caller_session()
+                q_sid = c_sid or ""
+
+            if q_action == "cancel":
+                qid = int(args["queue_id"])
+                data = self.daemon.request("POST", "/api/queue/cancel", body={"queue_id": qid})
+                if not data:
+                    cancelled = self.engine.store.cancel_queued_message(qid)
+                    if not cancelled:
+                        return self._err_result(f"Queue item #{qid} not found")
+                    data = {"ok": True, "queue_item": cancelled}
+                if not data.get("ok"):
+                    return self._err_result(str(data.get("error") or "Cancel failed"), data)
+                return self._ok_result(f"Cancelled queued message #{qid}.", data)
+
+            if q_action == "drain":
+                data = self.daemon.request("POST", "/api/queue/drain", body={"shared_id": q_sid or None}, timeout=20.0)
+                if not data:
+                    data = self.engine.drain_pending_queue(shared_id=q_sid or None)
+                return self._ok_result(
+                    f"Drained queue: dispatched {data.get('dispatched_count', 0)} item(s).",
+                    data,
                 )
+
+            if q_action == "list":
+                if not q_sid:
+                    return self._err_result("shared_id required to list queued messages")
+                items = self.engine.store.list_queue(q_sid, status="pending")
+                data = {"ok": True, "shared_id": q_sid, "queue": items}
+                return self._ok_result(f"{len(items)} pending queued message(s) on {q_sid}.", data)
+
+            if not q_sid or not args.get("target_app") or not args.get("message_text"):
+                return self._err_result("shared_id, target_app, and message_text are required for action='enqueue'")
+            enq_body = {
+                "shared_id": q_sid,
+                "target_app": str(args["target_app"]),
+                "message_text": str(args["message_text"]),
+            }
+            data = self.daemon.request("POST", "/api/queue", body=enq_body)
+            if not data:
+                item = self.engine.store.enqueue_message(**enq_body)
                 data = {"ok": True, "queue_item": item}
             return self._ok_result(
-                f"Queued message #{data['queue_item']['id']} for {args['target_app']} on shared session {args['shared_id']}.",
+                f"Queued message #{data['queue_item']['id']} for {enq_body['target_app']} on shared session {q_sid}.",
                 data,
             )
 

@@ -751,30 +751,79 @@ class BridgeStore:
                 f"SELECT * FROM shared_sessions {where} ORDER BY updated_at_ms DESC LIMIT ?",
                 params,
             ).fetchall()
+            if not rows:
+                return []
+
+            sids = [str(r["shared_id"]) for r in rows]
+            ph = ",".join("?" for _ in sids)
+
+            # Batch-fetch bindings + unsynced_peer_events, leases, pending queue counts, and contributing apps
+            # in 4 constant O(1) queries instead of 4*N + 2*M per-session queries!
+            bindings_by_sid: Dict[str, List[Dict[str, Any]]] = {sid: [] for sid in sids}
+            for br in conn.execute(
+                f"""
+                SELECT b.*,
+                       (
+                         SELECT COUNT(*)
+                           FROM shared_events e
+                          WHERE e.shared_id = b.shared_id
+                            AND e.seq > b.synced_seq
+                            AND NOT (e.origin_app = b.app_kind AND e.origin_native_id = b.native_id)
+                       ) AS unsynced_peer_events
+                  FROM session_bindings b
+                 WHERE b.shared_id IN ({ph})
+                 ORDER BY b.bound_at_ms ASC
+                """,
+                sids,
+            ).fetchall():
+                bd = dict(br)
+                bd["unsynced_peer_events"] = int(bd.get("unsynced_peer_events") or 0)
+                bindings_by_sid.setdefault(str(br["shared_id"]), []).append(bd)
+
+            leases_by_sid: Dict[str, sqlite3.Row] = {
+                str(lr["shared_id"]): lr
+                for lr in conn.execute(
+                    f"SELECT * FROM session_leases WHERE shared_id IN ({ph})",
+                    sids,
+                ).fetchall()
+            }
+
+            pending_q_by_sid: Dict[str, int] = {
+                str(qr["shared_id"]): int(qr["cnt"] or 0)
+                for qr in conn.execute(
+                    f"""
+                    SELECT shared_id, COUNT(*) AS cnt
+                      FROM message_queue
+                     WHERE shared_id IN ({ph}) AND status = 'pending'
+                     GROUP BY shared_id
+                    """,
+                    sids,
+                ).fetchall()
+            }
+
+            ev_apps_by_sid: Dict[str, List[str]] = {sid: [] for sid in sids}
+            for er in conn.execute(
+                f"""
+                SELECT shared_id, origin_app
+                  FROM shared_events
+                 WHERE shared_id IN ({ph})
+                 GROUP BY shared_id, origin_app
+                """,
+                sids,
+            ).fetchall():
+                if er["origin_app"]:
+                    ev_apps_by_sid.setdefault(str(er["shared_id"]), []).append(str(er["origin_app"]))
+
             results: List[Dict[str, Any]] = []
             for row in rows:
-                sid = row["shared_id"]
-                bindings = conn.execute(
-                    "SELECT * FROM session_bindings WHERE shared_id = ? ORDER BY bound_at_ms ASC",
-                    (sid,),
-                ).fetchall()
-                lease = conn.execute(
-                    "SELECT * FROM session_leases WHERE shared_id = ?", (sid,)
-                ).fetchone()
-                pending_q = conn.execute(
-                    "SELECT COUNT(*) FROM message_queue WHERE shared_id = ? AND status = 'pending'",
-                    (sid,),
-                ).fetchone()[0]
-                ev_apps = [
-                    str(r["origin_app"])
-                    for r in conn.execute(
-                        "SELECT DISTINCT origin_app FROM shared_events WHERE shared_id = ?",
-                        (sid,),
-                    ).fetchall()
-                    if r["origin_app"]
-                ]
-                item = self._row_to_session(row, bindings, lease, ev_apps)
-                item["pending_queue_count"] = int(pending_q)
+                sid = str(row["shared_id"])
+                item = self._row_to_session(
+                    row,
+                    bindings_by_sid.get(sid, []),  # type: ignore[arg-type]
+                    leases_by_sid.get(sid),
+                    ev_apps_by_sid.get(sid, []),
+                )
+                item["pending_queue_count"] = pending_q_by_sid.get(sid, 0)
                 results.append(item)
             return results
         finally:
@@ -1841,6 +1890,45 @@ class BridgeStore:
                 (status, error_text, ts, int(queue_id)),
             )
 
+    def get_queued_message(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM message_queue WHERE id = ?", (int(queue_id),)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def cancel_queued_message(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        ts = now_ms()
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM message_queue WHERE id = ?", (int(queue_id),)).fetchone()
+            if not row:
+                return None
+            if str(row["status"]) == "pending":
+                conn.execute(
+                    "UPDATE message_queue SET status = 'cancelled', updated_at_ms = ? WHERE id = ?",
+                    (ts, int(queue_id)),
+                )
+                self._append_journal(
+                    conn,
+                    str(row["shared_id"]),
+                    "message_queue_cancelled",
+                    details={"queue_id": int(queue_id)},
+                )
+            updated = conn.execute("SELECT * FROM message_queue WHERE id = ?", (int(queue_id),)).fetchone()
+            return dict(updated) if updated else None
+
+    def list_pending_queue_session_ids(self, limit: int = 50) -> List[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT shared_id FROM message_queue WHERE status = 'pending' ORDER BY id ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [str(r[0]) for r in rows if r[0]]
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------
     # Journal / Audit
     # ------------------------------------------------------------------
@@ -1943,17 +2031,35 @@ class BridgeStore:
                 cur_j = conn.execute("DELETE FROM sync_journal WHERE id <= ?", (max_j - int(max_journal_rows),))
                 trimmed_journal = max(0, int(cur_j.rowcount or 0))
 
-            # Clean expired ephemeral pending_agy_push* entries from schema_meta
+            # Clean expired ephemeral pending_agy_push* and orphan unbound session metadata from schema_meta
+            bound_nids = {
+                str(r[0])
+                for r in conn.execute("SELECT native_id FROM session_bindings").fetchall()
+                if r[0]
+            }
             expired_keys: List[str] = []
             for r in conn.execute(
-                "SELECT key, value FROM schema_meta WHERE key LIKE 'pending_agy_push%'"
+                """
+                SELECT key, value FROM schema_meta
+                 WHERE key LIKE 'pending_agy_push%'
+                    OR key LIKE 'title_badge:%'
+                    OR key LIKE 'codex_section:%'
+                    OR key LIKE 'agy_group:%'
+                    OR key LIKE 'agy_mirrored_hashes:%'
+                """
             ).fetchall():
-                try:
-                    payload = json.loads(str(r["value"] or "{}"))
-                    if int(payload.get("created_at_ms") or 0) < cutoff_ms:
-                        expired_keys.append(str(r["key"]))
-                except json.JSONDecodeError:
-                    expired_keys.append(str(r["key"]))
+                k = str(r["key"])
+                if k.startswith("pending_agy_push"):
+                    try:
+                        payload = json.loads(str(r["value"] or "{}"))
+                        if int(payload.get("created_at_ms") or 0) < cutoff_ms:
+                            expired_keys.append(k)
+                    except json.JSONDecodeError:
+                        expired_keys.append(k)
+                else:
+                    nid_tail = k.rsplit(":", 1)[-1]
+                    if nid_tail and nid_tail not in bound_nids:
+                        expired_keys.append(k)
             for k in expired_keys:
                 conn.execute("DELETE FROM schema_meta WHERE key = ?", (k,))
 

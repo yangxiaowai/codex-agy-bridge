@@ -674,16 +674,20 @@ class BridgeDaemon:
                         return
 
                     if path == "/api/lock/release":
+                        sid_rel = str(body["shared_id"])
                         released = daemon.engine.locks.release(
-                            shared_id=str(body["shared_id"]),
+                            shared_id=sid_rel,
                             holder_app=body.get("holder_app"),
                             holder_native_id=body.get("holder_native_id"),
                             force=bool(body.get("force", False)),
                         )
+                        drain_res = daemon.engine.drain_pending_queue(sid_rel) if released else {"dispatched_count": 0}
                         daemon.broadcaster.publish(
-                            "lock_changed", {"shared_id": body["shared_id"], "released": released}
+                            "lock_changed", {"shared_id": sid_rel, "released": released}
                         )
-                        self._send_json(HTTPStatus.OK, {"ok": True, "released": released})
+                        if int(drain_res.get("dispatched_count") or 0) > 0:
+                            daemon.broadcaster.publish("queue_changed", {"shared_id": sid_rel, "drain": drain_res})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "released": released, "queue_drain": drain_res})
                         return
 
                     if path == "/api/lock/heartbeat":
@@ -706,6 +710,23 @@ class BridgeDaemon:
                         )
                         daemon.broadcaster.publish("queue_changed", {"shared_id": body["shared_id"], "item": item})
                         self._send_json(HTTPStatus.OK, {"ok": True, "queue_item": item})
+                        return
+
+                    if path == "/api/queue/drain":
+                        sid_q = str(body.get("shared_id") or "").strip() or None
+                        res = daemon.engine.drain_pending_queue(shared_id=sid_q)
+                        daemon.broadcaster.publish("queue_changed", {"shared_id": sid_q, "drain": res})
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if path == "/api/queue/cancel":
+                        qid = int(body["queue_id"])
+                        cancelled = daemon.engine.store.cancel_queued_message(qid)
+                        if not cancelled:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Queue item #{qid} not found"})
+                            return
+                        daemon.broadcaster.publish("queue_changed", {"shared_id": cancelled.get("shared_id"), "cancelled": qid})
+                        self._send_json(HTTPStatus.OK, {"ok": True, "queue_item": cancelled})
                         return
 
                     if path == "/api/handoff":
