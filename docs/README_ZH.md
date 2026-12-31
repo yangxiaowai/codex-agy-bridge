@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/python-3.9%2B%20(%E9%9B%B6%E4%BE%9D%E8%B5%96)-3B82F6.svg" alt="Python 3.9+ Zero Dependencies">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-64748B.svg" alt="macOS and Linux">
   <a href="./PROTOCOL.md"><img src="https://img.shields.io/badge/protocol-v2%20%E8%A7%84%E8%8C%83-F59E0B.svg" alt="Protocol v2 Spec"></a>
+  <a href="https://m8ven.ai/mcp/yangxiaowai/codex-agy-bridge?s=readme"><img src="https://m8ven.ai/badge/mcp/yangxiaowai/codex-agy-bridge?variant=verified" alt="M8ven Verified"></a>
 </p>
 
 <p align="center">

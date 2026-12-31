@@ -33,11 +33,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_open_console",
             "title": "Session Bridge",
-            "description": (
-                "Open the unified Codex <-> Antigravity Session Bridge console showing all "
-                "paired and standalone conversations, live SSH-style lock status, origin-badged "
-                "merged timelines, and one-click handoff controls."
-            ),
+            "description": "Open the unified Codex <-> Antigravity Session Bridge console showing all paired and standalone conversations, live SSH-style lock status, origin-badged merged timelines, and one-click handoff controls.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -71,10 +73,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_list_sessions",
             "title": "List Unified Sessions",
-            "description": (
-                "List paired Codex <-> Antigravity shared sessions (with lock & sync status) "
-                "alongside standalone Codex threads and Antigravity conversations."
-            ),
+            "description": "List paired Codex <-> Antigravity shared sessions (with lock and sync status) alongside standalone Codex threads and Antigravity conversations.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -87,10 +92,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_read_timeline",
             "title": "Read Shared or Native Timeline",
-            "description": (
-                "Read chronological messages with software/thread origin badges from a shared "
-                "session or a standalone Codex/Antigravity conversation. Supports seq pagination."
-            ),
+            "description": "Read chronological messages with software/thread origin badges from a shared session or a standalone Codex/Antigravity conversation. Supports seq pagination.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -106,10 +114,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_bind_sessions",
             "title": "Bind Codex & Antigravity Sessions",
-            "description": (
-                "Pair a Codex thread and/or Antigravity conversation into a federated SharedSession "
-                "with automatic bidirectional delta sync and exclusive write locking."
-            ),
+            "description": "Pair a Codex thread and/or Antigravity conversation into a federated SharedSession with automatic bidirectional delta sync and exclusive write locking.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -125,6 +136,12 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "name": "bridge_unbind_session",
             "title": "Unbind Native Session",
             "description": "Detach a Codex thread or Antigravity conversation from its shared session.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -137,10 +154,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_handoff",
             "title": "Handoff / Switch Software",
-            "description": (
-                "Seamlessly switch a conversation to Codex or Antigravity: binds if needed, "
-                "respects active peer locks (or queues/steals), and syncs incremental context."
-            ),
+            "description": "Seamlessly switch a conversation to Codex or Antigravity: binds if needed, respects active peer locks (or queues/steals), and syncs incremental context.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": False,
+                "openWorldHint": True,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,10 +178,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_lock_control",
             "title": "Inspect or Manage Session Lock",
-            "description": (
-                "Inspect, acquire, release, or force-steal the SSH-style exclusive write lease "
-                "for a shared session."
-            ),
+            "description": "Inspect, acquire, release, or force-steal the SSH-style exclusive write lease for a shared session.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": False,
+                "openWorldHint": True,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -176,9 +199,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_queue_message",
             "title": "Queue Message While Locked",
-            "description": (
-                "Queue a follow-up message for a shared session while the peer app holds the write lock."
-            ),
+            "description": "Queue a follow-up message for a shared session while the peer app holds the write lock.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": False,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -192,11 +219,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_list_projects",
             "title": "List Merged Shared Projects",
-            "description": (
-                "List merged projects across Codex and Antigravity. Projects sharing the same "
-                "folder, Git repo, or project name are merged automatically: identical names "
-                "display one shared name; same folder with different app names shows both."
-            ),
+            "description": "List merged projects across Codex and Antigravity. Projects sharing the same folder, Git repo, or project name are merged automatically: identical names display one shared name; same folder with different app names shows both.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,12 +236,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_sync_project",
             "title": "Share & Sync Project Conversations",
-            "description": (
-                "Share and synchronize conversations under a merged project across Codex and "
-                "Antigravity in one pass (creating Codex projects via project/create and "
-                "zero-token Antigravity conversations in the matching projectId). Titles carry "
-                "active origin tags: [Codex], [AGY], or [Codex·AGY] when both apps have edited."
-            ),
+            "description": "Share and synchronize conversations under a merged project across Codex and Antigravity in one pass (creating Codex projects via project/create and zero-token Antigravity conversations in the matching projectId).",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": True,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -254,11 +284,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_auto_sync",
             "title": "Toggle Auto-Sync",
-            "description": (
-                "Inspect or toggle hands-free Auto-Sync mode. When enabled, the bridge "
-                "continuously syncs shared projects and conversations between Codex and "
-                "Antigravity in the background at zero LLM token cost."
-            ),
+            "description": "Inspect or toggle hands-free Auto-Sync mode. When enabled, the bridge continuously syncs shared projects and conversations between Codex and Antigravity in the background at zero LLM token cost.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": True,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -276,11 +308,13 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_mirror_now",
             "title": "Mirror Into Native Chats",
-            "description": (
-                "Immediately mirror unsynced peer messages directly into local native Codex "
-                "threads (as native chat bubbles + model memory) and optionally live-push "
-                "into local Antigravity conversations."
-            ),
+            "description": "Immediately mirror unsynced peer messages directly into local native Codex threads (as native chat bubbles and model memory) and optionally live-push into local Antigravity conversations.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -299,22 +333,37 @@ def _tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "bridge_sync_now",
             "title": "Sync Across Devices Now",
-            "description": (
-                "Trigger an immediate cross-device synchronization pass with the configured "
-                "Hub (e.g. Mac mini) and/or shared folder (iCloud / Syncthing)."
-            ),
+            "description": "Trigger an immediate cross-device synchronization pass with the configured Hub (e.g. Mac mini) and/or shared folder (iCloud / Syncthing).",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": True,
+            },
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "bridge_devices",
             "title": "List Connected Devices",
             "description": "Show local device identity, sync topology (standalone/hub/spoke), and peer devices.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "bridge_archive_session",
             "title": "Archive Session",
             "description": "Reversibly archive a shared session (across Codex & Antigravity) or a standalone conversation.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -329,6 +378,12 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "name": "bridge_delete_session",
             "title": "Delete Session",
             "description": "Permanently delete a duplicate/outdated conversation or shared session (never deletes active caller chat).",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -342,6 +397,12 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "name": "bridge_cleanup_sessions",
             "title": "Tidy / Cleanup Outdated & Duplicate Sessions",
             "description": "Preview (dry_run=true) or execute safe batch tidying: archive outdated Codex/Antigravity sessions and remove exact duplicate copies.",
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "idempotentHint": False,
+                "openWorldHint": False,
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -356,6 +417,12 @@ def _tool_specs() -> List[Dict[str, Any]]:
             "name": "bridge_health",
             "title": "Bridge Runtime Health",
             "description": "Internal UI health probe.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
             "inputSchema": {"type": "object", "properties": {}},
             "_meta": {"ui": {"visibility": ["app"]}},
         },

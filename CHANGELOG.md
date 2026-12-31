@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.2.0] - 2026-12-27
 
 ### Added
+- **MCP 2025-03-26 `ToolAnnotations` & Full 18-Tool Protocol Coverage**:
+  - Added explicit boolean `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and single-line descriptions to all 18 tools in `mcp_server.py` for full MCP spec & OpenAI/Codex/Antigravity directory compliance.
+  - Added end-to-end JSON-RPC `tools/list` + `tools/call` test coverage across all 18 MCP tools in `tests/test_daemon_mcp_installer.py` and added the `M8ven Verified` badge to `README.md` and `docs/README_ZH.md`.
 - **Authentic Historical Timestamp Preservation Across Metadata RPCs & Chronological Sync**:
   - Added `CodexAdapter.get_authentic_thread_timestamps()` reading true non-bridge conversation bounds from `thread_history_1.sqlite` / rollout logs and automatically preserving original timestamps after `set_thread_name()`, `assign_thread_project()`, and `assign_threads_project_batch()` so metadata updates never bump old conversations to "just now".
   - Stamped full authentic original date-time (`YYYY-MM-DD HH:MM`) inside every synced Antigravity turn header.

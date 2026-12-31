@@ -116,6 +116,127 @@ class TestDaemonMcpAndInstaller(unittest.TestCase):
         self.assertIn("structuredContent", call_open["result"])
         self.assertIn("shared_sessions", call_open["result"]["structuredContent"])
 
+    def test_mcp_all_tools_annotations_and_dispatch_coverage(self) -> None:
+        """Verify every MCP tool declares all 4 boolean MCP ToolAnnotations hints and is covered by tools/call tests."""
+        mcp = BridgeMCPServer(config=self.config, engine=self.engine)
+        tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+        self.assertEqual(len(tools), 18)
+
+        # 1. Every tool MUST declare non-empty description + all 4 explicit boolean hints
+        required_hints = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+        for name, spec in tools.items():
+            self.assertTrue(isinstance(spec.get("description"), str) and spec["description"].strip(), f"{name} missing description")
+            ann = spec.get("annotations")
+            self.assertIsInstance(ann, dict, f"{name} missing annotations")
+            for h in required_hints:
+                self.assertIn(h, ann, f"{name} missing annotation {h}")
+                self.assertIsInstance(ann[h], bool, f"{name}.{h} must be bool")
+
+        # Spot-check semantic accuracy of read-only vs destructive annotations
+        for ro_name in ("bridge_open_console", "bridge_list_sessions", "bridge_read_timeline", "bridge_list_projects", "bridge_devices", "bridge_health"):
+            self.assertTrue(tools[ro_name]["annotations"]["readOnlyHint"], ro_name)
+            self.assertFalse(tools[ro_name]["annotations"]["destructiveHint"], ro_name)
+        for dest_name in ("bridge_delete_session", "bridge_cleanup_sessions"):
+            self.assertFalse(tools[dest_name]["annotations"]["readOnlyHint"], dest_name)
+            self.assertTrue(tools[dest_name]["annotations"]["destructiveHint"], dest_name)
+
+        # 2. Invoke EVERY ONE of the 18 MCP tools through JSON-RPC tools/call!
+        req_id = 100
+        def call(tool_name: str, arguments: dict) -> dict:
+            nonlocal req_id
+            req_id += 1
+            resp = mcp.handle_request(
+                {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}
+            )
+            self.assertIsNotNone(resp)
+            assert resp is not None
+            self.assertIn("result", resp, f"{tool_name} returned error frame: {resp}")
+            return resp["result"]
+
+        # Read-only / inspection tools
+        r_open = call("bridge_open_console", {})
+        self.assertFalse(r_open.get("isError", False))
+
+        r_list = call("bridge_list_sessions", {"limit": 10})
+        self.assertFalse(r_list.get("isError", False))
+
+        r_projs = call("bridge_list_projects", {"limit": 10})
+        self.assertFalse(r_projs.get("isError", False))
+
+        r_devs = call("bridge_devices", {})
+        self.assertFalse(r_devs.get("isError", False))
+
+        r_health = call("bridge_health", {})
+        self.assertFalse(r_health.get("isError", False))
+        self.assertTrue(r_health["structuredContent"]["ok"])
+
+        # Session lifecycle tools: bind -> timeline -> lock -> queue -> mirror -> handoff -> archive -> unbind -> delete
+        ws_dir = Path(self.tmp.name) / "mcp_ws"
+        ws_dir.mkdir(exist_ok=True)
+        r_bind = call(
+            "bridge_bind_sessions",
+            {"codex_thread_id": "cx-mcp-1", "agy_conversation_id": "ag-mcp-1", "title": "MCP Cov Session", "workspace_path": str(ws_dir)},
+        )
+        self.assertFalse(r_bind.get("isError", False))
+        sid = r_bind["structuredContent"]["session"]["shared_id"]
+
+        r_tl = call("bridge_read_timeline", {"shared_id": sid, "limit": 20})
+        self.assertFalse(r_tl.get("isError", False))
+
+        r_lock = call(
+            "bridge_lock_control",
+            {"action": "acquire", "shared_id": sid, "app_kind": APP_CODEX, "native_id": "cx-mcp-1"},
+        )
+        self.assertFalse(r_lock.get("isError", False))
+        self.assertTrue(r_lock["structuredContent"]["acquired"])
+
+        r_q = call(
+            "bridge_queue_message",
+            {"shared_id": sid, "target_app": APP_ANTIGRAVITY, "message_text": "Queued via MCP test"},
+        )
+        self.assertFalse(r_q.get("isError", False))
+        self.assertEqual(r_q["structuredContent"]["queue_item"]["message_text"], "Queued via MCP test")
+
+        r_ho = call(
+            "bridge_handoff",
+            {"target_app": APP_ANTIGRAVITY, "shared_id": sid, "prompt": "Handoff while locked queues safely"},
+        )
+        self.assertFalse(r_ho.get("isError", False))
+        self.assertEqual(r_ho["structuredContent"]["status"], "queued")
+
+        # Release lock so mirror/sync/archive/delete run cleanly
+        call("bridge_lock_control", {"action": "release", "shared_id": sid, "app_kind": APP_CODEX, "native_id": "cx-mcp-1"})
+
+        r_mir = call("bridge_mirror_now", {"shared_id": sid})
+        self.assertFalse(r_mir.get("isError", False))
+
+        r_sp = call("bridge_sync_project", {"workspace_path": str(ws_dir), "dry_run": True})
+        self.assertFalse(r_sp.get("isError", False))
+        self.assertTrue(r_sp["structuredContent"]["dry_run"])
+
+        r_as = call("bridge_auto_sync", {"enabled": False})
+        self.assertFalse(r_as.get("isError", False))
+        self.assertFalse(r_as["structuredContent"]["enabled"])
+
+        r_sn = call("bridge_sync_now", {})
+        self.assertFalse(r_sn.get("isError", False))
+
+        r_cl = call("bridge_cleanup_sessions", {"dry_run": True})
+        self.assertFalse(r_cl.get("isError", False))
+        self.assertTrue(r_cl["structuredContent"]["dry_run"])
+
+        r_arch = call("bridge_archive_session", {"shared_id": sid, "archived": True})
+        self.assertFalse(r_arch.get("isError", False))
+
+        r_unb = call("bridge_unbind_session", {"app_kind": APP_ANTIGRAVITY, "native_id": "ag-mcp-1"})
+        self.assertFalse(r_unb.get("isError", False))
+        self.assertTrue(r_unb["structuredContent"]["ok"])
+
+        r_del = call("bridge_delete_session", {"shared_id": sid})
+        self.assertFalse(r_del.get("isError", False))
+        self.assertTrue(r_del["structuredContent"]["deleted"])
+
     def test_installer_idempotent_preserve_and_uninstall(self) -> None:
         # Seed pre-existing user Codex hooks & config.toml to verify zero clobbering
         self.config.codex_home.mkdir(parents=True, exist_ok=True)
